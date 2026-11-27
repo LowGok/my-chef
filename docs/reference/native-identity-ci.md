@@ -33,6 +33,14 @@ Temurin `21.0.13.1+2` release before Gradle runs. A runner update to another
 version needs explicit verification; the CI worker does not fall back to a
 different JDK.
 
+Run `native-identity-compile` before `native-identity-installed` for a new PR
+head. A successful compile can seed GitHub's cache with up to 1 GiB of Gradle
+module files and metadata per Android lane. The installed job restores only
+the exact PR, source, runner architecture and lane key. It still compiles with
+strict dependency verification and the tracked locks. Gradle settings,
+executables outside the module store, credentials and app artifacts are
+excluded. A cache miss uses the normal declared repositories.
+
 Compilation inspects the produced Android manifest metadata or Xcode-built
 Info.plist, checks package, version and build, then binds `packagedAppId` into the
 receipt with the source commit and artifact digest. The installed harness

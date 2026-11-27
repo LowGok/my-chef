@@ -59,8 +59,43 @@ jobs:
         with:
           bun-version-file: mobile/package.json
           no-cache: true
+      - name: Restore locked Android dependencies
+        id: gradle_cache
+        if: matrix.platform == 'android' && startsWith(github.event.label.name, 'native-identity-')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-2.*
+          key: native-identity-gradle-modules-v1-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.identityLane }}
       - name: Compile without tests or distribution
         run: bun scripts/mobile-compile.ts
+      - name: Check Android dependency cache size
+        id: gradle_cache_size
+        if: >-
+          matrix.platform == 'android' && github.event.label.name == 'native-identity-compile' &&
+          steps.gradle_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          modules="$HOME/.gradle/caches/modules-2"
+          metadata=("$modules"/metadata-2.*)
+          if [[ -d "$modules/files-2.1" && ${#metadata[@]} -gt 0 ]]; then
+            bytes=$(du -sbc "$modules/files-2.1" "${metadata[@]}" | tail -n 1 | cut -f 1)
+            if (( bytes > 0 && bytes <= 1073741824 )); then
+              echo 'within_limit=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Save locked Android dependencies
+        if: >-
+          matrix.platform == 'android' && github.event.label.name == 'native-identity-compile' &&
+          steps.gradle_cache_size.outputs.within_limit == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-2.*
+          key: ${{ steps.gradle_cache.outputs.cache-primary-key }}
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         if: startsWith(github.event.label.name, 'native-installed') || (github.event.label.name == 'native-reminder-fixture' || startsWith(github.event.label.name, 'native-identity-installed'))
         with:

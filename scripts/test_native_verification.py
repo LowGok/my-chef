@@ -52,6 +52,28 @@ class NativeVerificationTest(unittest.TestCase):
         self.assertIn("github.event.repository.private == false", workflow)
         self.assertNotIn("secrets.", workflow)
 
+    def test_identity_android_cache_reuses_only_exact_reviewed_dependencies(self):
+        workflow = (ROOT / ".github/workflows/native-compile.yml").read_text()
+        restore_step = workflow.index("      - name: Restore locked Android dependencies")
+        compile_step = workflow.index("      - name: Compile without tests or distribution")
+        save_step = workflow.index("      - name: Save locked Android dependencies")
+        self.assertLess(restore_step, compile_step)
+        self.assertLess(compile_step, save_step)
+        restore = workflow[restore_step:compile_step]
+        save = workflow[save_step:workflow.index("      - uses: actions/setup-go", save_step)]
+        self.assertIn("matrix.platform == 'android'", restore)
+        self.assertIn("startsWith(github.event.label.name, 'native-identity-')", restore)
+        self.assertIn("github.event.pull_request.head.sha", restore)
+        self.assertIn("matrix.identityLane", restore)
+        self.assertNotIn("restore-keys:", restore)
+        self.assertIn("github.event.label.name == 'native-identity-compile'", save)
+        self.assertIn("steps.gradle_cache_size.outputs.within_limit == 'true'", save)
+        self.assertIn("steps.gradle_cache.outputs.cache-primary-key", save)
+        for step in (restore, save):
+            paths = re.findall(r"^            (~/.gradle/[^\n]+)", step, re.MULTILINE)
+            self.assertEqual(paths, ["~/.gradle/caches/modules-2/files-2.1",
+                                     "~/.gradle/caches/modules-2/metadata-2.*"])
+
     def test_ios_notification_actions_reach_the_same_handler_on_scene_connection(self):
         # The simulator fixture injects an opaque reference after launch and
         # cannot detect a missing UIKit cold-start callback.
