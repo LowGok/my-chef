@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -58,6 +59,17 @@ func (a *API) admitNativeIdentity(w http.ResponseWriter, r *http.Request) (*http
 		revision, deadline = policy.SyncRevision, policy.SyncUntil
 	}
 	r = nativeRequest(r, nativeAppPrefix, "app")
+	route, insideAPI := strings.CutPrefix(path.Clean(r.URL.Path), nativeDispatchPrefix)
+	if !insideAPI {
+		a.fail(w, r, http.StatusNotFound, "not_found", "That resource was not found.")
+		return r, release, false
+	}
+	// The app lane has no approved billing adapter yet. In a combined
+	// build, the shared billing routes still serve the Preview catalog.
+	if route == "billing" || strings.HasPrefix(route, "billing/") {
+		a.fail(w, r, http.StatusNotFound, "checkout_unavailable", "That checkout is unavailable.")
+		return r, release, false
+	}
 	ctx := store.WithNativeIdentityAuthority(r.Context(), revision)
 	r = r.WithContext(auth.WithNativeIdentityPolicy(ctx, revision, deadline))
 	return r, release, true

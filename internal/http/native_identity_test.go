@@ -40,6 +40,38 @@ func TestNativeIdentityRoutingHeadersDoNotReachHandlers(t *testing.T) {
 	h.ServeHTTP(httptest.NewRecorder(), r)
 }
 
+func TestNativeIdentityClosesUnconfiguredAppBillingBeforeDispatch(t *testing.T) {
+	a, _ := testAPI(t)
+	a.Config.NativeAppIngress = true
+	if _, err := a.Store.SetNativeIdentityPolicy(t.Context(), 0, true, 0, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	h := a.wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, path := range []string{
+		"/billing/status", "/billing/checkouts", "/billing/restore", "/billing/apple/enrollment",
+		"/billing", "/billing//status", "/profile/../billing/restore", "/%62illing/restore",
+	} {
+		if got := callAppNative(h, "POST", path, "", "").Code; got != http.StatusNotFound {
+			t.Errorf("app billing path %s reached dispatch or returned %d", path, got)
+		}
+	}
+	for _, route := range []string{"/../../outside", "/../../native/v1/billing/status"} {
+		if got := callAppNative(h, "GET", route, "", "").Code; got != http.StatusNotFound {
+			t.Errorf("app path %s escaped its API namespace with status %d", route, got)
+		}
+	}
+	for _, path := range []string{"/profile", "/billing-info"} {
+		if got := callAppNative(h, "GET", path, "", "").Code; got != http.StatusNoContent {
+			t.Errorf("normal app path %s returned %d", path, got)
+		}
+	}
+	if got := callNative(h, "GET", "/billing/status", "", "").Code; got != http.StatusNoContent {
+		t.Fatalf("the app gate reached Preview billing: %d", got)
+	}
+}
+
 func TestNativeIdentityIngressAndPersistedWithdrawal(t *testing.T) {
 	a, legacy := testAPI(t)
 	old := nativeFixtureLogin(t, a, legacy)

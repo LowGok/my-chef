@@ -14,6 +14,8 @@ const nativePrefix = "/api/native/v1/"
 
 // Only the server's route establishes the transport. Client platform/header
 // metadata never changes the authority of a browser request.
+const nativeDispatchPrefix = "/api/v1/"
+
 func nativeRequest(r *http.Request, prefix, lane string) *http.Request {
 	current := info(r)
 	current.Native = true
@@ -22,7 +24,7 @@ func nativeRequest(r *http.Request, prefix, lane string) *http.Request {
 	for _, name := range []string{"X-MyChef-Identity", "X-MyChef-Identity-Lane", "X-MyChef-Native-Lane", "X-MyChef-App-ID"} {
 		next.Header.Del(name)
 	}
-	next.URL.Path = "/api/v1/" + strings.TrimPrefix(r.URL.Path, prefix)
+	next.URL.Path = nativeDispatchPrefix + strings.TrimPrefix(r.URL.Path, prefix)
 	next.URL.RawPath = ""
 	return next
 }
