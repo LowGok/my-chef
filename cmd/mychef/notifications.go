@@ -78,9 +78,12 @@ func configurePush(s *store.Store, read store.PersonalEntitlementReader, fixture
 		return nil, nil, invalid
 	}
 	defer clear(key)
-	sender, err := notifications.NewIdentityPushSender("preview", cfg.Apple, cfg.Google)
-	if err != nil {
-		return nil, nil, invalid
+	var previewSender *notifications.PushSender
+	if cfg.Apple != nil || cfg.Google != nil {
+		previewSender, err = notifications.NewIdentityPushSender("preview", cfg.Apple, cfg.Google)
+		if err != nil {
+			return nil, nil, invalid
+		}
 	}
 	var appSender *notifications.PushSender
 	if cfg.App != nil {
@@ -89,12 +92,19 @@ func configurePush(s *store.Store, read store.PersonalEntitlementReader, fixture
 			return nil, nil, invalid
 		}
 	}
+	if previewSender == nil && appSender == nil {
+		return nil, nil, invalid
+	}
 	settings, err := store.NewReminderSettings(s, key, read, nil)
 	if err != nil {
 		return nil, nil, invalid
 	}
-	if err := settings.SetIdentityProviderRoute("preview", sender.Environment(), sender.Supports); err != nil {
-		return nil, nil, invalid
+	if previewSender == nil {
+		settings.SetProviderAvailability(func(string) bool { return false })
+	} else {
+		if err := settings.SetIdentityProviderRoute("preview", previewSender.Environment(), previewSender.Supports); err != nil {
+			return nil, nil, invalid
+		}
 	}
 	if appSender != nil {
 		if err := settings.SetIdentityProviderRoute("app", appSender.Environment(), appSender.Supports); err != nil {
@@ -102,7 +112,7 @@ func configurePush(s *store.Store, read store.PersonalEntitlementReader, fixture
 		}
 	}
 	return settings, func(ctx context.Context, d notifications.Delivery) notifications.Result {
-		selected := selectPushSender(d.IdentityLane, sender, appSender)
+		selected := selectPushSender(d.IdentityLane, previewSender, appSender)
 		if selected == nil {
 			return notifications.Result{State: notifications.Permanent}
 		}
