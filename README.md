@@ -49,12 +49,16 @@ a persisted paused state. The operator must separately authorize activation.
 Withdrawal fences admitted requests and can allow only existing signed-in
 families to finish shopping sync until an exact deadline. Restarting the server
 does not reopen the candidate; reactivation requires fresh sign-in. The Preview
-route remains available. The optional local operator socket controls this
-policy on the running server. See the [operator procedure](docs/reference/native-identity-ci.md#activate-or-withdraw-the-candidate).
+route remains available. Restoring a backup clears any candidate activation
+and shopping sync window before the restored database can serve requests.
+Native users sign in again after a restore. The optional local operator socket
+controls this policy on the running server. See the [operator procedure](docs/reference/native-identity-ci.md#activate-or-withdraw-the-candidate).
 
 Push configuration keeps the existing top-level Apple/Google Preview settings.
 An optional `App` section contains separate settings for `dev.mychef.app`; it
-never falls back to the Preview sender. The Google configuration for this new
+never falls back to the Preview sender. Use an app-only configuration with a
+fresh disposable pilot database and preserve the Preview sender configuration
+on the shared database. The Google configuration for this new
 section must name the exact `Package`. Each registration and queued copy keeps
 its server-selected lane and environment, and sends restrict both the APNs topic
 and FCM Android package. A candidate submission crosses a final policy fence;
