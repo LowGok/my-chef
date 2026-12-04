@@ -79,7 +79,11 @@ func TestRestoredSnapshotCannotReopenNativePilot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer restored.Close()
+			defer func() {
+				if err := restored.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
 			actual, err := restored.NativeIdentityPolicy(ctx)
 			if err != nil || actual != withdrawn {
 				t.Errorf("restored stale authority: %+v, want %+v (%v)", actual, withdrawn, err)
