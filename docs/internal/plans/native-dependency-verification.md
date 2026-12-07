@@ -101,7 +101,9 @@ After the first implementation review, obtain approval to publish the one featur
 
 ## Tasks
 
-None yet.
+- [ ] T1 `scripts/native-dependency-check.ts`, `scripts/mobile-hosted.test.ts` - prove and implement dependency event admission, merge commit identity and all platform selection cases with Bun and synthetic Git fixtures (AC-01, AC-02, AC-03).
+- [ ] T2 `scripts/mobile-compile.ts`, `.github/workflows/native-dependency-compile.yml`, `scripts/mobile-hosted.test.ts`, `mobile/android/app/build.gradle` - prove and wire GitHub's read-only, strict, unsigned dependency build path, with revisions isolated and the existing label and installed checks retained (AC-01, AC-02, AC-03, AC-05).
+- [ ] T3 `README.md` - document and verify the maintainer's workflow admission, platform selection, current result and failure procedure (AC-01, AC-02, AC-03).
 
 ## Open Questions
 
