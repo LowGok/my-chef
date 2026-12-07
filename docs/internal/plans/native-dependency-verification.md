@@ -106,7 +106,8 @@ After the first implementation review, obtain approval to publish the one featur
       Evidence: `bun test scripts/mobile-hosted.test.ts` failed on the missing selector before implementation. The selector and existing native source tests then passed 18 checks, including dependency paths, web lock graphs, eligibility and two-parent Git proof. The project type-check command shape and strict selector check passed. Hosted build evidence remains open.
 - [x] T2 `scripts/mobile-compile.ts`, `scripts/native-dependency-check.ts`, `.github/workflows/native-dependency-compile.yml`, `scripts/mobile-hosted.test.ts`, `mobile/android/app/build.gradle` - prove and wire GitHub's read-only, strict, unsigned dependency build path, with revisions isolated and the existing label and installed checks retained (AC-01, AC-02, AC-03, AC-05).
       Evidence: `bun test scripts/mobile-hosted.test.ts` failed on the missing dependency compiler before implementation. Then 28 Bun tests, 13 installed-verification fixture tests and the scoped strict TypeScript check passed. The CLI test saw a failed merge identity check exit nonzero without changing its prior output. Workflow token scope, merge refs, concurrency keys and unsigned command requirements passed static tests. Hosted compiler and runner allocation evidence remains open.
-- [ ] T3 `README.md` - document and verify the maintainer's workflow admission, platform selection, current result and failure procedure (AC-01, AC-02, AC-03).
+- [x] T3 `README.md` - document and verify the maintainer's workflow admission, platform selection, current result and failure procedure (AC-01, AC-02, AC-03).
+      Evidence: Checked the README workflow link against the actual tracked workflow, and checked the owner opt-in, platform selection, current merge receipt and strict-lock failure instructions against the T1 and T2 fixtures.
 
 ## Open Questions
 
