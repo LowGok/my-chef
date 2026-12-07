@@ -114,6 +114,44 @@ None yet.
 
 | Date | Review | Kind | Commit | Model | Isolation | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-07 | R-1 | spec | `2f2786d5f109400017fd8d0a6ced21d7ade10cf1` | unknown | procedural | One blocking and four should-fix findings. Model identity was not attested. |
+
+### R-1
+
+FINDING: F-01
+KIND: factual
+SEVERITY: blocking
+WHERE: Scope; Design, Select platforms from the PR change and Rollout and evidence; AC-03 and AC-04
+EVIDENCE: The new selector and dependency compile admission will exist on the implementation branch. GitHub evaluates the pull request workflow on the merge ref, but the spec checks out the exact PR head. Existing dependency heads such as #19 at `43112feeca9442356488cbf9e5613c87c716e27f` predate these scripts. Their first check after rollout can therefore fail before compiling. The proposed verification PRs include the candidate scripts and do not exercise this case.
+PROPOSAL: Specify how existing dependency PRs become eligible after rollout while preserving exact source provenance. Either define and test the refresh required before rebuilding an old head, or define which trusted revision supplies the verification tooling and test it against a dependency head that predates the workflow.
+
+FINDING: F-02
+KIND: factual
+SEVERITY: should-fix
+WHERE: Owner summary; Design, Reuse the compile path without release access; AC-03 and AC-04; Test Plan
+EVIDENCE: The design promises Android compilation with signing disabled. `scripts/mobile-compile.ts:107-118` currently invokes `assembleDebug`, which Android signs with an automatically generated debug key by default. AC-03 checks for signing credentials and the plan checks flags, while AC-04 can be satisfied by an iOS-only hosted run. Both criteria can therefore pass without observing unsigned Android compilation.
+PROPOSAL: Make unsigned behavior explicit in AC-03 and verify the actual Android build path. Observe unsigned output if the build emits an APK, or prove that a compile-only task completes without a signing task or generated keystore.
+
+FINDING: F-03
+KIND: factual
+SEVERITY: should-fix
+WHERE: Scope; Design, Select platforms from the PR change; AC-01; Test Plan
+EVIDENCE: Scope covers same-repository dependency PRs into `main`. GitHub allows a PR to change its base branch without changing the head SHA. The listed `opened`, `reopened` and `synchronize` activities omit `edited`, leaving a retargeted PR able to enter scope without a fresh classification.
+PROPOSAL: Define how retargeting to `main` triggers assessment and add a same-head retarget scenario to the test plan.
+
+FINDING: F-04
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design, Select platforms from the PR change; AC-03; Test Plan
+EVIDENCE: The spec requires cancellation of superseded work and permits retrying a recorded revision. GitHub's concurrency groups do not guarantee revision ordering. A late rerun of an old head in a per-PR cancellation group can cancel the current head's check.
+PROPOSAL: Specify how a stale retry is prevented from cancelling or replacing the current head's result. Exercise that sequence alongside independent runs for two PRs.
+
+FINDING: F-05
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design, Rollout and evidence; AC-04; Test Plan; Open Questions, Q1 option B
+EVIDENCE: The pinned `conventions/delivery.md` uses one PR per feature. The spec leaves temporary PRs or an equivalent replay as possible sources of hosted evidence, but does not state when the single feature PR can be published in progress or what makes a separate verification delta evidence for the implementation under review. If option B is selected, GitHub can treat a conditionally skipped dependent job as successful for merge protection. AC-03's failed-platform check does not prove that the stable required check also fails.
+PROPOSAL: Define the expected draft and hosted verification sequence, including the exact approval and commit links. If the owner selects a required check, specify and exercise its outcomes for classifier failure, selected compile failure and a legitimate web-only skip before requesting the rule change.
 
 ## Sources
 
