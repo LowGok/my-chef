@@ -85,13 +85,13 @@ After the first implementation review, obtain approval to publish the one featur
 ## Acceptance Criteria
 
 - [ ] AC-01: For eligible dependency PRs, Android build dependency changes start only the Android compile, iOS build dependency changes start only the iOS Simulator compile, and shared Capacitor dependency changes start both. Feature PRs outside dependency admission start no dependency compile job.
-      Evidence: Independent review R-4 returned not met.
+      Evidence: Independent review R-5 returned met.
 - [ ] AC-02: A dependency change confined to the web that leaves native dependency inputs intact starts no native compile job. A classification failure is visible as a failed check.
-      Evidence: Independent review R-4 returned not met.
+      Evidence: Independent review R-5 returned met.
 - [ ] AC-03: Every dependency compile uses the event’s verified base, head and merge commit, runs without signing credentials or publishing privileges, and checks the committed dependency resolution. Both platforms build with signing disabled. A failed platform returns a failed check.
-      Evidence: Independent review R-4 returned not verified.
+      Evidence: Independent review R-5 returned not verified, pending hosted evidence.
 - [ ] AC-04: GitHub Actions shows the correct platform for a representative native dependency update, an unsigned Android compile with committed locks, and zero native build jobs for a representative web-only dependency update on the candidate workflow.
-      Evidence: Independent review R-4 returned not verified.
+      Evidence: Independent review R-5 returned not verified, pending hosted evidence.
 - [x] AC-05: The existing label-triggered compile and installed-verification checks retain their behavior.
       Evidence: The existing label, reminder and installed fixture tests passed in both the author run and independent R-4 review. Existing Native verification YAML and installed-verification script have no change from the claim.
 
@@ -130,6 +130,7 @@ None.
 | 2026-12-07 | R-3 | spec | `de720564ddda5dae624e14298dd625b8f48a0736` | unknown | procedural | No findings. Model identity was not attested. |
 | 2026-12-07 | R-3 | spec | `de720564ddda5dae624e14298dd625b8f48a0736` | n/a | n/a | accepted by owner |
 | 2026-12-07 | R-4 | implementation | `d2ae39dee790985a969d1a73d4069d01503ef678` | unknown | procedural | Two selector findings and hosted proof pending. Model identity was not attested. |
+| 2026-12-07 | R-5 | implementation | `3e64d4faeba624a5f920bd6af54ba8c4ceae05ce` | unknown | procedural | Three criteria met. Hosted proof pending on two. Model identity was not attested. |
 
 ### R-1
 
@@ -223,6 +224,28 @@ SEVERITY: should-fix
 WHERE: `scripts/native-dependency-check.ts:122-128`
 EVIDENCE: The selector checks `peerDependenciesMeta`, but Bun writes optional peer names in `optionalPeers`. A direct fixture with an unchanged Capacitor graph, one absent optional peer and a Prettier-only update threw `Missing required package in the Capacitor lock graph`. [Bun lockfile metadata](https://bun.sh/docs/pm/package-extensions#lockfile)
 PROPOSAL: Interpret Bun's `optionalPeers` array when traversing peer dependencies. Test that an absent optional peer permits the web-only skip and that a change to an installed optional peer still selects both platforms.
+
+### R-5
+
+CRITERION: AC-01 For eligible dependency PRs, Android build dependency changes start only the Android compile, iOS build dependency changes start only the iOS Simulator compile, and shared Capacitor dependency changes start both. Feature PRs outside dependency admission start no dependency compile job.
+VERDICT: met
+EVIDENCE: `bun test scripts/mobile-build.test.ts scripts/mobile-java.test.ts scripts/mobile-hosted.test.ts scripts/mobile-delivery.test.ts` passed 30 tests at the target. The fixtures covered the ten dependency PRs, Android-only selection for the custom catalog, both platforms for an installed Capacitor optional-peer update, and dependency admission rejecting the feature PR fixtures. The workflow consumes the selector's array directly as its compile matrix. This is local routing evidence.
+
+CRITERION: AC-02 A dependency change confined to the web that leaves native dependency inputs intact starts no native compile job. A classification failure is visible as a failed check.
+VERDICT: met
+EVIDENCE: I ran the exact candidate CLI against a disposable Git merge fixture using the two public Prettier #16 files at `ab631000452bbf2590155fa29b42a90ade2ff2a7`. It returned `platforms=[]`, which the workflow excludes from the compile job. The Bun tests also passed the absent optional-peer and unrelated web-lock cases, rejected malformed metadata, and observed an incorrect merge parent exiting nonzero. The selector step has no failure override.
+
+CRITERION: AC-03 Every dependency compile uses the event’s verified base, head and merge commit, runs without signing credentials or publishing privileges, and checks the committed dependency resolution. Both platforms build with signing disabled. A failed platform returns a failed check.
+VERDICT: not verified
+EVIDENCE: The Bun tests and scoped strict TypeScript check passed. I inspected the two-parent Git proof, candidate-scoped concurrency key, read-only workflow token, credential-free checkout, strict Gradle command, and signing-disabled Xcode command. I observed no hosted Gradle or Xcode execution and no hosted selected-platform failure.
+
+CRITERION: AC-04 GitHub Actions shows the correct platform for a representative native dependency update, an unsigned Android compile with committed locks, and zero native build jobs for a representative web-only dependency update on the candidate workflow.
+VERDICT: not verified
+EVIDENCE: The accepted test plan calls for three hosted draft PR revisions. I observed no Actions runs for those revisions. The local Prettier fixture establishes selector behavior and leaves hosted runner allocation and successful native compilation unverified.
+
+CRITERION: AC-05 The existing label-triggered compile and installed-verification checks retain their behavior.
+VERDICT: met
+EVIDENCE: The existing owner-label, reminder, compile-plan and workflow-admission Bun tests passed at the target. `PYTHONPATH=scripts python3 -m unittest -v test_native_verification.NativeVerificationTest` passed all 13 fixtures. The existing workflow and installed-verification script had no diff from the public claim.
 
 ## Sources
 
