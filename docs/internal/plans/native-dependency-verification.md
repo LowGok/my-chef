@@ -1,6 +1,6 @@
 ---
 status: draft
-status_description: "Draft for independent review and an owner decision on merge enforcement."
+status_description: "Revised after the first independent review and awaiting a second review."
 issue: https://github.com/LowGok/my-chef/issues/21
 goal: "GitHub Actions compiles the affected native platforms for dependency PRs without signing or publishing access."
 covers:
@@ -26,9 +26,9 @@ covers:
 
 Delivery can pass a Gradle, Android library or Capacitor update without compiling the native app. Five of the ten open Renovate PRs change native inputs. The proposal adds a GitHub Actions check that compiles Android for Android changes, iOS Simulator for Swift package changes, and both when shared Capacitor inputs change. A web-only update such as Prettier uses no native build runner.
 
-The jobs run on standard GitHub-hosted runners with a read-only token. Android compiles with signing disabled and enforces the checked-in dependency locks and verification metadata. iOS builds for the simulator with code signing disabled. Reviewers get the outcome for the exact PR commit. The jobs consume no signing or distribution credentials and publish no app binaries or releases.
+The jobs run on standard GitHub-hosted runners with a read-only token. Android compiles with signing disabled and enforces the checked-in dependency locks and verification metadata. iOS builds for the simulator with code signing disabled. Reviewers get the outcome for GitHub’s merge candidate, with the exact base, head and compiled commit recorded. Existing branches can use the check on their next qualifying PR event after rollout. The jobs consume no signing or distribution credentials and publish no app binaries or releases.
 
-The current inventory and the web-only Delivery baseline are verified. The new job routing and compilation are planned. The decision for the owner is whether a failed native check should be enforced by a GitHub merge rule or by the PR reviewer. An independent spec review and explicit acceptance precede implementation. Any repository setting change, additional hosted test PR, and merge carry their own approvals.
+The current inventory and the web-only Delivery baseline are verified. The new job routing and compilation are planned. Maintainers use the check result when deciding whether to merge a dependency update. Repository rules are outside the scope of issue #21. An independent spec review and explicit acceptance precede implementation. Publishing the feature draft for hosted proof and merging it are separate approvals.
 
 ### Background
 
@@ -51,7 +51,7 @@ Add compile checks to dependency changes in same-repository PRs into public MyCh
 
 ### Select platforms from the PR change
 
-Use the GitHub Actions `pull_request` event for opened, reopened and synchronized PRs into `main`. Admit only same-repository PRs in public `LowGok/my-chef` (repository ID `1454481532`). The preflight compares the event's base and head using Git's merge base and handles added, removed and renamed files. A small Linux job computes the platform list from the whole diff. An unknown base, missing input or unreadable relevant dependency metadata fails the job so it cannot produce a successful skip. Checkout and compile the immutable event head. Record the PR number and both commit IDs. GitHub does not start this event's checks for a PR with a merge conflict. [GitHub pull_request event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+Use the GitHub Actions `pull_request` event for opened, reopened, synchronized and retargeted PRs into `main`. An edit of the title or body alone starts no compile. Admit only same-repository PRs in public `LowGok/my-chef` (repository ID `1454481532`). A small Linux job compares the merge candidate with its first parent and computes the platform list from the whole diff, including additions, removals and both sides of renames. Check out the event’s immutable GitHub merge commit. Require exactly two parents and verify that the second parent equals the event head. The first parent is the compiled base. Use the event’s named base branch to admit the run. The PR payload’s advertised base SHA is useful for diagnostics and can lag the compiled base. The classifier and compile commands come from the merge checkout so an existing dependency branch can use the tools from main. Record the PR number, the compiled base and head, and the merge SHA. Missing or inconsistent commits and unreadable relevant dependency metadata fail the check. GitHub does not start this event's checks for a PR with a merge conflict. [GitHub pull_request event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
 
 | Input change | Compile |
 | --- | --- |
@@ -61,36 +61,40 @@ Use the GitHub Actions `pull_request` event for opened, reopened and synchronize
 | The web manifest or Bun lock changes a `@capacitor/*` declaration or its resolved dependency graph | Both |
 | Other changes alone, including Prettier in the web manifest and lock | No native compile |
 
-Combine platform selections when a PR changes multiple inputs. Cancel superseded work for the same PR, and keep separate PRs independent. A retry checks the recorded revision. A reviewer uses the check on the current PR head when revisions differ.
+Combine platform selections when a PR changes multiple inputs. Limit duplicate runs for the same PR and merge candidate. Distinct PRs and candidates use distinct concurrency groups. A retry uses the recorded merge SHA or fails if GitHub can no longer supply it. An old retry cannot cancel the current candidate. A reviewer matches the recorded head and compiled base against the current PR head and main tip before using a result.
+
+On 7 December 2026, the GitHub pull and commit APIs returned current main as the first parent for #9, #12, #16, #17, #19 and #20. The second parent matched each PR head. Four of those PRs advertised an older base SHA. Comparing each merge commit with its first parent yielded the same paths as the corresponding PR file list. [Example merge candidate for #19](https://github.com/LowGok/my-chef/commit/2b2c8470ed015ecd3617d73e5216aff567d6b74e)
 
 ### Reuse the compile path without release access
 
-Use the same native build inputs and hosted compiler setup as the existing compile script. Add distinct admission for dependency runs and test the existing label behavior. Build the web assets from the locked inputs, copy them through Capacitor, and compile only the selected platform. Android uses a compile build with no signing configuration or release artifact. Its checked-in Gradle locks and verification metadata must pass strict resolution. Missing or stale metadata fails the check. The dependency path cannot generate replacements or fall back to bootstrap. The iOS Simulator build disables code signing and uses committed package resolution. A failed build stays failed even if another selected build passes. [Current compile plan](https://github.com/LowGok/my-chef/blob/8b39bb89fc4bb33cf06882b04e4f91aeb9387baf/scripts/mobile-compile.ts#L76-L119) · [Current native build plan](https://github.com/LowGok/my-chef/blob/8b39bb89fc4bb33cf06882b04e4f91aeb9387baf/scripts/mobile-hosted.ts#L60-L96)
+Use the same native build inputs and hosted compiler setup as the existing compile script. Add distinct admission for dependency runs and test the existing label behavior. Build the web assets from the locked inputs, copy them through Capacitor, and compile only the selected platform. Android uses a compile path with no configured signing key or release artifact. Verify that the actual hosted task runs without signing. If it produces an APK, confirm that it contains no Android signature and was built without creating a debug keystore. Its checked-in Gradle locks and verification metadata must pass strict resolution. Missing or stale metadata fails the check. The dependency path cannot generate replacements or fall back to bootstrap. The iOS Simulator build disables code signing and uses committed package resolution. A failed build stays failed even if another selected build passes. [Current compile plan](https://github.com/LowGok/my-chef/blob/8b39bb89fc4bb33cf06882b04e4f91aeb9387baf/scripts/mobile-compile.ts#L76-L119) · [Current native build plan](https://github.com/LowGok/my-chef/blob/8b39bb89fc4bb33cf06882b04e4f91aeb9387baf/scripts/mobile-hosted.ts#L60-L96)
 
 The dependency workflow uses GitHub-hosted runners and explicit `contents: read`, with checkout credentials removed. It refers to no secrets or protected environment and grants no token scope for writes, packages, attestations or OIDC. It runs under `pull_request` only. Keep the platform, commit, compiler and check conclusion visible in Actions. Compiler output follows the existing sanitization path. The dependency workflow publishes no app artifacts. [GitHub workflow permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions)
 
 ### Rollout and evidence
 
-Use existing public GitHub Actions. Standard GitHub-hosted runners for public repositories have no Actions compute charge. Repository access and the existing Actions configuration were verified read-only. The main branch returned no classic protection or active branch rules. Any server-side enforcement depends on the owner decision below and a separate approval for the exact setting after the required check is available. The dependency workflow adds no hosted account, paid runner or signing setup. A code revert removes the dependency checks. If a separate rule is adopted, removing or disabling that rule requires its own approval before rollback. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+Use existing public GitHub Actions. Standard GitHub-hosted runners for public repositories have no Actions compute charge. Repository access and the existing Actions configuration were verified read-only. Require a successful result for every applicable platform during dependency PR review. The branch inspection returned no classic protection or active main rules. This issue changes the workflow and reviewer procedure. It adds no hosted account, paid runner or signing setup. A code revert removes the dependency checks. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
 
-Before requesting merge, record the workflow commit, PR head, run URL and job conclusions for a representative native dependency delta and a web-only delta on the candidate workflow. Use temporary same-repository PRs only under exact approval. Apply a verified dependency delta, such as the Swift package update from #9, to a verification branch containing the candidate. Validate a web-only delta such as the Prettier bump on the equivalent candidate workflow. A local fixture or a historic Delivery run cannot establish hosted behavior of the candidate. A runner outage or dependency failure leaves hosted evidence open for an exact retry. No device or store access is needed for either check.
+Existing dependency PRs become eligible on their next qualifying event after the workflow reaches main. Opening this feature PR does not retrigger those branches. Run the synthetic Git case with the verification tooling on the base only, and check one eligible existing dependency PR after rollout. Refresh a bot PR only with authorization for that PR.
+
+After the first implementation review, obtain approval to publish the one feature PR as a draft with the hosted criterion open. On the draft only, exercise temporary, separately committed inputs against the reviewed workflow. Use the Prettier delta from #16 for the web-only case, a native dependency delta such as the Swift package update from #9, and a dependency-input fixture that exercises unsigned Android compilation against the committed locks. Revert the test deltas by commit before requesting final review. For each run, record the workflow and compiler script tree, the base, head and merge SHAs, run URL, platform conclusions and signing proof. Confirm that the final candidate has the same verification code and differs from the probes only by their identified input deltas and feature documentation. Use the same PR for final Delivery CI. A runner outage or dependency failure leaves hosted evidence open for an exact retry. The proof uses hosted runners and requires no device or store access.
 
 ## Acceptance Criteria
 
 - [ ] AC-01: Android build dependency changes start only the Android compile, iOS build dependency changes start only the iOS Simulator compile, and shared Capacitor dependency changes start both.
 - [ ] AC-02: A web-only dependency change starts no native compile job. A classification failure is visible as a failed check.
-- [ ] AC-03: Every dependency compile uses the event's exact PR head, runs without signing credentials or publishing privileges, and checks the committed dependency resolution. A failed platform returns a failed check.
-- [ ] AC-04: GitHub Actions shows a successful applicable compile for a representative native dependency delta and zero native build jobs for a representative web-only dependency delta on the candidate workflow.
+- [ ] AC-03: Every dependency compile uses the event’s verified base, head and merge commit, runs without signing credentials or publishing privileges, and checks the committed dependency resolution. Both platforms build with signing disabled. A failed platform returns a failed check.
+- [ ] AC-04: GitHub Actions shows the correct platform for a representative native dependency update, an unsigned Android compile with committed locks, and zero native build jobs for a representative web-only dependency update on the candidate workflow.
 - [ ] AC-05: The existing label-triggered compile and installed-verification checks retain their behavior.
 
 ## Test Plan
 
 | Criterion | Proof |
 | --- | --- |
-| AC-01 | Bun tests run the platform selector against fixtures for the ten reviewed PRs and combined, renamed and deleted native inputs. Record the selected platforms and compare them with the expected matrix. |
+| AC-01 | Bun tests run the platform selector against fixtures for the ten reviewed PRs and combined, renamed and deleted native inputs. Record the selected platforms and compare them with the expected matrix. Verify that retargeting the same head into main schedules assessment while a title edit does not. |
 | AC-02 | Exercise the Prettier delta, a web-only source delta, missing Git refs and malformed relevant lock input. Verify the skip allocates no native runner and errors stop before compilation. |
-| AC-03 | Run event and compile-plan tests for the wrong repository, fork, wrong event, head mismatch, unsigned flags and strict lock behavior. Deliberately fail one selected platform and verify the check fails. Inspect the final workflow and job logs for token permissions, credential handling and source SHA. |
-| AC-04 | Open the approved verification PRs or use an equivalent approved hosted replay. Compare each run's recorded workflow revision, head and conclusions with the expected native and web-only results. |
+| AC-03 | Run event and compile-plan tests for the wrong repository, fork, wrong event, parent mismatch, unsigned settings and strict lock behavior. Exercise a stale retry alongside a newer revision and a separate PR. Test an existing-head fixture where only the compiled base supplies the tools and the PR advertises an older base SHA. Deliberately fail one selected platform and verify the check fails. Inspect hosted logs and the compiled output or task graph for token scope, verified source and absence of signing. |
+| AC-04 | On the approved feature draft PR, run the web-only, native dependency and Android signing probes as separate revisions. Verify that Actions reports the stipulated job allocation and successful compiles. Match the workflow and compiler code to the implementation revision, verify removal of probe inputs, and record final-head Delivery. |
 | AC-05 | Run the existing `scripts/mobile-hosted.test.ts`, `scripts/mobile-delivery.test.ts` and relevant tests in `scripts/test_native_verification.py`, and compare the existing workflow admission and installed step selection. |
 
 ## Tasks
@@ -99,16 +103,7 @@ None yet.
 
 ## Open Questions
 
-### Q1: Should GitHub enforce the native dependency check before merge?
-
-**Recommendation:** A. Use the check during review. It can start working as soon as the workflow lands, with no change to who can merge other PRs.
-
-| Option | You get | It costs |
-| --- | --- | --- |
-| **A. Review check** | An exact-head compiler result that maintainers use when reviewing a dependency update. | A maintainer can still merge a PR despite a failed or missing check. |
-| **B. Required check** | GitHub blocks merges when the stable dependency check fails or has no result. | A separate repository rules change affects main-targeting PRs, and an unavailable check can block merges. |
-
-**Why this is yours:** This decides whether the repository's merge policy changes. Choosing B defines scope for the spec. The later setting change needs separate approval against the live configuration.
+None.
 
 ## Review Log
 
