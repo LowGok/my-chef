@@ -1,6 +1,6 @@
 ---
-status: draft
-status_description: "Independent review passed. Awaiting owner acceptance."
+status: planned
+status_description: "Accepted and ready for implementation planning."
 issue: https://github.com/LowGok/my-chef/issues/21
 goal: "GitHub Actions compiles the affected native platforms for dependency PRs without signing or publishing access."
 covers:
@@ -114,6 +114,7 @@ None.
 | 2026-12-07 | R-1 | spec | `2f2786d5f109400017fd8d0a6ced21d7ade10cf1` | unknown | procedural | One blocking and four should-fix findings. Model identity was not attested. |
 | 2026-12-07 | R-2 | spec | `1288547f17fd505ed1b3bf8b406c72829349cbed` | unknown | procedural | Two should-fix findings. Model identity was not attested. |
 | 2026-12-07 | R-3 | spec | `de720564ddda5dae624e14298dd625b8f48a0736` | unknown | procedural | No findings. Model identity was not attested. |
+| 2026-12-07 | R-3 | spec | `de720564ddda5dae624e14298dd625b8f48a0736` | n/a | n/a | accepted by owner |
 
 ### R-1
 
