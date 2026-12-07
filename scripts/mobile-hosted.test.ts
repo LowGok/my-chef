@@ -1,3 +1,9 @@
+import {
+  dependencyPlatforms,
+  dependencyRevision,
+  inspectDependencyMerge,
+  webCapacitorChanged,
+} from "./native-dependency-check";
 import { expect, test } from "bun:test";
 import {
   hostedInputs,
@@ -206,6 +212,141 @@ test("copied assets must match all reviewed bytes and contain only the two empty
     await rm(join(root, "unreviewed.js"));
     await writeFile(join(root, "index.html"), "changed");
     await expect(verifyCopiedNativeAssets(root, inventory)).rejects.toThrow();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("dependency PR paths select only the affected native platforms", () => {
+  const cases: [string, string[], ReturnType<typeof dependencyPlatforms>][] = [
+    ["#5", ["Dockerfile"], []],
+    ["#6", [".github/workflows/delivery.yml"], []],
+    ["#9", ["mobile/ios/App/CapApp-SPM/Package.swift",
+      "mobile/ios/App/App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"], ["ios-simulator"]],
+    ["#12", ["mobile/bun.lock", "mobile/package.json", "web/bun.lock", "web/package.json"], ["android", "ios-simulator"]],
+    ["#13", ["go.mod", "go.sum"], []],
+    ["#16", ["web/bun.lock", "web/package.json"], []],
+    ["#17", ["mobile/android/gradle/wrapper/gradle-wrapper.properties"], ["android"]],
+    ["#19", ["mobile/android/variables.gradle"], ["android"]],
+    ["#20", ["mobile/android/build.gradle", "mobile/android/capacitor-cordova-android-plugins/build.gradle"], ["android"]],
+    ["#47", ["Dockerfile"], []],
+    ["web source", ["web/src/native-runtime.ts"], []],
+    ["both", ["mobile/android/gradle/verification-metadata.xml", "mobile/ios/App/App.xcodeproj/project.pbxproj"], ["android", "ios-simulator"]],
+  ];
+  for (const [label, files, expected] of cases)
+    expect(dependencyPlatforms(files), label).toEqual(expected);
+  expect(dependencyPlatforms(["web/package.json"], true)).toEqual(["android", "ios-simulator"]);
+  expect(dependencyPlatforms(["web/bun.lock"], true)).toEqual(["android", "ios-simulator"]);
+});
+
+function webDependencyFixture(version = "8.6.0", tslib = "2.8.1", formatter = "3.9.10") {
+  return {
+    manifest: JSON.stringify({ dependencies: { "@capacitor/core": version }, devDependencies: { prettier: formatter } }),
+    lock: JSON.stringify({
+      workspaces: { "": { dependencies: { "@capacitor/core": "8.6.0" }, devDependencies: { prettier: formatter } } },
+      packages: {
+        "@capacitor/core": ["@capacitor/core@8.6.0", "", { dependencies: { tslib: "^2.1.0" } }, "integrity"],
+        tslib: [`tslib@${tslib}`, "", {}, "integrity"],
+        prettier: [`prettier@${formatter}`, "", {}, "integrity"],
+      },
+    }),
+  };
+}
+
+test("web declarations and reachable lock entries select Capacitor builds independently", () => {
+  const base = webDependencyFixture();
+  const declaration = webDependencyFixture("8.6.3");
+  const resolved = webDependencyFixture("8.6.0", "2.8.2");
+  const prettier = webDependencyFixture("8.6.0", "2.8.1", "3.10.2");
+  expect(declaration.lock).toBe(base.lock);
+  expect(resolved.manifest).toBe(base.manifest);
+  expect(dependencyPlatforms(["web/package.json"], webCapacitorChanged(base, declaration))).toEqual(["android", "ios-simulator"]);
+  expect(dependencyPlatforms(["web/bun.lock"], webCapacitorChanged(base, resolved))).toEqual(["android", "ios-simulator"]);
+  expect(webCapacitorChanged(base, prettier)).toBe(false);
+  expect(() => webCapacitorChanged(base, { ...prettier, lock: "{" })).toThrow();
+  expect(() => webCapacitorChanged(base, { ...prettier, lock: '{"packages":{}}' })).toThrow();
+});
+
+const publicRepo = { id: 1454481532, full_name: "LowGok/my-chef", private: false };
+
+function dependencyPayload(head: string, branch = "renovate/gradle", author = 29139614, title = "Update Gradle") {
+  return {
+    action: "opened",
+    repository: publicRepo,
+    pull_request: {
+      number: 17,
+      title,
+      user: { id: author },
+      head: { sha: head, ref: branch, repo: publicRepo },
+      base: { ref: "main", sha: "1".repeat(40) },
+    },
+  };
+}
+
+test("dependency workflow admits only the bot and explicit owner opt-in actions", () => {
+  const event = dependencyPayload("a".repeat(40));
+  const env = {
+    GITHUB_EVENT_NAME: "pull_request",
+    GITHUB_REPOSITORY: publicRepo.full_name,
+    GITHUB_SHA: "c".repeat(40),
+    GITHUB_REF: "refs/pull/17/merge",
+  };
+  expect(dependencyRevision(event, env)).toEqual({
+    number: 17, head: "a".repeat(40), commit: "c".repeat(40),
+  });
+  const pr = event.pull_request;
+  const ownerDraft = dependencyPayload(pr.head.sha, "ci/native-dependency-verification", 96194378, "[native-deps] Verify selected native dependencies");
+  expect(dependencyRevision(ownerDraft, env)?.head).toBe(pr.head.sha);
+  expect(dependencyRevision({ ...event, action: "synchronize" }, env)?.head).toBe(pr.head.sha);
+  expect(dependencyRevision({ ...event, action: "reopened" }, env)?.head).toBe(pr.head.sha);
+  expect(dependencyRevision({ ...event, action: "edited", changes: { base: { ref: { from: "next" } } } }, env)?.head).toBe(pr.head.sha);
+  expect(dependencyRevision({ ...ownerDraft, action: "edited", changes: { title: { from: "Verify selected native dependencies" } } }, env)).toBeNull();
+  expect(dependencyRevision(dependencyPayload(pr.head.sha, "feat/native-app-identity", 96194378, "Prepare MyChef native app identity beside Preview"), env)).toBeNull();
+  expect(dependencyRevision(dependencyPayload(pr.head.sha, "feat/subscription-billing", 96194378, "Add native Premium subscription checkout and restore"), env)).toBeNull();
+  expect(dependencyRevision(dependencyPayload(pr.head.sha, "renovate/fake", 1, "[native-deps] Impersonator"), env)).toBeNull();
+  expect(dependencyRevision({ ...event, pull_request: { ...pr, head: { ...pr.head, repo: { ...publicRepo, id: 1 } } } }, env)).toBeNull();
+  expect(dependencyRevision({ ...event, repository: { ...publicRepo, private: true } }, env)).toBeNull();
+  expect(dependencyRevision(event, { ...env, GITHUB_EVENT_NAME: "pull_request_target" })).toBeNull();
+  expect(() => dependencyRevision(event, { ...env, GITHUB_SHA: "refs/heads/main" })).toThrow();
+  expect(() => dependencyRevision(event, { ...env, GITHUB_REF: "refs/pull/18/merge" })).toThrow();
+});
+
+test("dependency selection compares GitHub's merge to the verified first parent", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mychef-dependency-merge-"));
+  function git(...args: string[]) {
+    const result = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args], { cwd: root });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    return result.stdout.toString().trim();
+  }
+  async function file(path: string, content: string) {
+    await mkdir(join(root, path, ".."), { recursive: true });
+    await writeFile(join(root, path), content);
+  }
+  try {
+    git("init", "--initial-branch=main");
+    await file("mobile/android/variables.gradle", "appcompat = '1'");
+    await file("mobile/ios/App/Package.swift", "let version = 1");
+    git("add", ".");
+    git("commit", "-m", "original main");
+    const oldBase = git("rev-parse", "HEAD");
+    git("switch", "-c", "renovate/gradle");
+    git("rm", "mobile/android/variables.gradle");
+    git("mv", "mobile/ios/App/Package.swift", "archived-package.txt");
+    git("commit", "-m", "remove and rename native files");
+    const head = git("rev-parse", "HEAD");
+    git("switch", "main");
+    await file("scripts/native-dependency-check.ts", "// Verifier landed after this dependency branch");
+    git("add", ".");
+    git("commit", "-m", "add verifier on main only");
+    const base = git("rev-parse", "HEAD");
+    git("merge", "--no-ff", "renovate/gradle", "-m", "merge candidate");
+    const commit = git("rev-parse", "HEAD");
+    const revision = { number: 17, head, commit };
+    expect(inspectDependencyMerge(root, revision)).toEqual({
+      ...revision, base, platforms: ["android", "ios-simulator"],
+    });
+    expect(() => inspectDependencyMerge(root, { ...revision, head: oldBase })).toThrow();
+    expect(() => inspectDependencyMerge(root, { ...revision, commit: "f".repeat(40) })).toThrow();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
