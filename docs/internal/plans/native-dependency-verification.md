@@ -1,7 +1,8 @@
 ---
-status: planned
-status_description: "Accepted and ready for implementation planning."
+status: in-progress
+status_description: "Implementation in progress on the native dependency check branch."
 issue: https://github.com/LowGok/my-chef/issues/21
+branch: ci/native-dependency-verification
 goal: "GitHub Actions compiles the affected native platforms for dependency PRs without signing or publishing access."
 covers:
   - .github/workflows/
