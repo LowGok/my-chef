@@ -112,6 +112,8 @@ After the first implementation review, obtain approval to publish the one featur
       Evidence: `bun test scripts/mobile-hosted.test.ts` failed on the missing dependency compiler before implementation. Then 28 Bun tests, 13 installed-verification fixture tests and the scoped strict TypeScript check passed. The CLI test saw a failed merge identity check exit nonzero without changing its prior output. Workflow token scope, merge refs, concurrency keys and unsigned command requirements passed static tests. Hosted compiler and runner allocation evidence remains open.
 - [x] T3 `README.md` - document and verify the maintainer's workflow admission, platform selection, current result and failure procedure (AC-01, AC-02, AC-03).
       Evidence: Checked the README workflow link against the actual tracked workflow, and checked the owner opt-in, platform selection, current merge receipt and strict-lock failure instructions against the T1 and T2 fixtures.
+- [ ] T4 `scripts/native-dependency-check.ts`, `scripts/mobile-hosted.test.ts` - reproduce and repair custom Android catalog selection and the Bun optional peer graph behavior, then run the native test fixtures (AC-01, AC-02).
+- [ ] T5 `.github/workflows/native-dependency-compile.yml` - on the separately approved draft, observe the web-only skip and both unsigned platform probes, including a failing Android resolution run, then record final-head Delivery (AC-03, AC-04).
 
 ## Open Questions
 
