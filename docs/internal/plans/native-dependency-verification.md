@@ -110,6 +110,7 @@ None.
 | Date | Review | Kind | Commit | Model | Isolation | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-07 | R-1 | spec | `2f2786d5f109400017fd8d0a6ced21d7ade10cf1` | unknown | procedural | One blocking and four should-fix findings. Model identity was not attested. |
+| 2026-12-07 | R-2 | spec | `1288547f17fd505ed1b3bf8b406c72829349cbed` | unknown | procedural | Two should-fix findings. Model identity was not attested. |
 
 ### R-1
 
@@ -147,6 +148,22 @@ SEVERITY: should-fix
 WHERE: Design, Rollout and evidence; AC-04; Test Plan; Open Questions, Q1 option B
 EVIDENCE: The pinned `conventions/delivery.md` uses one PR per feature. The spec leaves temporary PRs or an equivalent replay as possible sources of hosted evidence, but does not state when the single feature PR can be published in progress or what makes a separate verification delta evidence for the implementation under review. If option B is selected, GitHub can treat a conditionally skipped dependent job as successful for merge protection. AC-03's failed-platform check does not prove that the stable required check also fails.
 PROPOSAL: Define the expected draft and hosted verification sequence, including the exact approval and commit links. If the owner selects a required check, specify and exercise its outcomes for classifier failure, selected compile failure and a legitimate web-only skip before requesting the rule change.
+
+### R-2
+
+FINDING: F-01
+KIND: factual
+SEVERITY: should-fix
+WHERE: Owner summary, Scope, Design (Select platforms from the PR change), AC-01, Test Plan
+EVIDENCE: Issue #21 requests checks on selected dependency PRs. At lines 48 and 54–62, every same-repository PR is eligible and the Gradle and Xcode paths select jobs. The open feature PRs #44 and #37 both change `mobile/android/app/build.gradle` and `mobile/ios/App/App.xcodeproj/project.pbxproj`, which would select both platforms on a qualifying event alongside their existing feature checks. The current fixtures cover dependency PRs and would miss that overlap.
+PROPOSAL: Specify which PRs may enter the dependency lane and how the authorized feature-draft probes enter it. Test that the existing feature PRs cannot pick up a second compile through their changed paths alone.
+
+FINDING: F-02
+KIND: factual
+SEVERITY: should-fix
+WHERE: Owner summary, Design (Select platforms from the PR change), AC-01, AC-02, Test Plan
+EVIDENCE: The table at lines 60–62 selects both platforms for a Capacitor dependency change under `web/`, while AC-02 says a web-only dependency change starts no native compile. `web/package.json:15` declares `@capacitor/core`, and `web/bun.lock:30` records its dependency on `tslib`. The #12 fixture also changes `mobile/`, so it could pass even if the classifier ignored the web Capacitor graph. The Prettier fixture exercises only the skip.
+PROPOSAL: Define the web-only skip in terms of native dependency inputs. Test a PR that changes only the web `@capacitor/core` declaration and one that changes only its resolved dependency graph, with both platforms expected in each case.
 
 ## Sources
 
