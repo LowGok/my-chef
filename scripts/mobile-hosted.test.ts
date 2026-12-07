@@ -445,3 +445,26 @@ test("dependency workflow fails independently and keeps the selected merge and c
   expect(workflow.jobs.compile.steps.at(-1)?.run).toBe("bun scripts/mobile-compile.ts --dependency");
   expect(source).not.toMatch(/pull_request_target|secrets\.|id-token:|packages:|attestations:|environment:|upload-artifact|continue-on-error/);
 });
+
+test("custom Android Gradle version catalogs select Android only", () => {
+  expect(dependencyPlatforms(["mobile/android/gradle/dependencies.toml"])).toEqual(["android"]);
+});
+
+test("Bun Capacitor optional peers may be absent and still count when installed", () => {
+  function withOptionalPeer(input: ReturnType<typeof webDependencyFixture>, version?: string) {
+    const lock = input.lock.replace(
+      '"dependencies":{"tslib":"^2.1.0"}',
+      '"dependencies":{"tslib":"^2.1.0"},"peerDependencies":{"optional-package":"^1"},"optionalPeers":["optional-package"]',
+    );
+    return {
+      ...input,
+      lock: version
+        ? lock.replace('"packages":{', `"packages":{"optional-package":["optional-package@${version}","",{},"integrity"],`)
+        : lock,
+    };
+  }
+  const base = webDependencyFixture();
+  const prettier = webDependencyFixture("8.6.0", "2.8.1", "3.10.2");
+  expect(webCapacitorChanged(withOptionalPeer(base), withOptionalPeer(prettier))).toBe(false);
+  expect(webCapacitorChanged(withOptionalPeer(base, "1.0.0"), withOptionalPeer(base, "1.1.0"))).toBe(true);
+});

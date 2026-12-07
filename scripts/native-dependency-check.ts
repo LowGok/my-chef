@@ -120,11 +120,13 @@ function capacitorFingerprint(inputs: WebInputs) {
       throw new Error("Invalid entry in the Capacitor lock graph.");
     resolved.set(key, entry);
     const metadata = requiredFields(entry[2]);
+    const optionalPeers = metadata.optionalPeers ?? [];
+    if (!Array.isArray(optionalPeers) || optionalPeers.some((peer) => typeof peer !== "string"))
+      throw new Error("Invalid optional peers in the Capacitor lock graph.");
     for (const field of ["dependencies", "optionalDependencies", "peerDependencies"] as const) {
-      const peers = fieldDependencies(metadata, "peerDependenciesMeta");
       for (const dependency of Object.keys(fieldDependencies(metadata, field))) {
         const optional = field === "optionalDependencies" ||
-          (field === "peerDependencies" && fields(peers[dependency])?.optional === true);
+          (field === "peerDependencies" && optionalPeers.includes(dependency));
         visit(dependency, key, optional);
       }
     }
@@ -142,7 +144,7 @@ export function webCapacitorChanged(before: WebInputs, after: WebInputs): boolea
 function androidInput(path: string): boolean {
   if (!path.startsWith("mobile/android/")) return false;
   return /(?:^|\/)(?:gradlew(?:\.bat)?|gradle\.properties|gradle-wrapper\.(?:jar|properties)|verification-metadata\.xml|verification-keyring\.(?:gpg|keys))$/.test(path) ||
-    /\.(?:gradle(?:\.kts)?|lockfile|versions\.toml)$/.test(path);
+    /\.(?:gradle(?:\.kts)?|lockfile|toml)$/.test(path);
 }
 
 function iosInput(path: string): boolean {

@@ -92,7 +92,8 @@ After the first implementation review, obtain approval to publish the one featur
       Evidence: Independent review R-4 returned not verified.
 - [ ] AC-04: GitHub Actions shows the correct platform for a representative native dependency update, an unsigned Android compile with committed locks, and zero native build jobs for a representative web-only dependency update on the candidate workflow.
       Evidence: Independent review R-4 returned not verified.
-- [ ] AC-05: The existing label-triggered compile and installed-verification checks retain their behavior.
+- [x] AC-05: The existing label-triggered compile and installed-verification checks retain their behavior.
+      Evidence: The existing label, reminder and installed fixture tests passed in both the author run and independent R-4 review. Existing Native verification YAML and installed-verification script have no change from the claim.
 
 ## Test Plan
 
@@ -112,7 +113,8 @@ After the first implementation review, obtain approval to publish the one featur
       Evidence: `bun test scripts/mobile-hosted.test.ts` failed on the missing dependency compiler before implementation. Then 28 Bun tests, 13 installed-verification fixture tests and the scoped strict TypeScript check passed. The CLI test saw a failed merge identity check exit nonzero without changing its prior output. Workflow token scope, merge refs, concurrency keys and unsigned command requirements passed static tests. Hosted compiler and runner allocation evidence remains open.
 - [x] T3 `README.md` - document and verify the maintainer's workflow admission, platform selection, current result and failure procedure (AC-01, AC-02, AC-03).
       Evidence: Checked the README workflow link against the actual tracked workflow, and checked the owner opt-in, platform selection, current merge receipt and strict-lock failure instructions against the T1 and T2 fixtures.
-- [ ] T4 `scripts/native-dependency-check.ts`, `scripts/mobile-hosted.test.ts` - reproduce and repair custom Android catalog selection and the Bun optional peer graph behavior, then run the native test fixtures (AC-01, AC-02).
+- [x] T4 `scripts/native-dependency-check.ts`, `scripts/mobile-hosted.test.ts` - reproduce and repair custom Android catalog selection and the Bun optional peer graph behavior, then run the native test fixtures (AC-01, AC-02).
+      Evidence: The custom Gradle catalog and absent Bun optional-peer cases initially failed. After the fixes, all 30 Bun and 13 Python native fixtures passed. Strict TypeScript checks passed. The optional-peer case also detects a change to an installed peer.
 - [ ] T5 `.github/workflows/native-dependency-compile.yml` - on the separately approved draft, observe the web-only skip and both unsigned platform probes, including a failing Android resolution run, then record final-head Delivery (AC-03, AC-04).
 
 ## Open Questions
