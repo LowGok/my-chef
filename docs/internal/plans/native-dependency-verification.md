@@ -85,9 +85,13 @@ After the first implementation review, obtain approval to publish the one featur
 ## Acceptance Criteria
 
 - [ ] AC-01: For eligible dependency PRs, Android build dependency changes start only the Android compile, iOS build dependency changes start only the iOS Simulator compile, and shared Capacitor dependency changes start both. Feature PRs outside dependency admission start no dependency compile job.
+      Evidence: Independent review R-4 returned not met.
 - [ ] AC-02: A dependency change confined to the web that leaves native dependency inputs intact starts no native compile job. A classification failure is visible as a failed check.
+      Evidence: Independent review R-4 returned not met.
 - [ ] AC-03: Every dependency compile uses the event’s verified base, head and merge commit, runs without signing credentials or publishing privileges, and checks the committed dependency resolution. Both platforms build with signing disabled. A failed platform returns a failed check.
+      Evidence: Independent review R-4 returned not verified.
 - [ ] AC-04: GitHub Actions shows the correct platform for a representative native dependency update, an unsigned Android compile with committed locks, and zero native build jobs for a representative web-only dependency update on the candidate workflow.
+      Evidence: Independent review R-4 returned not verified.
 - [ ] AC-05: The existing label-triggered compile and installed-verification checks retain their behavior.
 
 ## Test Plan
@@ -121,6 +125,7 @@ None.
 | 2026-12-07 | R-2 | spec | `1288547f17fd505ed1b3bf8b406c72829349cbed` | unknown | procedural | Two should-fix findings. Model identity was not attested. |
 | 2026-12-07 | R-3 | spec | `de720564ddda5dae624e14298dd625b8f48a0736` | unknown | procedural | No findings. Model identity was not attested. |
 | 2026-12-07 | R-3 | spec | `de720564ddda5dae624e14298dd625b8f48a0736` | n/a | n/a | accepted by owner |
+| 2026-12-07 | R-4 | implementation | `d2ae39dee790985a969d1a73d4069d01503ef678` | unknown | procedural | Two selector findings and hosted proof pending. Model identity was not attested. |
 
 ### R-1
 
@@ -178,6 +183,42 @@ PROPOSAL: Define the web-only skip in terms of native dependency inputs. Test a 
 ### R-3
 
 NO FINDINGS
+
+### R-4
+
+CRITERION: AC-01 For eligible dependency PRs, Android build dependency changes start only the Android compile, iOS build dependency changes start only the iOS Simulator compile, and shared Capacitor dependency changes start both. Feature PRs outside dependency admission start no dependency compile job.
+VERDICT: not met
+EVIDENCE: `bun test scripts/mobile-build.test.ts scripts/mobile-java.test.ts scripts/mobile-hosted.test.ts scripts/mobile-delivery.test.ts` passed 28 tests at the target. A direct Bun call with only `mobile/android/gradle/dependencies.toml` returned an empty platform list. A Gradle version catalog imported from that path would miss its Android check.
+
+CRITERION: AC-02 A dependency change confined to the web that leaves native dependency inputs intact starts no native compile job. A classification failure is visible as a failed check.
+VERDICT: not met
+EVIDENCE: The existing Bun fixtures passed the ordinary Prettier skip and verified that an incorrect merge parent exits nonzero. A direct Bun fixture that updated only Prettier threw `Missing required package in the Capacitor lock graph` because the unchanged Capacitor entry declared an absent optional peer using Bun's `optionalPeers` field. The checked-in `web/bun.lock` already uses that field.
+
+CRITERION: AC-03 Every dependency compile uses the event’s verified base, head and merge commit, runs without signing credentials or publishing privileges, and checks the committed dependency resolution. Both platforms build with signing disabled. A failed platform returns a failed check.
+VERDICT: not verified
+EVIDENCE: The Bun tests and scoped strict TypeScript check passed at the target. I verified the two-parent Git proof, candidate-scoped concurrency key, read-only workflow token, credential-free checkout, strict Gradle command, and signing-disabled Xcode command. I observed no hosted Gradle or Xcode execution and no hosted selected-platform failure.
+
+CRITERION: AC-04 GitHub Actions shows the correct platform for a representative native dependency update, an unsigned Android compile with committed locks, and zero native build jobs for a representative web-only dependency update on the candidate workflow.
+VERDICT: not verified
+EVIDENCE: The hosted proof requires the three draft PR revisions in the accepted test plan. I observed no Actions runs for those revisions. The local selector and workflow tests do not establish hosted runner allocation or successful native compilation.
+
+CRITERION: AC-05 The existing label-triggered compile and installed-verification checks retain their behavior.
+VERDICT: met
+EVIDENCE: At the target, the existing owner-label, reminder, compile-plan and workflow-admission Bun tests passed. `PYTHONPATH=scripts python3 -m unittest -v test_native_verification.NativeVerificationTest` passed all 13 fixtures. The existing workflow and installed-verification script had no diff from the public claim. This proof covers the existing source and fixtures.
+
+FINDING: F-01
+KIND: factual
+SEVERITY: should-fix
+WHERE: `scripts/native-dependency-check.ts:142-145`
+EVIDENCE: The accepted design includes Android dependency catalogs. `dependencyPlatforms(["mobile/android/gradle/dependencies.toml"])` returned `[]`. Gradle permits catalogs imported from custom filenames and locations. [Gradle version catalogs](https://docs.gradle.org/current/userguide/version_catalogs.html#importing_a_catalog_from_a_file)
+PROPOSAL: Include supported custom catalog paths in Android selection, and add a single-file catalog update fixture that expects only Android.
+
+FINDING: F-02
+KIND: factual
+SEVERITY: should-fix
+WHERE: `scripts/native-dependency-check.ts:122-128`
+EVIDENCE: The selector checks `peerDependenciesMeta`, but Bun writes optional peer names in `optionalPeers`. A direct fixture with an unchanged Capacitor graph, one absent optional peer and a Prettier-only update threw `Missing required package in the Capacitor lock graph`. [Bun lockfile metadata](https://bun.sh/docs/pm/package-extensions#lockfile)
+PROPOSAL: Interpret Bun's `optionalPeers` array when traversing peer dependencies. Test that an absent optional peer permits the web-only skip and that a change to an installed optional peer still selects both platforms.
 
 ## Sources
 
