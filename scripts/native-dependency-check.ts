@@ -107,6 +107,8 @@ function capacitorFingerprint(inputs: WebInputs) {
   const resolved = new Map<string, unknown[]>();
 
   function visit(name: string, parent: string, optional: boolean) {
+    if (!/^(?:@[a-zA-Z0-9._~-]+\/)?[a-zA-Z0-9._~-]+$/.test(name))
+      throw new Error("Invalid package name in the Capacitor lock graph.");
     const key = resolvePackage(packages, name, parent);
     if (!key) {
       if (optional) return;

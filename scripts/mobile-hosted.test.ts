@@ -17,7 +17,9 @@ import { resolve } from "node:path";
 import {
   compileInputs,
   compilePlan,
+  dependencyCompilePlan,
   sanitizeCompilerLog,
+  verifyDependencyCompilerOutput,
 } from "./mobile-compile";
 
 test("a clean checkout includes the empty Cordova module required by Android Gradle", () => {
@@ -265,6 +267,8 @@ test("web declarations and reachable lock entries select Capacitor builds indepe
   expect(webCapacitorChanged(base, prettier)).toBe(false);
   expect(() => webCapacitorChanged(base, { ...prettier, lock: "{" })).toThrow();
   expect(() => webCapacitorChanged(base, { ...prettier, lock: '{"packages":{}}' })).toThrow();
+  const invalid = { ...base, lock: base.lock.replace('"tslib":"^2.1.0"', '"tslib/":"^2.1.0"') };
+  expect(() => webCapacitorChanged(base, invalid)).toThrow("Invalid package name");
 });
 
 const publicRepo = { id: 1454481532, full_name: "LowGok/my-chef", private: false };
@@ -335,7 +339,7 @@ test("dependency selection compares GitHub's merge to the verified first parent"
     git("commit", "-m", "remove and rename native files");
     const head = git("rev-parse", "HEAD");
     git("switch", "main");
-    await file("scripts/native-dependency-check.ts", "// Verifier landed after this dependency branch");
+    await file("scripts/native-dependency-check.ts", await Bun.file(join(import.meta.dir, "native-dependency-check.ts")).text());
     git("add", ".");
     git("commit", "-m", "add verifier on main only");
     const base = git("rev-parse", "HEAD");
@@ -347,7 +351,97 @@ test("dependency selection compares GitHub's merge to the verified first parent"
     });
     expect(() => inspectDependencyMerge(root, { ...revision, head: oldBase })).toThrow();
     expect(() => inspectDependencyMerge(root, { ...revision, commit: "f".repeat(40) })).toThrow();
+
+    const eventPath = join(root, "event.json");
+    const resultPath = join(root, "result.txt");
+    const payload = dependencyPayload(head);
+    payload.pull_request.base.sha = oldBase;
+    const run = () => Bun.spawnSync([process.execPath, "scripts/native-dependency-check.ts"], {
+      cwd: root,
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_REPOSITORY: publicRepo.full_name,
+        GITHUB_REF: "refs/pull/17/merge",
+        GITHUB_SHA: commit,
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_OUTPUT: resultPath,
+      },
+    });
+    await writeFile(eventPath, JSON.stringify(payload));
+    const valid = run();
+    expect(valid.exitCode).toBe(0);
+    expect(JSON.parse(valid.stdout.toString())).toMatchObject({ base, head, commit });
+    expect(await Bun.file(resultPath).text()).toBe('platforms=["android","ios-simulator"]\n');
+    payload.pull_request.head.sha = oldBase;
+    await writeFile(eventPath, JSON.stringify(payload));
+    const invalid = run();
+    expect(invalid.exitCode).toBe(1);
+    expect(invalid.stderr.toString()).toContain("Checkout does not match");
+    expect(await Bun.file(resultPath).text()).toBe('platforms=["android","ios-simulator"]\n');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("dependency compiler checks locked inputs without installing, packaging or signing", () => {
+  const android = dependencyCompilePlan("android", true);
+  expect(android).toContain("--dependency-verification=strict");
+  expect(android).toContain("-PmychefUnsignedDependencyCompile=true");
+  expect(android).toContain(":app:compileDebugSources");
+  expect(android).toContain(":app:checkDebugAarMetadata");
+  expect(android.join(" ")).not.toMatch(/--write-locks|--write-verification|assemble|:app:packageDebug|installDebug/);
+  expect(() => dependencyCompilePlan("android", false)).toThrow();
+  expect(() => dependencyCompilePlan("ios-device", true)).toThrow();
+  expect(dependencyCompilePlan("ios-simulator", false)).toContain("CODE_SIGNING_ALLOWED=NO");
+  expect(dependencyCompilePlan("ios-simulator", false)).toContain("-onlyUsePackageVersionsFromResolvedFile");
+
+  const successful = "> Task :app:checkDebugAarMetadata\n> Task :app:compileDebugSources\n";
+  expect(() => verifyDependencyCompilerOutput("android", successful)).not.toThrow();
+  expect(() => verifyDependencyCompilerOutput("android", successful + "> Task :app:validateSigningDebug\n")).toThrow();
+  expect(() => verifyDependencyCompilerOutput("android", successful + "> Task :app:packageDebug\n")).toThrow();
+  expect(() => verifyDependencyCompilerOutput("android", "> Task :app:compileDebugSources\n")).toThrow();
+  expect(() => verifyDependencyCompilerOutput("ios-simulator", "CodeSign /tmp/App.app\n")).toThrow();
+});
+
+test("dependency workflow fails independently and keeps the selected merge and credentials isolated", async () => {
+  const build = await Bun.file(join(import.meta.dir, "../mobile/android/app/build.gradle")).text();
+  expect(build).toMatch(/if \(providers\.gradleProperty\('mychefUnsignedDependencyCompile'\)\.orNull == 'true'\) \{\s*signingConfig = null\s*\}/);
+  const source = await Bun.file(join(import.meta.dir, "../.github/workflows/native-dependency-compile.yml")).text();
+  const workflow = Bun.YAML.parse(source) as {
+    on: Record<string, { types: string[]; branches: string[] }>;
+    permissions: Record<string, string>;
+    concurrency: { group: string };
+    jobs: Record<string, {
+      if: string;
+      needs?: string;
+      strategy?: { "fail-fast": boolean; matrix: { platform: string } };
+      steps: { uses?: string; run?: string; with?: Record<string, string | boolean | number> }[];
+    }>;
+  };
+  expect(Object.keys(workflow.on)).toEqual(["pull_request"]);
+  expect(workflow.on.pull_request.types).toEqual(["opened", "reopened", "synchronize", "edited"]);
+  expect(workflow.on.pull_request.branches).toEqual(["main"]);
+  expect(workflow.permissions).toEqual({ contents: "read" });
+  expect(workflow.concurrency.group).toContain("github.event.pull_request.number");
+  expect(workflow.concurrency.group).toContain("github.sha");
+  expect(workflow.jobs.compile.needs).toBe("select");
+  expect(workflow.jobs.compile.if).toContain("needs.select.outputs.platforms != '[]'");
+  expect(workflow.jobs.compile.strategy?.["fail-fast"]).toBe(false);
+  expect(workflow.jobs.compile.strategy?.matrix.platform).toContain("fromJSON(needs.select.outputs.platforms)");
+  for (const job of Object.values(workflow.jobs)) {
+    const checkout = job.steps[0];
+    expect(checkout.uses).toMatch(/^actions\/checkout@[a-f0-9]{40}$/);
+    expect(checkout.with).toEqual({
+      ref: "${{ github.sha }}",
+      "fetch-depth": 2,
+      "persist-credentials": false,
+    });
+    for (const step of job.steps) {
+      if (step.uses) expect(step.uses).toMatch(/@[a-f0-9]{40}$/);
+      if (step.run) expect(step.run).not.toContain("|| true");
+    }
+  }
+  expect(workflow.jobs.compile.steps.at(-1)?.run).toBe("bun scripts/mobile-compile.ts --dependency");
+  expect(source).not.toMatch(/pull_request_target|secrets\.|id-token:|packages:|attestations:|environment:|upload-artifact|continue-on-error/);
 });
