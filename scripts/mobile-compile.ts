@@ -155,6 +155,11 @@ export function verifyDependencyCompilerOutput(platform: "android" | "ios-simula
   if (!ran || releaseTask) throw new Error("Gradle output did not confirm unsigned Android compilation.");
 }
 
+export function supportedAndroidCompiler(output: string, dependency: boolean): boolean {
+  if (dependency) return /^openjdk version "21\.0\.13(?:\.1)?"(?:\s|$)/m.test(output);
+  return /version "21\.0\.13"/.test(output);
+}
+
 export function sanitizeCompilerLog(value: string) {
   return value
     .replace(/\x1b\[[0-9;]*m/g, "")
@@ -278,7 +283,7 @@ async function compile() {
     if (
       input.platform !== "android"
         ? tool !== `Xcode ${xcode[input.platform].version}\nBuild version ${xcode[input.platform].build}`
-        : !/version "21\.0\.13"/.test(tool)
+        : !supportedAndroidCompiler(tool, dependency)
     )
       stop();
     const pkg = JSON.parse(

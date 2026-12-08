@@ -115,7 +115,8 @@ After the first implementation review, obtain approval to publish the one featur
       Evidence: Checked the README workflow link against the actual tracked workflow, and checked the owner opt-in, platform selection, current merge receipt and strict-lock failure instructions against the T1 and T2 fixtures.
 - [x] T4 `scripts/native-dependency-check.ts`, `scripts/mobile-hosted.test.ts` - reproduce and repair custom Android catalog selection and the Bun optional peer graph behavior, then run the native test fixtures (AC-01, AC-02).
       Evidence: The custom Gradle catalog and absent Bun optional-peer cases initially failed. After the fixes, all 30 Bun and 13 Python native fixtures passed. Strict TypeScript checks passed. The optional-peer case also detects a change to an installed peer.
-- [ ] T6 `scripts/mobile-compile.ts`, `scripts/mobile-hosted.test.ts` - reproduce the hosted Android Java guard failure and support the observed Java patch for dependency compilation while preserving the original labelled check (AC-03, AC-05).
+- [x] T6 `scripts/mobile-compile.ts`, `scripts/mobile-hosted.test.ts` - reproduce the hosted Android Java guard failure and support the observed Java patch for dependency compilation while preserving the original labelled check (AC-03, AC-05).
+      Evidence: Draft #49 run 48026805425 verified merge 569dccf and an Android-only route, then supplied Temurin 21.0.13.1 where the compiler required 21.0.13. The targeted fixture failed first. Then 31 Bun tests, 13 Python fixtures and scoped strict TypeScript passed. The labelled lane still checks the original version. Hosted Android proof is pending.
 - [ ] T5 `.github/workflows/native-dependency-compile.yml` - on the separately approved draft, observe the web-only skip and both unsigned platform probes, including a failing Android resolution run, then record final-head Delivery (AC-03, AC-04).
 
 ## Open Questions

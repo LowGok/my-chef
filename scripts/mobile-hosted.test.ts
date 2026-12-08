@@ -18,6 +18,7 @@ import {
   compileInputs,
   compilePlan,
   dependencyCompilePlan,
+  supportedAndroidCompiler,
   sanitizeCompilerLog,
   verifyDependencyCompilerOutput,
 } from "./mobile-compile";
@@ -467,4 +468,15 @@ test("Bun Capacitor optional peers may be absent and still count when installed"
   const prettier = webDependencyFixture("8.6.0", "2.8.1", "3.10.2");
   expect(webCapacitorChanged(withOptionalPeer(base), withOptionalPeer(prettier))).toBe(false);
   expect(webCapacitorChanged(withOptionalPeer(base, "1.0.0"), withOptionalPeer(base, "1.1.0"))).toBe(true);
+});
+
+test("dependency Android compilation accepts the observed Java security patch only in its own lane", () => {
+  const prior = 'openjdk version "21.0.13" 2026-10-20 LTS';
+  const actual = 'openjdk version "21.0.13.1" 2026-11-17 LTS';
+  expect(supportedAndroidCompiler(prior, false)).toBe(true);
+  expect(supportedAndroidCompiler(prior, true)).toBe(true);
+  expect(supportedAndroidCompiler(actual, true)).toBe(true);
+  expect(supportedAndroidCompiler(actual, false)).toBe(false);
+  expect(supportedAndroidCompiler('openjdk version "21.0.14" 2027-01-19 LTS', true)).toBe(false);
+  expect(supportedAndroidCompiler('openjdk version "21.0.13.10" 2027-01-19 LTS', true)).toBe(false);
 });
