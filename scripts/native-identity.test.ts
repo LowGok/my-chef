@@ -4,7 +4,11 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeIdentity } from "./native-identity";
-import { createMobileConfig, prepareMobileBundle, verifyMobileBundle } from "./mobile-build";
+import {
+  createMobileConfig,
+  prepareMobileBundle,
+  verifyMobileBundle,
+} from "./mobile-build";
 
 const temporary: string[] = [];
 afterEach(async () => {
@@ -70,6 +74,53 @@ test("a selected identity cannot package a substituted app or invalid lane", asy
   const config = createMobileConfig("https://localhost:8990", "preview", "app");
   const invalid = {...config, appId: nativeIdentity("preview").appId};
   await expect(prepareMobileBundle(source, join(root,"out"), invalid, "b".repeat(40))).rejects.toThrow();
+});
+
+test("unsigned public bundle uses the exact production tuple and stays out of private delivery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mychef-public-bundle-"));
+  temporary.push(root);
+  const source = join(root, "source"), output = join(root, "candidate");
+  const commit = "c".repeat(40);
+  await mkdir(source);
+  await writeFile(join(source, "index.html"), "<html><head></head><body>Fixture</body></html>");
+
+  const script = join(import.meta.dir, "mobile-build.ts");
+  const run = (...args: string[]) => Bun.spawnSync([process.execPath, script, ...args]);
+  const prepared = run("prepare-public", source, output, commit);
+  expect(prepared.exitCode, prepared.stderr.toString()).toBe(0);
+  const { verifyPublicMobileBundle } = await import("./mobile-build");
+  const manifest = await verifyPublicMobileBundle(output);
+  expect(manifest.sourceCommit).toBe(commit);
+  expect(manifest.environment).toBe("production");
+  expect(manifest.identityLane).toBe("public-app");
+  expect(manifest.config.appId).toBe("dev.mychef.app");
+  expect(manifest.config.plugins.MyChefNative).toEqual({
+    apiOrigin: "https://mychef.dev",
+    identityLane: "public-app",
+  });
+  expect(manifest.config.server.url).toBeUndefined();
+  expect(manifest.config.server.allowNavigation).toEqual([]);
+  expect(manifest.config.ios.webContentsDebuggingEnabled).toBe(false);
+  expect(await readFile(join(output, "embedded", "index.html"), "utf8")).toContain("connect-src 'none'");
+  await expect(verifyMobileBundle(output)).rejects.toThrow();
+  expect(run("verify", output).exitCode).not.toBe(0);
+  expect(run("verify-public", output).exitCode).toBe(0);
+  expect(run("prepare", source, join(root, "wrong"), "https://mychef.dev", commit, "app").exitCode).not.toBe(0);
+  expect(run("prepare-public", source, join(root, "wrong"), commit, "https://localhost").exitCode).not.toBe(0);
+
+  const privateOutput = join(root, "pilot");
+  const pilot = await prepareMobileBundle(source, privateOutput,
+    createMobileConfig("https://localhost:8990", "preview", "app"), commit);
+  await expect(verifyMobileBundle(privateOutput)).resolves.toEqual(pilot);
+  await expect(verifyPublicMobileBundle(privateOutput)).rejects.toThrow();
+
+  const changed = structuredClone(manifest);
+  changed.config.plugins.MyChefNative.apiOrigin = "https://localhost:8990";
+  const {bundleSha256: _, ...evidence} = changed;
+  changed.bundleSha256 = createHash("sha256").update(JSON.stringify(evidence)).digest("hex");
+  await writeFile(join(output, "bundle-manifest.json"), JSON.stringify(changed));
+  await writeFile(join(output, "runtime-config.json"), JSON.stringify(changed.config));
+  await expect(verifyPublicMobileBundle(output)).rejects.toThrow();
 });
 
 test("native build commands bind package identity independently of the compile namespace", async () => {
