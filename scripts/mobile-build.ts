@@ -3,7 +3,6 @@ import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { nativeIdentity, type NativeIdentityLane } from "./native-identity";
 
-// No production target is available until the later native release review.
 export function createMobileConfig(
   origin: string,
   environment = "preview",
@@ -26,6 +25,20 @@ export function createMobileConfig(
     )
   )
     throw new Error("An explicit private HTTPS preview origin is required.");
+  return mobileConfig(url.origin, identity);
+}
+
+type BundleLane = NativeIdentityLane | "public-app";
+type BundleEnvironment = "preview" | "production";
+
+function publicMobileConfig() {
+  return mobileConfig("https://mychef.dev", { ...nativeIdentity("app"), lane: "public-app" });
+}
+
+function mobileConfig<L extends BundleLane>(
+  origin: string,
+  identity: { appId: string; appName: string; lane: L },
+) {
   return {
     appId: identity.appId,
     appName: identity.appName,
@@ -44,17 +57,17 @@ export function createMobileConfig(
       zoomEnabled: true,
     },
     ios: { webContentsDebuggingEnabled: false },
-    plugins: { MyChefNative: { apiOrigin: url.origin, identityLane: identity.lane } },
+    plugins: { MyChefNative: { apiOrigin: origin, identityLane: identity.lane } },
   };
 }
-type Config = ReturnType<typeof createMobileConfig>;
+type Config<L extends BundleLane> = ReturnType<typeof mobileConfig<L>>;
 type Asset = { path: string; sha256: string; bytes: number };
-type Manifest = {
+type Manifest<L extends BundleLane, E extends BundleEnvironment> = {
   version: 2;
-  identityLane: NativeIdentityLane;
-  environment: "preview";
+  identityLane: L;
+  environment: E;
   sourceCommit: string;
-  config: Config;
+  config: Config<L>;
   assets: Asset[];
   bundleSha256: string;
 };
@@ -100,15 +113,9 @@ function inspect(path: string, data: Uint8Array) {
 export async function prepareMobileBundle(
   source: string,
   destination: string,
-  config: Config,
+  config: Config<NativeIdentityLane>,
   sourceCommit: string,
-): Promise<Manifest> {
-  const src = resolve(source),
-    dest = resolve(destination);
-  if (dest === src || src.startsWith(dest + "/") || dest.startsWith(src + "/"))
-    throw new Error("Separate native output from source.");
-  if (!/^[a-f0-9]{40}$/.test(sourceCommit))
-    throw new Error("An exact source commit is required.");
+): Promise<Manifest<NativeIdentityLane, "preview">> {
   const canonicalConfig = createMobileConfig(
     config.plugins.MyChefNative.apiOrigin,
     "preview",
@@ -116,6 +123,22 @@ export async function prepareMobileBundle(
   );
   if (JSON.stringify(config) !== JSON.stringify(canonicalConfig))
     throw new Error("Unsupported native configuration.");
+  return prepareBundle(source, destination, canonicalConfig, sourceCommit, "preview");
+}
+
+async function prepareBundle<L extends BundleLane, E extends BundleEnvironment>(
+  source: string,
+  destination: string,
+  config: Config<L>,
+  sourceCommit: string,
+  environment: E,
+): Promise<Manifest<L, E>> {
+  const src = resolve(source),
+    dest = resolve(destination);
+  if (dest === src || src.startsWith(dest + "/") || dest.startsWith(src + "/"))
+    throw new Error("Separate native output from source.");
+  if (!/^[a-f0-9]{40}$/.test(sourceCommit))
+    throw new Error("An exact source commit is required.");
   const content = new Map<string, Uint8Array>();
   let total = 0;
   for (const path of await files(src)) {
@@ -156,9 +179,9 @@ export async function prepareMobileBundle(
   const evidence = {
     version: 2 as const,
     identityLane: config.plugins.MyChefNative.identityLane,
-    environment: "preview" as const,
+    environment,
     sourceCommit,
-    config: canonicalConfig,
+    config,
     assets,
   };
   const manifest = {
@@ -167,7 +190,7 @@ export async function prepareMobileBundle(
   };
   await writeFile(
     join(dest, "runtime-config.json"),
-    JSON.stringify(canonicalConfig, null, 2) + "\n",
+    JSON.stringify(config, null, 2) + "\n",
   );
   await writeFile(
     join(dest, "bundle-manifest.json"),
@@ -176,27 +199,38 @@ export async function prepareMobileBundle(
   return manifest;
 }
 
-export async function verifyMobileBundle(
+export function verifyMobileBundle(destination: string) {
+  return verifyBundle(destination, "preview", (origin, lane: NativeIdentityLane) =>
+    createMobileConfig(origin, "preview", lane),
+  );
+}
+
+export function verifyPublicMobileBundle(destination: string) {
+  return verifyBundle(destination, "production", publicMobileConfig);
+}
+
+async function verifyBundle<L extends BundleLane, E extends BundleEnvironment>(
   destination: string,
-): Promise<Manifest> {
-  const manifest: Manifest = JSON.parse(
+  environment: E,
+  configFor: (origin: string, lane: L) => Config<L>,
+): Promise<Manifest<L, E>> {
+  const manifest: Manifest<L, E> = JSON.parse(
     await readFile(join(destination, "bundle-manifest.json"), "utf8"),
   );
   const { bundleSha256, ...evidence } = manifest;
   if (
     manifest.version !== 2 ||
-    !["preview", "app"].includes(manifest.identityLane) ||
-    manifest.environment !== "preview" ||
+    manifest.environment !== environment ||
     !/^[a-f0-9]{40}$/.test(manifest.sourceCommit) ||
     digest(JSON.stringify(evidence)) !== bundleSha256
   )
     throw new Error("Invalid native bundle identity.");
-  const canonicalConfig = createMobileConfig(
+  const canonicalConfig = configFor(
     manifest.config.plugins.MyChefNative.apiOrigin,
-    "preview",
     manifest.identityLane,
   );
   if (
+    canonicalConfig.plugins.MyChefNative.identityLane !== manifest.identityLane ||
     JSON.stringify(canonicalConfig) !== JSON.stringify(manifest.config) ||
     JSON.stringify(
       JSON.parse(
@@ -220,41 +254,35 @@ export async function verifyMobileBundle(
   return manifest;
 }
 
-if (import.meta.main) {
-  const [command, source, destination, origin, commit, ...extra] =
-    process.argv.slice(2);
-  if (command === "verify" && source && !destination) {
-    const result = await verifyMobileBundle(source);
-    console.log(
-      JSON.stringify({
-        sourceCommit: result.sourceCommit,
-        bundleSha256: result.bundleSha256,
-        environment: result.environment,
-      }),
-    );
-  } else if (
-    command === "prepare" &&
-    source &&
-    destination &&
-    origin &&
-    commit &&
-    extra.length <= 1
-  ) {
-    const result = await prepareMobileBundle(
+async function runBundleCommand(args: string[]) {
+  const [command, source, destination, originOrCommit, commit, ...extra] = args;
+  if (command === "verify" && source && args.length === 2)
+    return verifyMobileBundle(source);
+  if (command === "verify-public" && source && args.length === 2)
+    return verifyPublicMobileBundle(source);
+  if (command === "prepare-public" && source && destination && originOrCommit && args.length === 4)
+    return prepareBundle(source, destination, publicMobileConfig(), originOrCommit, "production");
+  if (command === "prepare" && source && destination && originOrCommit && commit && extra.length <= 1)
+    return prepareMobileBundle(
       source,
       destination,
-      createMobileConfig(origin, "preview", nativeIdentity(extra[0] ?? "preview").lane),
+      createMobileConfig(originOrCommit, "preview", nativeIdentity(extra[0] ?? "preview").lane),
       commit,
     );
-    console.log(
-      JSON.stringify({
-        sourceCommit: result.sourceCommit,
-        bundleSha256: result.bundleSha256,
-        environment: result.environment,
-      }),
-    );
-  } else
-    throw new Error(
-      "Usage: bun scripts/mobile-build.ts prepare <web-app> <generated-dir> <private-https-origin> <commit> [preview|app] | verify <generated-dir>",
-    );
+  throw new Error([
+    "Usage: bun scripts/mobile-build.ts",
+    "  prepare <web-app> <generated-dir> <private-https-origin> <commit> [preview|app]",
+    "  prepare-public <web-app> <generated-dir> <commit>",
+    "  verify <generated-dir>",
+    "  verify-public <generated-dir>",
+  ].join("\n"));
+}
+
+if (import.meta.main) {
+  const result = await runBundleCommand(process.argv.slice(2));
+  console.log(JSON.stringify({
+    sourceCommit: result.sourceCommit,
+    bundleSha256: result.bundleSha256,
+    environment: result.environment,
+  }));
 }
