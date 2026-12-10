@@ -5,6 +5,7 @@ import ast
 import http.server
 import json
 import re
+import ssl
 import threading
 import types
 from contextlib import closing
@@ -15,6 +16,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 import plistlib
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -224,7 +226,8 @@ class NativeVerificationTest(unittest.TestCase):
             }))
             with patch.object(installed, "command") as command:
                 with self.assertRaisesRegex(RuntimeError, "Unexpected simulator app identity"):
-                    installed.ios(root, None, root / "fake-ca.pem", root / "fake-package.zip")
+                    installed.ios(root, None, root / "fake-ca.pem", root / "fake-package.zip",
+                                  has_fixture_activity=lambda: False)
             command.assert_called_once_with("/usr/bin/ditto", "-x", "-k", str(root / "fake-package.zip"), str(root))
 
     def test_ui_driver_uses_the_same_sdk_adb_as_the_installed_fixture(self):
@@ -253,6 +256,82 @@ class NativeVerificationTest(unittest.TestCase):
                 adb = unittest.mock.Mock(return_value=foreground)
                 self.assertFalse(probe.dismiss_system_ui_anr(adb))
                 adb.assert_called_once_with("shell", "dumpsys", "window", "displays")
+
+    def test_fixture_connection_sets_recovery_fence_before_tls_processing(self):
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                server = object.__new__(installed.FixtureHTTPS)
+                server.connection_accepted = threading.Event()
+                server.rejected_tls = []
+                server.context = unittest.mock.Mock()
+                raw, wrapped, peer = unittest.mock.Mock(), object(), ("127.0.0.1", 49152)
+
+                def wrap(sock, *, server_side):
+                    self.assertTrue(server.connection_accepted.is_set())
+                    self.assertIs(sock, raw)
+                    self.assertTrue(server_side)
+                    if rejected:
+                        error = ssl.SSLError("fixture handshake refused")
+                        error.reason = "FIXTURE_HANDSHAKE_REFUSED"
+                        raise error
+                    return wrapped
+
+                server.context.wrap_socket.side_effect = wrap
+                with patch.object(http.server.ThreadingHTTPServer, "get_request", return_value=(raw, peer)):
+                    if rejected:
+                        with self.assertRaises(ssl.SSLError):
+                            server.get_request()
+                        raw.close.assert_called_once_with()
+                        self.assertEqual(len(server.rejected_tls), 1)
+                    else:
+                        self.assertEqual(server.get_request(), (wrapped, peer))
+                        self.assertEqual(server.rejected_tls, [])
+                self.assertTrue(server.connection_accepted.is_set())
+
+    def test_initial_ios_launch_reboots_once_only_if_no_fixture_activity(self):
+        timeout = subprocess.TimeoutExpired("simctl launch", 150)
+        launch = unittest.mock.Mock(side_effect=[timeout, "fixture pid"])
+        reboot = unittest.mock.Mock()
+        with redirect_stdout(io.StringIO()):
+            result = installed.launch_ios_initial(launch, reboot, lambda: False)
+        self.assertEqual(result, "fixture pid")
+        self.assertEqual(launch.call_count, 2)
+        reboot.assert_called_once_with()
+
+    def test_initial_ios_launch_never_reboots_after_fixture_activity(self):
+        timeout = subprocess.TimeoutExpired("simctl launch", 150)
+        launch = unittest.mock.Mock(side_effect=timeout)
+        reboot = unittest.mock.Mock()
+        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+            installed.launch_ios_initial(launch, reboot, lambda: True)
+        self.assertIs(raised.exception, timeout)
+        launch.assert_called_once_with()
+        reboot.assert_not_called()
+
+    def test_initial_ios_launch_stops_if_fixture_activity_arrives_during_reboot(self):
+        timeout = subprocess.TimeoutExpired("simctl launch", 150)
+        launch = unittest.mock.Mock(side_effect=timeout)
+        reboot = unittest.mock.Mock()
+        activity = unittest.mock.Mock(side_effect=[False, True])
+        with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.TimeoutExpired) as raised:
+            installed.launch_ios_initial(launch, reboot, activity)
+        self.assertIs(raised.exception, timeout)
+        launch.assert_called_once_with()
+        reboot.assert_called_once_with()
+
+    def test_initial_ios_launch_has_one_recovery_and_does_not_replace_validation(self):
+        timeout = subprocess.TimeoutExpired("simctl launch", 150)
+        launch = unittest.mock.Mock(side_effect=timeout)
+        reboot = unittest.mock.Mock()
+        with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.TimeoutExpired):
+            installed.launch_ios_initial(launch, reboot, lambda: False)
+        self.assertEqual(launch.call_count, 2)
+        reboot.assert_called_once_with()
+        launch = unittest.mock.Mock(side_effect=RuntimeError("fixture app launch refused"))
+        reboot.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "fixture app launch refused"):
+            installed.launch_ios_initial(launch, reboot, lambda: False)
+        reboot.assert_not_called()
 
     def test_launch_failure_keeps_original_error_and_captures_device_evidence(self):
         output = io.StringIO()
