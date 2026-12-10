@@ -95,11 +95,20 @@ func validateLifecycleJournal(ctx context.Context, external *Store, binding stri
 	if err := external.SQL.QueryRowContext(ctx, "SELECT version,binding FROM lifecycle_journal_meta WHERE singleton=1").Scan(&version, &saved); err != nil || version != 3 && (!allowLegacy || version != 1 && version != 2) || saved != binding {
 		return ErrLifecycleJournal
 	}
-	rows, err := external.SQL.QueryContext(ctx, "SELECT id,incarnation,kind,target,root,provider,started_ns,finished,confirmed,cleanup_ns FROM lifecycle_work LIMIT 0")
-	if err != nil {
+	var hasDeletionTable bool
+	if err := external.SQL.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_deletions')").Scan(&hasDeletionTable); err != nil || !hasDeletionTable {
 		return ErrLifecycleJournal
 	}
-	_ = rows.Close()
+	for _, query := range []string{
+		"SELECT operation,incarnation,state,created_ns FROM lifecycle_deletions LIMIT 0",
+		"SELECT id,incarnation,kind,target,root,provider,started_ns,finished,confirmed,cleanup_ns FROM lifecycle_work LIMIT 0",
+	} {
+		rows, err := external.SQL.QueryContext(ctx, query)
+		if err != nil {
+			return ErrLifecycleJournal
+		}
+		_ = rows.Close()
+	}
 	if version >= 2 {
 		rows, err := external.SQL.QueryContext(ctx, "SELECT delivery_type,purpose FROM lifecycle_work LIMIT 0")
 		if err != nil {
@@ -125,6 +134,89 @@ func validateLifecycleJournal(ctx context.Context, external *Store, binding stri
 	}
 	return nil
 }
+
+// CheckLifecycleMigrationPair is read-only and accepts known lifecycle layouts
+// before the primary schema is upgraded. The operator holds both file locks.
+func (s *Store) CheckLifecycleMigrationPair(ctx context.Context, path string) error {
+	version, err := s.migrationStartVersion(ctx)
+	if err != nil {
+		return err
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil || absolute == s.Path {
+		return ErrLifecycleJournal
+	}
+	info, statErr := os.Lstat(absolute)
+	missing := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !missing {
+		return ErrLifecycleJournal
+	}
+	var hasBinding bool
+	if err := s.SQL.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_binding')").Scan(&hasBinding); err != nil {
+		return ErrLifecycleJournal
+	}
+	const firstLifecycleSchema = 12
+	if hasBinding != (version >= firstLifecycleSchema) {
+		return ErrLifecycleJournal
+	}
+	if !hasBinding {
+		if missing {
+			return nil
+		}
+		return ErrLifecycleJournal
+	}
+	var binding, stage string
+	if err := s.SQL.QueryRowContext(ctx, "SELECT binding,stage FROM lifecycle_binding WHERE singleton=1").Scan(&binding, &stage); err != nil || !opaqueLifecycleID(binding) {
+		return ErrLifecycleJournal
+	}
+	if missing {
+		if stage == "new" {
+			return nil
+		}
+		return ErrLifecycleJournal
+	}
+	journal, err := s.openLifecycleProbe(ctx, absolute, info, binding, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = journal.Close() }()
+	// A matching binding is insufficient when the journal predates deletion
+	// proofs present in the authoritative primary.
+	rows, err := s.SQL.QueryContext(ctx, "SELECT operation,incarnation FROM lifecycle_operations")
+	if err != nil {
+		return ErrLifecycleJournal
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var operation, incarnation string
+		var retained bool
+		if err := rows.Scan(&operation, &incarnation); err != nil {
+			return ErrLifecycleJournal
+		}
+		if err := journal.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lifecycle_deletions
+WHERE operation=? AND incarnation=? AND state IN ('prepared','committed'))`, operation, incarnation).Scan(&retained); err != nil || !retained {
+			return ErrLifecycleJournal
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Store) openLifecycleProbe(ctx context.Context, path string, info os.FileInfo, binding string, allowLegacy bool) (*Store, error) {
+	appInfo, err := os.Stat(s.Path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || os.SameFile(info, appInfo) {
+		return nil, ErrLifecycleJournal
+	}
+	probe, err := OpenReadOnly(path)
+	if err != nil {
+		return nil, ErrLifecycleJournal
+	}
+	if err = validateLifecycleJournal(ctx, probe, binding, allowLegacy); err != nil {
+		_ = probe.Close()
+		return nil, err
+	}
+	return probe, nil
+}
+
 func (s *Store) lifecycleJournal(ctx context.Context, path string, initialize, readOnly, priorSnapshot bool) (*LifecycleJournal, error) {
 	if err := s.checkSchema(ctx, priorSnapshot); err != nil {
 		return nil, ErrLifecycleJournal
@@ -150,18 +242,9 @@ func (s *Store) lifecycleJournal(ctx context.Context, path string, initialize, r
 	}
 	var external *Store
 	if !fresh {
-		appInfo, appErr := os.Stat(s.Path)
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || appErr != nil || os.SameFile(info, appInfo) {
-			return nil, ErrLifecycleJournal
-		}
-		// Inspect an existing candidate read-only before changing its journal mode
-		// or pragmas. A wrong file must remain byte-identical.
-		probe, e := OpenReadOnly(absolute)
+		// Check an existing candidate before changing SQLite pragmas.
+		probe, e := s.openLifecycleProbe(ctx, absolute, info, binding, initialize)
 		if e != nil {
-			return nil, ErrLifecycleJournal
-		}
-		if e = validateLifecycleJournal(ctx, probe, binding, initialize); e != nil {
-			_ = probe.Close()
 			return nil, e
 		}
 		if readOnly {
