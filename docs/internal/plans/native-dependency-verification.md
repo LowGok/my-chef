@@ -85,13 +85,13 @@ After the first implementation review, obtain approval to publish the one featur
 ## Acceptance Criteria
 
 - [ ] AC-01: For eligible dependency PRs, Android build dependency changes start only the Android compile, iOS build dependency changes start only the iOS Simulator compile, and shared Capacitor dependency changes start both. Feature PRs outside dependency admission start no dependency compile job.
-      Evidence: Independent review R-5 returned met.
+      Evidence: Independent review R-6 returned met.
 - [ ] AC-02: A dependency change confined to the web that leaves native dependency inputs intact starts no native compile job. A classification failure is visible as a failed check.
-      Evidence: Independent review R-5 returned met.
+      Evidence: Independent review R-6 returned met.
 - [ ] AC-03: Every dependency compile uses the event’s verified base, head and merge commit, runs without signing credentials or publishing privileges, and checks the committed dependency resolution. Both platforms build with signing disabled. A failed platform returns a failed check.
-      Evidence: Independent review R-5 returned not verified, pending hosted evidence.
+      Evidence: Independent review R-6 returned not verified, pending hosted evidence.
 - [ ] AC-04: GitHub Actions shows the correct platform for a representative native dependency update, an unsigned Android compile with committed locks, and zero native build jobs for a representative web-only dependency update on the candidate workflow.
-      Evidence: Independent review R-5 returned not verified, pending hosted evidence.
+      Evidence: Independent review R-6 returned not verified, pending hosted evidence.
 - [x] AC-05: The existing label-triggered compile and installed-verification checks retain their behavior.
       Evidence: The existing label, reminder and installed fixture tests passed in both the author run and independent R-4 review. Existing Native verification YAML and installed-verification script have no change from the claim.
 
@@ -115,6 +115,8 @@ After the first implementation review, obtain approval to publish the one featur
       Evidence: Checked the README workflow link against the actual tracked workflow, and checked the owner opt-in, platform selection, current merge receipt and strict-lock failure instructions against the T1 and T2 fixtures.
 - [x] T4 `scripts/native-dependency-check.ts`, `scripts/mobile-hosted.test.ts` - reproduce and repair custom Android catalog selection and the Bun optional peer graph behavior, then run the native test fixtures (AC-01, AC-02).
       Evidence: The custom Gradle catalog and absent Bun optional-peer cases initially failed. After the fixes, all 30 Bun and 13 Python native fixtures passed. Strict TypeScript checks passed. The optional-peer case also detects a change to an installed peer.
+- [x] T6 `scripts/mobile-compile.ts`, `scripts/mobile-hosted.test.ts` - reproduce the hosted Android Java guard failure and support the observed Java patch for dependency compilation while preserving the original labelled check (AC-03, AC-05).
+      Evidence: Draft #49 run 48026805425 verified merge 569dccf and an Android-only route, then supplied Temurin 21.0.13.1 where the compiler required 21.0.13. The targeted fixture failed first. Then 31 Bun tests, 13 Python fixtures and scoped strict TypeScript passed. The labelled lane still checks the original version. Hosted Android proof is pending.
 - [ ] T5 `.github/workflows/native-dependency-compile.yml` - on the separately approved draft, observe the web-only skip and both unsigned platform probes, including a failing Android resolution run, then record final-head Delivery (AC-03, AC-04).
 
 ## Open Questions
@@ -131,6 +133,7 @@ None.
 | 2026-12-07 | R-3 | spec | `de720564ddda5dae624e14298dd625b8f48a0736` | n/a | n/a | accepted by owner |
 | 2026-12-07 | R-4 | implementation | `d2ae39dee790985a969d1a73d4069d01503ef678` | unknown | procedural | Two selector findings and hosted proof pending. Model identity was not attested. |
 | 2026-12-07 | R-5 | implementation | `3e64d4faeba624a5f920bd6af54ba8c4ceae05ce` | unknown | procedural | Three criteria met. Hosted proof pending on two. Model identity was not attested. |
+| 2026-12-09 | R-6 | implementation | `1d159db3cdca00dab2ed22e5bbe19411fc40aafb` | unknown | procedural | Three criteria met. Hosted proof pending on two. Model identity was not attested. |
 
 ### R-1
 
@@ -246,6 +249,28 @@ EVIDENCE: The accepted test plan calls for three hosted draft PR revisions. I ob
 CRITERION: AC-05 The existing label-triggered compile and installed-verification checks retain their behavior.
 VERDICT: met
 EVIDENCE: The existing owner-label, reminder, compile-plan and workflow-admission Bun tests passed at the target. `PYTHONPATH=scripts python3 -m unittest -v test_native_verification.NativeVerificationTest` passed all 13 fixtures. The existing workflow and installed-verification script had no diff from the public claim.
+
+### R-6
+
+CRITERION: AC-01 For eligible dependency PRs, Android build dependency changes start only the Android compile, iOS build dependency changes start only the iOS Simulator compile, and shared Capacitor dependency changes start both. Feature PRs outside dependency admission start no dependency compile job.
+VERDICT: met
+EVIDENCE: All 31 Bun tests passed at the target, including Android, iOS, shared Capacitor, custom catalog and feature-PR exclusion cases. The workflow consumes the selector's array directly as the compile matrix. The historical draft logs confirm Android-only and iOS-only selection. The target changes the Java version guard and leaves the selector and workflow unchanged.
+
+CRITERION: AC-02 A dependency change confined to the web that leaves native dependency inputs intact starts no native compile job. A classification failure is visible as a failed check.
+VERDICT: met
+EVIDENCE: I inspected draft #49 run 48026147269. The selector recorded an empty platform array for the Prettier probe, and the compile job was skipped. At the target, the Bun fixtures passed the absent optional-peer and unrelated web-lock cases, rejected malformed metadata, and observed an incorrect merge parent exiting nonzero. The selector has no failure override.
+
+CRITERION: AC-03 Every dependency compile uses the event’s verified base, head and merge commit, runs without signing credentials or publishing privileges, and checks the committed dependency resolution. Both platforms build with signing disabled. A failed platform returns a failed check.
+VERDICT: not verified
+EVIDENCE: The scoped strict TypeScript check passed. I ran the existing Temurin JDK and confirmed that its real 21.0.13.1 output is admitted only by the dependency lane. The Android command requires strict Gradle verification and sets the unsigned property. I verified the checkout identity checks, read-only token, and disabled checkout credential persistence. The prior iOS log reports successful unsigned compilation with locked resolution. The earlier Android probe failed at Java admission, before Gradle. I observed no hosted Android compile or failing Gradle resolution probe at the repaired candidate.
+
+CRITERION: AC-04 GitHub Actions shows the correct platform for a representative native dependency update, an unsigned Android compile with committed locks, and zero native build jobs for a representative web-only dependency update on the candidate workflow.
+VERDICT: not verified
+EVIDENCE: Earlier draft receipts show a skipped native compile for the Prettier probe, an unsigned iOS Simulator success for the Swift dependency probe, and Android-only selection for the Android probe. The Android job stopped at the old Java guard. The public draft head was still `5b35417e6362d7426ee8b0e47d43c2505ffe02ae` when I checked. The probe input changes are absent from the repaired candidate. A hosted Android success and final-head Delivery remain unverified.
+
+CRITERION: AC-05 The existing label-triggered compile and installed-verification checks retain their behavior.
+VERDICT: met
+EVIDENCE: All 13 focused Python native-verification tests passed. The existing owner-label, reminder and installed-plan Bun fixtures passed. The labelled workflow and installed-verification script have no diff from the public claim. The actual JDK check and version fixtures confirm that the labelled lane still accepts 21.0.13 and rejects 21.0.13.1.
 
 ## Sources
 
