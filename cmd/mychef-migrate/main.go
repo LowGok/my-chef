@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -116,26 +117,69 @@ func run() error {
 	if os.Args[1] != "up" {
 		return fmt.Errorf("unsupported command")
 	}
-	s, err := store.Open(*path, true)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = s.Close() }()
-	unlock, err := store.LockApplication(s.Path)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err = s.Migrate(ctx); err != nil {
-		return err
-	}
-	if err = prepareLifecycle(ctx, s, *lifecycle); err != nil {
+	if err := upgradeApplication(ctx, *path, *lifecycle); err != nil {
 		return err
 	}
 	fmt.Println("Database schema and lifecycle journal are initialized.")
 	return nil
+}
+
+// The rollback boundary is the first primary write. Hold both locks and
+// authenticate any existing pair before opening it read-write.
+func upgradeApplication(ctx context.Context, path, journalPath string) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	journalPath, err = filepath.Abs(journalPath)
+	if err != nil {
+		return err
+	}
+	if path == journalPath {
+		return store.ErrLifecycleJournal
+	}
+	unlock, err := store.LockApplication(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	unlockJournal, err := store.LockApplication(journalPath)
+	if err != nil {
+		return err
+	}
+	defer unlockJournal()
+
+	if err := checkUpgradePair(ctx, path, journalPath); err != nil {
+		return err
+	}
+	s, err := store.Open(path, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.Migrate(ctx); err != nil {
+		return err
+	}
+	return prepareLifecycleLocked(ctx, s, journalPath)
+}
+
+func checkUpgradePair(ctx context.Context, path, journalPath string) error {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		if _, journalErr := os.Lstat(journalPath); errors.Is(journalErr, os.ErrNotExist) {
+			return nil
+		}
+		return store.ErrLifecycleJournal
+	} else if err != nil {
+		return err
+	}
+	probe, err := store.OpenReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = probe.Close() }()
+	return probe.CheckLifecycleMigrationPair(ctx, journalPath)
 }
 
 func prepareLifecycle(ctx context.Context, s *store.Store, path string) error {
@@ -144,6 +188,10 @@ func prepareLifecycle(ctx context.Context, s *store.Store, path string) error {
 		return err
 	}
 	defer unlockJournal()
+	return prepareLifecycleLocked(ctx, s, path)
+}
+
+func prepareLifecycleLocked(ctx context.Context, s *store.Store, path string) error {
 	journal, err := s.InitializeLifecycleJournal(ctx, path)
 	if err != nil {
 		return err
