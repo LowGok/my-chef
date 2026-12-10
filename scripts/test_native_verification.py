@@ -5,6 +5,7 @@ import ast
 import http.server
 import json
 import re
+import ssl
 import threading
 import types
 from contextlib import closing
@@ -15,6 +16,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 import plistlib
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -30,6 +32,50 @@ import native_fixture_account
 
 
 class NativeVerificationTest(unittest.TestCase):
+    def test_identity_install_receipt_cannot_adopt_another_lane(self):
+        for lane, app_id in (("preview", "com.gkldevelopment.mychef.preview"), ("app", "dev.mychef.app")):
+            receipt = {"platform": "android", "compilation": "passed", "packagedAppId": app_id,
+                       "candidate": {"identityLane": lane, "appId": app_id}}
+            installed.verify_identity_receipt(receipt, "android", lane)
+            with self.assertRaises(ValueError):
+                installed.verify_identity_receipt(receipt, "android", "preview" if lane == "app" else "app")
+            with self.assertRaises(ValueError):
+                installed.verify_identity_receipt({**receipt, "packagedAppId": "another.app"}, "android", lane)
+            with self.assertRaises(ValueError):
+                installed.verify_identity_receipt(receipt, "ios-simulator", lane)
+
+    def test_identity_workflow_covers_both_lanes_without_signing(self):
+        workflow = (ROOT / ".github/workflows/native-compile.yml").read_text()
+        self.assertIn("NATIVE_IDENTITY_LANE: ${{ matrix.identityLane }}", workflow)
+        self.assertIn("native-identity-compile", workflow)
+        self.assertIn("native-identity-installed", workflow)
+        self.assertIn("NATIVE_IDENTITY_PR", workflow)
+        self.assertIn("matrix.identityLane }}-${{ matrix.platform", workflow)
+        self.assertIn("github.event.repository.private == false", workflow)
+        self.assertNotIn("secrets.", workflow)
+
+    def test_identity_android_cache_reuses_only_exact_reviewed_dependencies(self):
+        workflow = (ROOT / ".github/workflows/native-compile.yml").read_text()
+        restore_step = workflow.index("      - name: Restore locked Android dependencies")
+        compile_step = workflow.index("      - name: Compile without tests or distribution")
+        save_step = workflow.index("      - name: Save locked Android dependencies")
+        self.assertLess(restore_step, compile_step)
+        self.assertLess(compile_step, save_step)
+        restore = workflow[restore_step:compile_step]
+        save = workflow[save_step:workflow.index("      - uses: actions/setup-go", save_step)]
+        self.assertIn("matrix.platform == 'android'", restore)
+        self.assertIn("startsWith(github.event.label.name, 'native-identity-')", restore)
+        self.assertIn("github.event.pull_request.head.sha", restore)
+        self.assertIn("matrix.identityLane", restore)
+        self.assertNotIn("restore-keys:", restore)
+        self.assertIn("github.event.label.name == 'native-identity-compile'", save)
+        self.assertIn("steps.gradle_cache_size.outputs.within_limit == 'true'", save)
+        self.assertIn("steps.gradle_cache.outputs.cache-primary-key", save)
+        for step in (restore, save):
+            paths = re.findall(r"^            (~/.gradle/[^\n]+)", step, re.MULTILINE)
+            self.assertEqual(paths, ["~/.gradle/caches/modules-2/files-2.1",
+                                     "~/.gradle/caches/modules-2/metadata-2.*"])
+
     def test_ios_notification_actions_reach_the_same_handler_on_scene_connection(self):
         # The simulator fixture injects an opaque reference after launch and
         # cannot detect a missing UIKit cold-start callback.
@@ -180,7 +226,8 @@ class NativeVerificationTest(unittest.TestCase):
             }))
             with patch.object(installed, "command") as command:
                 with self.assertRaisesRegex(RuntimeError, "Unexpected simulator app identity"):
-                    installed.ios(root, None, root / "fake-ca.pem", root / "fake-package.zip")
+                    installed.ios(root, None, root / "fake-ca.pem", root / "fake-package.zip",
+                                  has_fixture_activity=lambda: False)
             command.assert_called_once_with("/usr/bin/ditto", "-x", "-k", str(root / "fake-package.zip"), str(root))
 
     def test_ui_driver_uses_the_same_sdk_adb_as_the_installed_fixture(self):
@@ -209,6 +256,82 @@ class NativeVerificationTest(unittest.TestCase):
                 adb = unittest.mock.Mock(return_value=foreground)
                 self.assertFalse(probe.dismiss_system_ui_anr(adb))
                 adb.assert_called_once_with("shell", "dumpsys", "window", "displays")
+
+    def test_fixture_connection_sets_recovery_fence_before_tls_processing(self):
+        for rejected in (False, True):
+            with self.subTest(rejected=rejected):
+                server = object.__new__(installed.FixtureHTTPS)
+                server.connection_accepted = threading.Event()
+                server.rejected_tls = []
+                server.context = unittest.mock.Mock()
+                raw, wrapped, peer = unittest.mock.Mock(), object(), ("127.0.0.1", 49152)
+
+                def wrap(sock, *, server_side):
+                    self.assertTrue(server.connection_accepted.is_set())
+                    self.assertIs(sock, raw)
+                    self.assertTrue(server_side)
+                    if rejected:
+                        error = ssl.SSLError("fixture handshake refused")
+                        error.reason = "FIXTURE_HANDSHAKE_REFUSED"
+                        raise error
+                    return wrapped
+
+                server.context.wrap_socket.side_effect = wrap
+                with patch.object(http.server.ThreadingHTTPServer, "get_request", return_value=(raw, peer)):
+                    if rejected:
+                        with self.assertRaises(ssl.SSLError):
+                            server.get_request()
+                        raw.close.assert_called_once_with()
+                        self.assertEqual(len(server.rejected_tls), 1)
+                    else:
+                        self.assertEqual(server.get_request(), (wrapped, peer))
+                        self.assertEqual(server.rejected_tls, [])
+                self.assertTrue(server.connection_accepted.is_set())
+
+    def test_initial_ios_launch_reboots_once_only_if_no_fixture_activity(self):
+        timeout = subprocess.TimeoutExpired("simctl launch", 150)
+        launch = unittest.mock.Mock(side_effect=[timeout, "fixture pid"])
+        reboot = unittest.mock.Mock()
+        with redirect_stdout(io.StringIO()):
+            result = installed.launch_ios_initial(launch, reboot, lambda: False)
+        self.assertEqual(result, "fixture pid")
+        self.assertEqual(launch.call_count, 2)
+        reboot.assert_called_once_with()
+
+    def test_initial_ios_launch_never_reboots_after_fixture_activity(self):
+        timeout = subprocess.TimeoutExpired("simctl launch", 150)
+        launch = unittest.mock.Mock(side_effect=timeout)
+        reboot = unittest.mock.Mock()
+        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+            installed.launch_ios_initial(launch, reboot, lambda: True)
+        self.assertIs(raised.exception, timeout)
+        launch.assert_called_once_with()
+        reboot.assert_not_called()
+
+    def test_initial_ios_launch_stops_if_fixture_activity_arrives_during_reboot(self):
+        timeout = subprocess.TimeoutExpired("simctl launch", 150)
+        launch = unittest.mock.Mock(side_effect=timeout)
+        reboot = unittest.mock.Mock()
+        activity = unittest.mock.Mock(side_effect=[False, True])
+        with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.TimeoutExpired) as raised:
+            installed.launch_ios_initial(launch, reboot, activity)
+        self.assertIs(raised.exception, timeout)
+        launch.assert_called_once_with()
+        reboot.assert_called_once_with()
+
+    def test_initial_ios_launch_has_one_recovery_and_does_not_replace_validation(self):
+        timeout = subprocess.TimeoutExpired("simctl launch", 150)
+        launch = unittest.mock.Mock(side_effect=timeout)
+        reboot = unittest.mock.Mock()
+        with redirect_stdout(io.StringIO()), self.assertRaises(subprocess.TimeoutExpired):
+            installed.launch_ios_initial(launch, reboot, lambda: False)
+        self.assertEqual(launch.call_count, 2)
+        reboot.assert_called_once_with()
+        launch = unittest.mock.Mock(side_effect=RuntimeError("fixture app launch refused"))
+        reboot.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "fixture app launch refused"):
+            installed.launch_ios_initial(launch, reboot, lambda: False)
+        reboot.assert_not_called()
 
     def test_launch_failure_keeps_original_error_and_captures_device_evidence(self):
         output = io.StringIO()
@@ -288,23 +411,29 @@ class NativeFixtureProxyTest(unittest.TestCase):
                        if isinstance(node, ast.FunctionDef) and node.name == 'fixture')
         proxy = next(node for node in fixture.body
                      if isinstance(node, ast.ClassDef) and node.name == 'Proxy')
-        with tempfile.TemporaryDirectory(prefix='mychef-offline-proxy-') as scratch:
-            state = Path(scratch)
-            (state / 'native-network-offline').touch()
-            namespace = dict(http=http, re=re, state=state)
-            exec(compile(ast.Module(body=[proxy], type_ignores=[]),
-                         'actual-offline-fixture-proxy', 'exec'), namespace)
-            with http.server.ThreadingHTTPServer(('127.0.0.1', 0), namespace['Proxy']) as server:
-                worker = threading.Thread(target=lambda: server.serve_forever(poll_interval=.01), daemon=True)
-                worker.start()
-                try:
-                    with closing(http.client.HTTPConnection(*server.server_address, timeout=2)) as client:
-                        client.request('GET', '/api/native/v1/session')
-                        with self.assertRaises(http.client.RemoteDisconnected):
-                            client.getresponse()
-                finally:
-                    server.shutdown()
-                    worker.join(timeout=2)
+        for lane in ("preview", "app"):
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory(prefix='mychef-offline-proxy-') as scratch:
+                state = Path(scratch)
+                (state / 'native-network-offline').touch()
+                namespace = dict(http=http, re=re, state=state, LANE=lane)
+                exec(compile(ast.Module(body=[proxy], type_ignores=[]),
+                             'actual-offline-fixture-proxy', 'exec'), namespace)
+                with http.server.ThreadingHTTPServer(('127.0.0.1', 0), namespace['Proxy']) as server:
+                    worker = threading.Thread(target=lambda: server.serve_forever(poll_interval=.01), daemon=True)
+                    worker.start()
+                    try:
+                        prefix = '/api/native/app/v1/' if lane == "app" else '/api/native/v1/'
+                        with closing(http.client.HTTPConnection(*server.server_address, timeout=2)) as client:
+                            client.request('GET', prefix + 'session')
+                            with self.assertRaises(http.client.RemoteDisconnected):
+                                client.getresponse()
+                        wrong = '/api/native/v1/' if lane == "app" else '/api/native/app/v1/'
+                        with closing(http.client.HTTPConnection(*server.server_address, timeout=2)) as client:
+                            client.request('GET', wrong + 'session')
+                            self.assertEqual(client.getresponse().status, 404)
+                    finally:
+                        server.shutdown()
+                        worker.join(timeout=2)
 
     def test_actual_proxy_preserves_native_headers_and_bounds_photo_response_loss(self):
         module = ast.parse((ROOT / 'scripts/test_native_installed.py').read_text())
@@ -350,7 +479,7 @@ class NativeFixtureProxyTest(unittest.TestCase):
                     server=http.server,
                     client=types.SimpleNamespace(HTTPConnection=Client)),
                 re=re, state=Path(scratch), closing=closing, events=[], PLATFORM="android",
-                journeys=False, json=json, shopping_lock=threading.Lock(),
+                journeys=False, json=json, LANE="preview", shopping_lock=threading.Lock(),
                 shopping_sync={})
             exec(compile(ast.Module(body=[proxy], type_ignores=[]),
                          'actual-installed-fixture-proxy', 'exec'), namespace)

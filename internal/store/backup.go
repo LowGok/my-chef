@@ -269,6 +269,12 @@ func Restore(ctx context.Context, backup, destination string, options ...Account
 			if err := tx.Exec("DELETE FROM native_families").Error; err != nil {
 				return err
 			}
+			// A snapshot can predate an operator's withdrawal.
+			if err := tx.Exec(`UPDATE native_identity_policy
+SET revision=revision+1, active=0, sync_until=0, sync_revision=0
+WHERE id=1 AND (active=1 OR sync_until<>0 OR sync_revision<>0)`).Error; err != nil {
+				return err
+			}
 			// Fixture authorization is ephemeral across a restore, even when
 			// the account and its configured test lease are still valid.
 			if err := tx.Exec("UPDATE reminder_preferences SET current_enabled=0,advance_enabled=0,revision=revision+1").Error; err != nil {
