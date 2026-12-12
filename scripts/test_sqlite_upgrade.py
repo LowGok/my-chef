@@ -184,7 +184,10 @@ def main():
                 original.backup(candidate)
             migrate(CACHE / "mychef-migrate", "up", "--db", upgraded)
             with sqlite3.connect(upgraded) as candidate:
-                assert candidate.execute("SELECT version,dirty FROM schema_migrations").fetchone() == (32, 0)
+                assert candidate.execute("SELECT version,dirty FROM schema_migrations").fetchone() == (36, 0)
+                assert candidate.execute("""
+                    SELECT revision,active,sync_until,sync_revision FROM public_native_identity_policy
+                """).fetchall() == [(0, 0, 0, 0)], "upgraded database did not keep public native access closed"
                 assert candidate.execute("SELECT count(*) FROM users WHERE isNewsletterOnly <> 0").fetchone()[0] == 0
                 assert candidate.execute("SELECT COUNT(*) FROM entitlement_grants").fetchone()[0] == 0
                 assert candidate.execute("SELECT count(*) FROM newsletter_identity_namespace").fetchone()[0] == 0
@@ -281,7 +284,8 @@ def main():
                     assert db.execute("SELECT COUNT(*) FROM users WHERE email_key='upgrade@example.test'").fetchone()[0] == 0
                     assert db.execute("SELECT COUNT(*) FROM meals").fetchone()[0] == 0
                     assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        print(json.dumps({"outcome": "passed", "baselineSchema": 3, "checks": ["accounts and password login",
+        print(json.dumps({"outcome": "passed", "baselineSchema": 3, "candidateSchema": 36,
+            "checks": ["accounts and password login", "public native access starts closed",
             "restricted legacy sessions and mailbox verification", "durable verified sessions", "exact recipe quantities", "favorites and next-week queue", "shopping basket",
             "owner isolation", "candidate upgrade", "pre-incarnation restore rejection", "process restart", "online backup and fresh restore",
             "SQLite integrity and foreign keys", "stable account incarnations", "deleted-account restore blocks login and recovery", "unrelated account survives deletion replay", "no repeated generation", "no PostgreSQL or paid APIs"]}))
