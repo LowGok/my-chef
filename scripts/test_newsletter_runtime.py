@@ -152,7 +152,8 @@ def main():
         # Preserve genuinely issued-but-expired account work in the old copy.
         # The restore command itself must remove it before any server can sweep.
         expired_canary = "expired-signup-runtime-canary@example.test"
-        sql("INSERT INTO signup_proofs VALUES('restore-expired','restore-expired-hash','restore-expired-tag',2,NULL,?)", (expired_canary,))
+        sql("INSERT INTO signup_proofs(id,hash,address_tag,expires,consumed,draft) "
+            "VALUES('restore-expired','restore-expired-hash','restore-expired-tag',2,NULL,?)", (expired_canary,))
         sql("INSERT INTO email_outbox(key,recipient,template,data,state,next_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
             ("signup/restore-expired", expired_canary, "signup-proof/v1", '{"expires":2}', "accepted", 1, 1, 1))
         snapshot = state / "before-erasure.db"
