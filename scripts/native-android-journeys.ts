@@ -524,7 +524,7 @@ async function coreJourneys() {
     await page.getByLabel("Number of meals", { exact: true }).fill("2");
     await activate("Review menu");
     try {
-      await expect(button("Plan my week")).toBeVisible();
+      await expect(button("Allow for this plan")).toBeVisible();
     } catch (error) {
       if (await page.getByText(interruptedConnection, { exact: true }).count())
         throw new Error("Planner review stopped on a connection interruption.");
@@ -534,7 +534,7 @@ async function coreJourneys() {
         );
       throw error;
     }
-    await activate("Plan my week");
+    await activate("Allow for this plan");
     const recipe = page
       .getByRole("button", { name: /^Open Lemon garden pasta$/ })
       .first();
@@ -890,7 +890,7 @@ async function mediaJourneys() {
           .locator(".personal-version")
           .first(),
       ).toBeVisible();
-      await activate("Plan my week");
+      await activate("Allow for this plan");
       await expect(button("Open Carrot soup")).toBeVisible({ timeout: 60_000 });
       await button("Shopping list").click();
       await expect.poll(shoppingWeekInUrl).toBe(importedWeek);

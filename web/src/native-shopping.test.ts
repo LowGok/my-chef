@@ -86,19 +86,22 @@ function fixture() {
   });
   let stored: NativeShoppingSnapshot | null = null;
   let fail = false;
+  let pending = false;
   let generation = crypto.randomUUID();
   const writes: (NativeShoppingSnapshot | null)[] = [];
   const bridge: NativeShoppingBridge = {
     async readShopping() {
-      return { value: structuredClone(stored), generation };
+      return { value: pending ? null : structuredClone(stored), generation };
     },
     async clearShopping() {
+      if (pending) throw new Error("recovery pending");
       stored = null;
       generation = crypto.randomUUID();
       return { generation };
     },
     async writeShopping({ value, generation: expected }) {
       if (fail) throw new Error("private OS details");
+      if (pending) throw new Error("recovery pending");
       if (expected !== generation) throw new Error("stale native write");
       stored = structuredClone(value);
       writes.push(structuredClone(value));
@@ -106,6 +109,23 @@ function fixture() {
   };
   return {
     bridge,
+    async commit(input: {
+      expected: NativeShoppingSnapshot | null;
+      value: NativeShoppingSnapshot;
+      generation: string;
+    }) {
+      if (JSON.stringify(input.expected) !== JSON.stringify(stored))
+        throw new Error("public store changed before transfer");
+      await bridge.writeShopping(input);
+      pending = true;
+      generation = crypto.randomUUID();
+      return { generation };
+    },
+    async finish() {
+      if (!pending) throw new Error("recovery has no committed state");
+      pending = false;
+      generation = crypto.randomUUID();
+    },
     writes,
     stored: () => stored,
     fail: (value: boolean) => {
@@ -113,6 +133,320 @@ function fixture() {
     },
   };
 }
+
+function updateSnapshot(
+  accountInstance = profile.accountInstance!,
+  list = packet(),
+): NativeShoppingSnapshot {
+  const owner = { ...profile, accountInstance };
+  return {
+    version: 1,
+    accountId: owner.id,
+    accountInstance,
+    payload: JSON.stringify({
+      version: 1,
+      entries: {
+        "mychef.shopping.owner": JSON.stringify({
+          profile: owner,
+          week: list.base.week,
+          verified: true,
+        }),
+        [`mychef.shopping.list.${owner.id}.${list.base.week}`]:
+          JSON.stringify(list),
+      },
+    }),
+  };
+}
+
+test("pilot update commits the queue and receipt before retirement and resumes after interruption", async () => {
+  const os = fixture();
+  const source = updateSnapshot();
+  const receipt = "b".repeat(64);
+  let attempts = 0;
+  const recovery = {
+    owner: {
+      accountId: source.accountId,
+      accountInstance: source.accountInstance,
+    },
+    source,
+    receipt,
+    assertCurrent() {},
+    commit: os.commit,
+    async retire(value: string) {
+      expect(value).toBe(receipt);
+      expect(JSON.parse(os.stored()!.payload).pilotRecovery).toBeUndefined();
+      if (++attempts === 1)
+        throw new Error("synthetic interruption after commit");
+      await os.finish();
+    },
+  };
+  await expect(
+    openNativeShoppingStorage(os.bridge, recovery),
+  ).rejects.toThrow();
+  expect(os.writes).toHaveLength(1);
+  expect((await os.bridge.readShopping()).value).toBeNull();
+  const fallback = await openNativeShoppingStorage(os.bridge);
+  expect(fallback.length).toBe(0);
+  await expect(os.bridge.clearShopping()).rejects.toThrow("recovery pending");
+  await expect(
+    os.bridge.writeShopping(await os.bridge.readShopping()),
+  ).rejects.toThrow("recovery pending");
+  setShoppingStorage(
+    await openNativeShoppingStorage(os.bridge, { ...recovery, source: null }),
+  );
+  expect(attempts).toBe(2);
+  expect(os.writes).toHaveLength(1);
+  expect(loadShoppingCache(profile.id, packet().base.week)?.queue).toEqual(
+    packet().queue.map((operation) => ({
+      ...operation,
+      analyticsRevision: null,
+    })),
+  );
+});
+
+test("pilot update preserves current public state and deduplicates existing operation keys", async () => {
+  const os = fixture();
+  const { generation } = await os.bridge.readShopping();
+  const existing = packet();
+  existing.base.revision = 8;
+  existing.queue.push({
+    ...existing.queue[0],
+    key: "already-queued-in-public",
+  });
+  await os.bridge.writeShopping({
+    value: updateSnapshot(profile.accountInstance!, existing),
+    generation,
+  });
+  const pilot = packet();
+  pilot.queue.unshift({ ...pilot.queue[0], key: "pending-from-pilot" });
+  const source = updateSnapshot(profile.accountInstance!, pilot);
+  setShoppingStorage(
+    await openNativeShoppingStorage(os.bridge, {
+      owner: {
+        accountId: source.accountId,
+        accountInstance: source.accountInstance,
+      },
+      source,
+      receipt: "b".repeat(64),
+      assertCurrent() {},
+      commit: os.commit,
+      retire: os.finish,
+    }),
+  );
+  const restored = loadShoppingCache(profile.id, existing.base.week)!;
+  expect(restored.base.revision).toBe(8);
+  expect(restored.queue.map((op) => op.key)).toEqual([
+    "pending-from-pilot",
+    "same-offline-operation",
+    "already-queued-in-public",
+  ]);
+  saveShoppingCache(profile.id, existing.base.week, { ...restored, queue: [] });
+  await flushShoppingCache();
+  expect(JSON.parse(os.stored()!.payload).pilotRecovery).toBeUndefined();
+});
+
+test("a recreated account cannot transfer or retire a pilot vault", async () => {
+  const os = fixture();
+  const source = updateSnapshot();
+  const storage = await openNativeShoppingStorage(os.bridge, {
+    owner: { accountId: source.accountId, accountInstance: "f".repeat(32) },
+    source,
+    receipt: "b".repeat(64),
+    assertCurrent() {},
+    commit: os.commit,
+    async retire() {
+      throw new Error("unexpected retirement");
+    },
+  });
+  expect(storage.length).toBe(0);
+  expect(os.writes).toHaveLength(0);
+});
+
+test("a queue under the wrong embedded week fails before either vault changes", async () => {
+  const os = fixture();
+  const source = updateSnapshot();
+  const contents = JSON.parse(source.payload);
+  const key = `mychef.shopping.list.${source.accountId}.${packet().base.week}`;
+  const list = JSON.parse(contents.entries[key]);
+  list.base.week = "2026-11-16";
+  contents.entries[key] = JSON.stringify(list);
+  const malformed = { ...source, payload: JSON.stringify(contents) };
+  await expect(
+    openNativeShoppingStorage(os.bridge, {
+      owner: {
+        accountId: source.accountId,
+        accountInstance: source.accountInstance,
+      },
+      source: malformed,
+      receipt: "b".repeat(64),
+      assertCurrent() {},
+      commit: os.commit,
+      async retire() {
+        throw new Error("malformed source must stay available");
+      },
+    }),
+  ).rejects.toThrow("Shopping could not be saved securely");
+  expect(os.writes).toHaveLength(0);
+});
+
+test("the matching owner can finish if the Pilot file was retired just before interruption", async () => {
+  const os = fixture();
+  const source = updateSnapshot();
+  const owner = {
+    accountId: source.accountId,
+    accountInstance: source.accountInstance,
+  };
+  const receipt = "b".repeat(64);
+  let pilotPresent = true;
+  const recovery = { owner, receipt, assertCurrent() {}, commit: os.commit };
+  await expect(
+    openNativeShoppingStorage(os.bridge, {
+      ...recovery,
+      source,
+      async retire() {
+        pilotPresent = false;
+        throw new Error("interrupted after protected Pilot retirement");
+      },
+    }),
+  ).rejects.toThrow();
+  expect(pilotPresent).toBeFalse();
+  expect((await os.bridge.readShopping()).value).toBeNull();
+  setShoppingStorage(
+    await openNativeShoppingStorage(os.bridge, {
+      ...recovery,
+      source: null,
+      retire: os.finish,
+    }),
+  );
+  expect(loadShoppingCache(profile.id, packet().base.week)?.queue).toHaveLength(
+    1,
+  );
+  expect(os.writes).toHaveLength(1);
+});
+
+test("a rollback sync after irreversible retirement cannot re-import the Pilot snapshot", async () => {
+  const os = fixture();
+  let pilot: NativeShoppingSnapshot | null = updateSnapshot();
+  const owner = {
+    accountId: pilot.accountId,
+    accountInstance: pilot.accountInstance,
+  };
+  const recover = {
+    owner,
+    source: pilot,
+    receipt: "b".repeat(64),
+    assertCurrent() {},
+    commit: os.commit,
+    async retire() {
+      // The native store durably hides the Pilot file before exposing pending edits.
+      pilot = null;
+      await os.finish();
+    },
+  };
+  setShoppingStorage(await openNativeShoppingStorage(os.bridge, recover));
+  expect(pilot).toBeNull();
+  const compatibleFallback = await openNativeShoppingStorage(os.bridge);
+  setShoppingStorage(compatibleFallback);
+  const synced = packet();
+  saveShoppingCache(profile.id, synced.base.week, { ...synced, queue: [] });
+  await flushShoppingCache();
+  setShoppingStorage(await openNativeShoppingStorage(os.bridge));
+  expect(loadShoppingCache(profile.id, synced.base.week)?.queue).toEqual([]);
+});
+
+test("a changed public vault during pilot recovery cannot be overwritten or retire the source", async () => {
+  const os = fixture();
+  const source = updateSnapshot();
+  const changed = packet();
+  changed.base.revision = 42;
+  const newer = updateSnapshot(profile.accountInstance!, changed);
+  let retired = false;
+  await expect(
+    openNativeShoppingStorage(os.bridge, {
+      owner: {
+        accountId: source.accountId,
+        accountInstance: source.accountInstance,
+      },
+      source,
+      receipt: "b".repeat(64),
+      assertCurrent() {},
+      async commit(input) {
+        await os.bridge.writeShopping({
+          generation: input.generation,
+          value: newer,
+        });
+        return os.commit(input);
+      },
+      async retire() {
+        retired = true;
+      },
+    }),
+  ).rejects.toThrow();
+  expect(os.stored()).toEqual(newer);
+  expect(os.writes).toHaveLength(1);
+  expect(retired).toBeFalse();
+});
+
+test("withdrawal after protected commit leaves the Pilot vault available for the next eligible login", async () => {
+  const os = fixture();
+  const source = updateSnapshot();
+  let active = true;
+  let retired = false;
+  const recovery = {
+    owner: {
+      accountId: source.accountId,
+      accountInstance: source.accountInstance,
+    },
+    source,
+    receipt: "b".repeat(64),
+    assertCurrent() {
+      if (!active) throw new Error("synthetic policy withdrawal");
+    },
+    async commit(input: Parameters<typeof os.commit>[0]) {
+      const committed = await os.commit(input);
+      active = false;
+      return committed;
+    },
+    async retire() {
+      retired = true;
+      await os.finish();
+    },
+  };
+  await expect(
+    openNativeShoppingStorage(os.bridge, recovery),
+  ).rejects.toThrow();
+  expect(retired).toBeFalse();
+  expect(os.writes).toHaveLength(1);
+  active = true;
+  await openNativeShoppingStorage(os.bridge, { ...recovery, source: null });
+  expect(retired).toBeTrue();
+  expect(os.writes).toHaveLength(1);
+});
+
+test("the committed update fences a writer that opened the public vault before the transfer", async () => {
+  const os = fixture();
+  const stale = await openNativeShoppingStorage(os.bridge);
+  const source = updateSnapshot();
+  const receipt = "b".repeat(64);
+  await openNativeShoppingStorage(os.bridge, {
+    owner: {
+      accountId: source.accountId,
+      accountInstance: source.accountInstance,
+    },
+    source,
+    receipt,
+    assertCurrent() {},
+    commit: os.commit,
+    retire: os.finish,
+  });
+  stale.setItem(
+    "mychef.shopping.owner",
+    JSON.stringify({ profile, week: packet().base.week }),
+  );
+  await expect(stale.flush()).rejects.toThrow();
+  expect(JSON.parse(os.stored()!.payload).pilotRecovery).toBeUndefined();
+  expect(os.writes).toHaveLength(1);
+});
 
 test("native ordinary shopping and exact pending edits survive relaunch across cached weeks", async () => {
   const os = fixture();
@@ -341,9 +675,11 @@ test("each installation retains only its own pending edits for the same account"
   expect(loadShoppingCache(profile.id, week)).toBeNull();
   await save("candidate-pending-edit");
   await open(preview);
-  expect(loadShoppingCache(profile.id, week)?.queue.map(({ key }) => key))
-    .toEqual(["preview-pending-edit"]);
+  expect(
+    loadShoppingCache(profile.id, week)?.queue.map(({ key }) => key),
+  ).toEqual(["preview-pending-edit"]);
   await open(candidate);
-  expect(loadShoppingCache(profile.id, week)?.queue.map(({ key }) => key))
-    .toEqual(["candidate-pending-edit"]);
+  expect(
+    loadShoppingCache(profile.id, week)?.queue.map(({ key }) => key),
+  ).toEqual(["candidate-pending-edit"]);
 });

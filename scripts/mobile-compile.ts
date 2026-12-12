@@ -10,11 +10,12 @@ import {
   readdir,
   writeFile,
 } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
   createMobileConfig,
   prepareMobileBundle,
   verifyMobileBundle,
+  verifyPublicMobileBundle,
 } from "./mobile-build";
 import { recordNativeCandidate } from "./mobile-delivery";
 import { matchesHostedAndroidJavaVersion, nativeBuildPlan, verifyCopiedNativeAssets } from "./mobile-hosted";
@@ -96,16 +97,7 @@ export function compilePlan(
       !/^\/[A-Za-z0-9/_.-]+\.plist$/.test(simulatorEntitlements))
   )
     stop();
-  if (platform === "ios-device")
-    return nativeBuildPlan("ios-simulator", compilationVersion, lane).map((value) =>
-      value === "iphonesimulator"
-        ? "iphoneos"
-        : value === "generic/platform=iOS Simulator"
-          ? "generic/platform=iOS"
-          : value === ".generated/ios-build"
-            ? ".generated/ios-device-build"
-            : value,
-    );
+  if (platform === "ios-device") return iosDeviceBuildPlan(compilationVersion, lane);
   if (platform === "ios-simulator") {
     const plan = nativeBuildPlan(platform, compilationVersion, lane);
     if (simulatorEntitlements)
@@ -130,6 +122,70 @@ export function compilePlan(
     "buildEnvironment",
   ];
 }
+function iosDeviceBuildPlan(version: { version: string; build: number }, lane: NativeIdentityLane) {
+  const deviceOptions: Record<string, string> = {
+    iphonesimulator: "iphoneos",
+    "generic/platform=iOS Simulator": "generic/platform=iOS",
+    ".generated/ios-build": ".generated/ios-device-build",
+  };
+  return nativeBuildPlan("ios-simulator", version, lane).map((value) => deviceOptions[value] ?? value);
+}
+
+async function printPublicIOSPlan(args: string[]) {
+  const [directory, commit, buildInput] = args;
+  if (args.length !== 3 || !directory || !/^[a-f0-9]{40}$/.test(commit) || !/^[1-9][0-9]*$/.test(buildInput))
+    throw new Error("Provide a production bundle, exact source revision, and inspected Apple build number.");
+  const bundle = await verifyPublicMobileBundle(directory);
+  if (bundle.sourceCommit !== commit) throw new Error("Production bundle belongs to another source revision.");
+  const bundleVersion = "1.0.0";
+  const build = Number(buildInput);
+  const command = iosDeviceBuildPlan({ version: bundleVersion, build }, "app");
+  command.splice(-1, 0, "ASSETCATALOG_COMPILER_APPICON_NAME=AppIconPublic");
+  console.log(JSON.stringify({
+    sourceCommit: commit,
+    bundleSha256: bundle.bundleSha256,
+    appId: bundle.config.appId,
+    origin: bundle.config.plugins.MyChefNative.apiOrigin,
+    draftVersion: bundleVersion,
+    bundleVersion,
+    build,
+    signingAllowed: false,
+    command,
+  }));
+}
+
+async function printPublicAndroidPlan(args: string[]) {
+  const [directory, commit, versionCodeInput, firebaseReceipt, firebaseReceiptSha] = args;
+  const versionCode = Number(versionCodeInput);
+  if (![3, 5].includes(args.length) || !directory || !/^[a-f0-9]{40}$/.test(commit) ||
+      !/^[1-9][0-9]{0,9}$/.test(versionCodeInput) || versionCode > 2147483647)
+    throw new Error("Provide a production bundle, exact source revision, and inspected Play version code.");
+  const bundle = await verifyPublicMobileBundle(directory);
+  if (bundle.sourceCommit !== commit) throw new Error("Production bundle belongs to another source revision.");
+  const firebase = [];
+  if (args.length === 5) {
+    if (!isAbsolute(firebaseReceipt) || !/^[a-f0-9]{64}$/.test(firebaseReceiptSha))
+      throw new Error("Provide an absolute production Firebase receipt path and its reviewed SHA-256.");
+    firebase.push(`-PmychefPublicFirebaseReceipt=${firebaseReceipt}`,
+      `-PmychefPublicFirebaseReceiptSha256=${firebaseReceiptSha}`);
+  }
+  const versionName = "1.0.0";
+  console.log(JSON.stringify({
+    sourceCommit: commit,
+    bundleSha256: bundle.bundleSha256,
+    appId: bundle.config.appId,
+    origin: bundle.config.plugins.MyChefNative.apiOrigin,
+    versionName,
+    versionCode,
+    signingAllowed: false,
+    command: [
+      "./gradlew", "--no-daemon", "--offline", "--dependency-verification=strict",
+      "-PmychefIdentityLane=public-app", `-PmychefVersionName=${versionName}`, `-PmychefVersionCode=${versionCode}`,
+      ...firebase, ":app:lintRelease", ":app:bundleRelease",
+    ],
+  }));
+}
+
 export function sanitizeCompilerLog(value: string) {
   return value
     .replace(/\x1b\[[0-9;]*m/g, "")
@@ -376,10 +432,14 @@ async function compile() {
     console.log(diagnostic.split("\n").slice(-45).join("\n"));
   }
 }
-if (import.meta.main)
-  void compile().catch((error) => {
+if (import.meta.main) {
+  const [operation, ...args] = process.argv.slice(2);
+  const run = operation === "plan-public-ios" ? printPublicIOSPlan(args)
+    : operation === "plan-public-android" ? printPublicAndroidPlan(args) : compile();
+  void run.catch((error) => {
     console.error(
       error instanceof Error ? error.message : "Native compilation failed.",
     );
     process.exitCode = 1;
   });
+}

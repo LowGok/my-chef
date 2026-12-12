@@ -83,6 +83,11 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
+	publicReviewerIngress, err := config.LoadPublicReviewerIngress()
+	if err != nil {
+		logger.Error("invalid public reviewer ingress configuration")
+		os.Exit(1)
+	}
 	nativeAppIngress, err := nativeIdentityIngress(os.Getenv("MYCHEF_NATIVE_APP_INGRESS"))
 	if err != nil {
 		logger.Error("invalid native identity configuration")
@@ -164,6 +169,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer unlockJournal()
+	if err := s.ClosePublicNativeIdentityOnStartup(ctx); err != nil {
+		logger.Error("public app admission could not be closed before startup")
+		os.Exit(1)
+	}
 	accountManager := auth.New(s)
 	accountManager.RecoveryRateKey = proofSettings.RateKey
 	deletion := store.AccountDeletionOptions{Cleanup: func(tx *gorm.DB, u store.User) error {
@@ -214,7 +223,7 @@ func main() {
 			logger.Error("provider credentials are unavailable")
 			os.Exit(1)
 		}
-		remote, e := providers.NewRemote(credentials, providers.RemoteOptions{TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), Logger: logger, TraceRetention: cfg.TraceRetention})
+		remote, e := providers.NewRemote(credentials, providers.RemoteOptions{RequirePlannerDispatch: true, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), Logger: logger, TraceRetention: cfg.TraceRetention})
 		if e != nil {
 			logger.Error("provider configuration is incomplete")
 			os.Exit(1)
@@ -280,7 +289,7 @@ func main() {
 		defer recipeImports.Close()
 	}
 	personalRecipes := menus.NewPersonalRecipes(s, journal, personalReader, providers.NewPersonalPhotoNormalizer(executable), personalPhotos)
-	service, err := menus.New(s, generator, images, menus.Options{Logger: logger, Model: model, Lifecycle: journal, AssetProvider: assetBinding, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), PersonalEntitlements: personalReader})
+	service, err := menus.New(s, generator, images, menus.Options{RequirePlannerPermission: cfg.Provider != "fixture", Logger: logger, Model: model, Lifecycle: journal, AssetProvider: assetBinding, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), PersonalEntitlements: personalReader})
 	if err != nil {
 		logger.Error("generation service unavailable")
 		os.Exit(1)
@@ -391,12 +400,20 @@ func main() {
 		<-signUpDone
 		recoveryWorkers.Wait()
 	}()
-	reminders, pushSender, err := configurePush(s, personalReader, inboxSettings != nil)
+	reminders, pushSender, appleReminderVerifier, err := configurePush(s, personalReader, inboxSettings != nil)
 	if err != nil {
 		logger.Error("invalid private push configuration")
 		os.Exit(1)
 	}
 	if reminders != nil {
+		if appleReminderVerifier != nil {
+			backfillCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := reminders.BackfillAppleReminderCallbacks(backfillCtx)
+			cancel()
+			if err != nil {
+				logger.Warn("fresh Apple reminder enrollment unavailable")
+			}
+		}
 		if err := reminders.RecoverReminderDispatches(ctx); err != nil {
 			logger.Error("planning reminder recovery unavailable")
 			os.Exit(1)
@@ -423,7 +440,8 @@ func main() {
 		Recovery:        recovery,
 		FeedbackTo:      config.LoadFeedbackRecipient(),
 		PersonalFixture: personalFixture, PersonalEntitlements: personalReader, Reminders: reminders,
-		PersonalRecipes: personalRecipes, PersonalPhotos: personalPhotos, RecipeImports: recipeImports,
+		AppleReminderVerifier: appleReminderVerifier,
+		PersonalRecipes:       personalRecipes, PersonalPhotos: personalPhotos, RecipeImports: recipeImports,
 	}, logger)
 	closeNativeControl, err := startNativeIdentityControl(s, os.Getenv("MYCHEF_NATIVE_IDENTITY_CONTROL_SOCKET"), nativeAppIngress, logger)
 	if err != nil {
@@ -431,6 +449,13 @@ func main() {
 		os.Exit(1)
 	}
 	defer closeNativeControl()
+	closePublicReviewer, err := startPublicReviewerIngress(ctx, api, publicReviewerIngress, logger)
+	if err != nil {
+		closeNativeControl()
+		logger.Error("public reviewer listener could not start")
+		os.Exit(1)
+	}
+	defer closePublicReviewer()
 	srv := &http.Server{Addr: cfg.Addr, Handler: api.Handler(webui.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	shutdownDone := make(chan struct{})
 	go func() {

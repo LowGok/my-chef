@@ -202,7 +202,7 @@ func TestMinimisationKeepsLiveSignupAndVerificationAuthority(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := s.Store.DB.Exec("INSERT INTO signup_proofs VALUES('proof','hash',?,?,NULL,'sealed')", tag, expires).Error; err != nil {
+				if err := s.Store.DB.Exec("INSERT INTO signup_proofs(id,hash,address_tag,expires,consumed,draft) VALUES('proof','hash',?,?,NULL,'sealed')", tag, expires).Error; err != nil {
 					t.Fatal(err)
 				}
 			case "verification":

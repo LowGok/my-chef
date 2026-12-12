@@ -22,11 +22,30 @@ func nativeActorAuthority(tx *gorm.DB, owner int64, actors ...PersonalActor) err
 			return ErrAccountAccess
 		}
 		var count int64
-		if err := tx.Model(&Session{}).Where("hash=? AND user_id=? AND expires_unix>unixepoch()", actor.SessionHash, owner).Count(&count).Error; err != nil {
+		public, publicBound := tx.Statement.Context.Value(publicNativeIdentityAuthorityKey{}).(publicNativeIdentityAuthority)
+		session := tx.Model(&Session{}).Where("hash=? AND user_id=? AND expires_unix>unixepoch()", actor.SessionHash, owner)
+		if !publicBound {
+			session = session.Where(`NOT EXISTS(SELECT 1 FROM native_accesses a JOIN native_families f ON f.id=a.family_id
+WHERE a.hash=sessions.hash AND f.identity_lane=?)`, PublicNativeLane)
+		}
+		if err := session.Count(&count).Error; err != nil {
 			return err
 		}
 		if count != 1 {
 			return ErrAccountAccess
+		}
+		if publicBound {
+			if err := tx.Raw(`SELECT count(*) FROM native_accesses a
+JOIN native_families f ON f.id=a.family_id JOIN public_native_identity_policy p ON p.id=1
+WHERE a.hash=? AND f.identity_lane=? AND f.identity_revision=? AND (`+publicNativePolicyMatch+`)`,
+				actor.SessionHash, PublicNativeLane, public.revision, public.until, public.revision,
+				public.until, public.revision, public.until).Scan(&count).Error; err != nil {
+				return err
+			}
+			if count != 1 {
+				return ErrAccountAccess
+			}
+			continue
 		}
 		if revision, checked := tx.Statement.Context.Value(nativeIdentityAuthorityKey{}).(int64); checked {
 			if err := tx.Raw(`SELECT count(*) FROM native_accesses a

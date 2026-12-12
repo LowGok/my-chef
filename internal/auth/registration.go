@@ -95,10 +95,6 @@ func signUpProofHash(token string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func (s *SignUp) proofLink(token string) (string, error) {
-	return s.proofURL("/app/signup", token)
-}
-
 func (s *SignUp) proofURL(path, token string) (string, error) {
 	link, err := url.Parse(s.Origin)
 	if err != nil || link.Hostname() == "" || link.User != nil || link.Path != "" || link.RawQuery != "" || link.Fragment != "" {
@@ -115,11 +111,11 @@ func (s *SignUp) proofURL(path, token string) (string, error) {
 }
 
 func signUpJobBinding(job store.SignUpJob) string {
-	return fmt.Sprintf("%s:%d:%d", job.ID, job.Requested, job.Expires)
+	return browserProofBinding(fmt.Sprintf("%s:%d:%d", job.ID, job.Requested, job.Expires), job.PublicBrowserRevision)
 }
 
 func signUpDraftBinding(proof store.SignUpProof) string {
-	return fmt.Sprintf("%s:%s:%s:%d", proof.ID, proof.Hash, proof.AddressTag, proof.Expires)
+	return browserProofBinding(fmt.Sprintf("%s:%s:%s:%d", proof.ID, proof.Hash, proof.AddressTag, proof.Expires), proof.PublicBrowserRevision)
 }
 
 func (s *SignUp) sealDraft(purpose, binding string, draft signUpDraft) (string, error) {
@@ -158,14 +154,15 @@ func (s *SignUp) Request(ctx context.Context, source string, request SignUpReque
 	if err != nil || !request.valid() {
 		return 0, ErrInput
 	}
-	if _, err := s.proofLink(""); err != nil {
+	revision := browserProofRevision(ctx)
+	if _, err := s.browserProofURL("/app/signup", "", revision); err != nil {
 		return 0, err
 	}
-	emailBucket, err := store.EmailRateBucket(s.RateKey, "proof-delivery/address", key)
+	emailBucket, err := store.EmailRateBucket(s.RateKey, browserRatePurpose(ctx, "proof-delivery/address"), key)
 	if err != nil {
 		return 0, ErrSignUpUnavailable
 	}
-	sourceBucket, err := store.EmailRateBucket(s.RateKey, "signup/source", source)
+	sourceBucket, err := store.EmailRateBucket(s.RateKey, browserRatePurpose(ctx, "signup/source"), source)
 	if err != nil {
 		return 0, ErrSignUpUnavailable
 	}
@@ -174,10 +171,17 @@ func (s *SignUp) Request(ctx context.Context, source string, request SignUpReque
 		return 0, err
 	}
 	now := s.now()
-	job := store.SignUpJob{ID: id, Requested: now.Unix(), Expires: now.Add(30 * time.Minute).Unix()}
+	job := store.SignUpJob{ID: id, Requested: now.Unix(), Expires: now.Add(30 * time.Minute).Unix(), PublicBrowserRevision: revision}
 	request.Email = display
 	var wait int
 	err = s.Store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		allowed, err := browserProofAllowed(tx, revision)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return ErrSignUpUnavailable
+		}
 		rate, err := s.Store.ReserveEmailLimits(ctx, tx, now,
 			store.EmailLimit{Bucket: emailBucket, Maximum: 5, Window: 30 * time.Minute},
 			store.EmailLimit{Bucket: sourceBucket, Maximum: 20, Window: 30 * time.Minute})
@@ -229,6 +233,13 @@ func (s *SignUp) Step(ctx context.Context) (bool, error) {
 			return err
 		}
 		processed = true
+		allowed, err := browserProofAllowed(tx, job.PublicBrowserRevision)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return tx.Delete(&job).Error
+		}
 		draft, err := s.openDraft("signup-job", signUpJobBinding(job), job.Draft)
 		if err != nil {
 			return tx.Delete(&job).Error
@@ -257,7 +268,7 @@ func (s *SignUp) Step(ctx context.Context) (bool, error) {
 					return err
 				}
 			}
-			if err := s.issue(ctx, tx, now, job.ID, draft); err != nil {
+			if err := s.issue(ctx, tx, now, job, draft); err != nil {
 				return err
 			}
 			if draft.ContactID != 0 {
@@ -315,7 +326,7 @@ func addressClaimed(db *gorm.DB, key string) (bool, error) {
 	return count != 0, err
 }
 
-func (s *SignUp) issue(ctx context.Context, tx *gorm.DB, now time.Time, id string, draft signUpDraft) error {
+func (s *SignUp) issue(ctx context.Context, tx *gorm.DB, now time.Time, job store.SignUpJob, draft signUpDraft) error {
 	var entropy [32]byte
 	if _, err := rand.Read(entropy[:]); err != nil {
 		return ErrSignUpUnavailable
@@ -327,12 +338,12 @@ func (s *SignUp) issue(ctx context.Context, tx *gorm.DB, now time.Time, id strin
 		return err
 	}
 	expires := now.Add(24 * time.Hour)
-	proof := store.SignUpProof{ID: id, Hash: hex.EncodeToString(sum[:]), AddressTag: tag, Expires: expires.Unix()}
+	proof := store.SignUpProof{ID: job.ID, Hash: hex.EncodeToString(sum[:]), AddressTag: tag, Expires: expires.Unix(), PublicBrowserRevision: job.PublicBrowserRevision}
 	proof.Draft, err = s.sealDraft("signup-draft", signUpDraftBinding(proof), draft)
 	if err != nil {
 		return err
 	}
-	link, err := s.proofLink(token)
+	link, err := s.browserProofURL("/app/signup", token, job.PublicBrowserRevision)
 	if err != nil {
 		return err
 	}
@@ -340,14 +351,15 @@ func (s *SignUp) issue(ctx context.Context, tx *gorm.DB, now time.Time, id strin
 		return err
 	}
 	_, err = mailqueue.EnqueueProtected(ctx, s.Store, tx, now, expires, s.Keys, mailqueue.Request{
-		Key: "signup/" + id, Recipient: draft.Email, Template: mailqueue.SignUpProofTemplate, Fields: map[string]string{"link": link},
+		Key: "signup/" + job.ID, Recipient: draft.Email, Template: mailqueue.SignUpProofTemplate, Fields: map[string]string{"link": link},
+		PublicBrowserRevision: job.PublicBrowserRevision,
 	})
 	return err
 }
 
 func (s *SignUp) readProof(db *gorm.DB, hash string, now time.Time) (store.SignUpProof, signUpDraft, error) {
 	var proof store.SignUpProof
-	err := db.Where("hash = ? AND consumed IS NULL AND expires > ?", hash, now.Unix()).First(&proof).Error
+	err := browserPolicyScope(db, db.Statement.Context).Where("hash = ? AND consumed IS NULL AND expires > ?", hash, now.Unix()).First(&proof).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return proof, signUpDraft{}, ErrSignUpProof
 	}
@@ -400,7 +412,7 @@ func (s *SignUp) Complete(ctx context.Context, anonymousToken string, input Sign
 		return s.Store.NewsletterTransaction(ctx, s.Lifecycle, func(tx *gorm.DB) error {
 			now := s.now()
 			var session store.Session
-			err := tx.Where("hash = ? AND user_id IS NULL AND expires_unix > ?", Hash(anonymousToken), now.Unix()).Take(&session).Error
+			err := browserPolicyScope(tx, ctx).Where("hash = ? AND user_id IS NULL AND expires_unix > ?", Hash(anonymousToken), now.Unix()).Take(&session).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrSession
 			}

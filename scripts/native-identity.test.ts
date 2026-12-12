@@ -138,6 +138,85 @@ test("native build commands bind package identity independently of the compile n
   }
 });
 
+test("the public Android plan binds Play app identity, version and strict unsigned delivery", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mychef-public-android-plan-"));
+  temporary.push(root);
+  const source = join(root, "web");
+  const output = join(root, "native");
+  const commit = "f".repeat(40);
+  await mkdir(source);
+  await writeFile(join(source, "index.html"), "<html><head></head><body>Fixture</body></html>");
+  const prepare = Bun.spawnSync([process.execPath, join(import.meta.dir, "mobile-build.ts"), "prepare-public", source, output, commit]);
+  expect(prepare.exitCode).toBe(0);
+  const plan = (revision: string, versionCode: string, ...firebase: string[]) => Bun.spawnSync([
+    process.execPath, join(import.meta.dir, "mobile-compile.ts"), "plan-public-android", output, revision, versionCode, ...firebase,
+  ]);
+  const result = plan(commit, "5");
+  expect(result.exitCode).toBe(0);
+  const data = JSON.parse(result.stdout.toString());
+  expect(data).toMatchObject({
+    sourceCommit: commit, appId: "dev.mychef.app", origin: "https://mychef.dev",
+    versionName: "1.0.0", versionCode: 5, signingAllowed: false,
+  });
+  expect(data.command).toContain("--dependency-verification=strict");
+  expect(data.command).toContain("-PmychefIdentityLane=public-app");
+  expect(data.command.slice(-2)).toEqual([":app:lintRelease", ":app:bundleRelease"]);
+  expect(plan("d".repeat(40), "5").exitCode).not.toBe(0);
+  expect(plan(commit, "2147483648").exitCode).not.toBe(0);
+  expect(data.command.some((value: string) => value.includes("Firebase"))).toBe(false);
+
+  const receipt = join(root, "approved-firebase.json");
+  const receiptSha = "a".repeat(64);
+  const optedIn = plan(commit, "5", receipt, receiptSha);
+  expect(optedIn.exitCode, optedIn.stderr.toString()).toBe(0);
+  const pushPlan = JSON.parse(optedIn.stdout.toString());
+  expect(pushPlan.signingAllowed).toBe(false);
+  expect(pushPlan.command).toContain(`-PmychefPublicFirebaseReceipt=${receipt}`);
+  expect(pushPlan.command).toContain(`-PmychefPublicFirebaseReceiptSha256=${receiptSha}`);
+  expect(pushPlan.command).not.toContain("-PmychefPushPreview=true");
+  expect(plan(commit, "5", receipt).exitCode).not.toBe(0);
+  expect(plan(commit, "5", "relative.json", receiptSha).exitCode).not.toBe(0);
+  expect(plan(commit, "5", receipt, "invalid").exitCode).not.toBe(0);
+});
+
+test("the public iPhone plan binds Apple 1.0.0 and unsigned compilation to the exact production manifest", async () => {
+  const root = await mkdtemp(join(tmpdir(), "mychef-public-ios-plan-"));
+  temporary.push(root);
+  const source = join(root, "source"), output = join(root, "output");
+  const commit = "1".repeat(40);
+  await mkdir(source);
+  await writeFile(join(source, "index.html"), "<html><head></head><body>Fixture</body></html>");
+  const prepared = Bun.spawnSync([process.execPath, join(import.meta.dir, "mobile-build.ts"), "prepare-public", source, output, commit]);
+  expect(prepared.exitCode, prepared.stderr.toString()).toBe(0);
+  const run = (directory: string, revision: string, build: string) =>
+    Bun.spawnSync([process.execPath, join(import.meta.dir, "mobile-compile.ts"), "plan-public-ios", directory, revision, build]);
+  const result = run(output, commit, "12");
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  const plan = JSON.parse(result.stdout.toString());
+  expect(plan).toMatchObject({
+    sourceCommit: commit, appId: "dev.mychef.app", origin: "https://mychef.dev",
+    draftVersion: "1.0.0", bundleVersion: "1.0.0", build: 12, signingAllowed: false,
+  });
+  expect(plan.command).toContain("MARKETING_VERSION=1.0.0");
+  expect(plan.command).toContain("PRODUCT_BUNDLE_IDENTIFIER=dev.mychef.app");
+  expect(plan.command).toContain("CODE_SIGNING_ALLOWED=NO");
+  expect(plan.command).toContain("ASSETCATALOG_COMPILER_APPICON_NAME=AppIconPublic");
+  expect(plan.command).toContain("CODE_SIGN_ENTITLEMENTS=App/AppIdentity.entitlements");
+  expect(plan.command.at(-1)).toBe("build");
+  expect(run(output, "2".repeat(40), "12").exitCode).not.toBe(0);
+  expect(run(output, commit, "0").exitCode).not.toBe(0);
+  expect(run(output, commit, "12.0").exitCode).not.toBe(0);
+  const pilot = join(root, "pilot");
+  await prepareMobileBundle(source, pilot, createMobileConfig("https://localhost:8977", "preview", "app"), commit);
+  expect(run(pilot, commit, "12").exitCode).not.toBe(0);
+  const { compilePlan } = await import("./mobile-compile");
+  expect(compilePlan("ios-device", false, undefined, "app")).toContain("MARKETING_VERSION=0.1.0");
+  for (const lane of ["preview", "app"] as const) {
+    expect(compilePlan("ios-device", false, undefined, lane))
+      .not.toContain("ASSETCATALOG_COMPILER_APPICON_NAME=AppIconPublic");
+  }
+});
+
 test("the actual JVM package guard rejects a copied config from the sibling app", async () => {
   const output = await mkdtemp(join(tmpdir(), "mychef-native-identity-jvm-"));
   temporary.push(output);
@@ -164,10 +243,105 @@ public class IdentityContract {
     }
   }
 }`);
-  const compile = Bun.spawnSync(["javac","--release","17","-d",output,source,harness]);
+  const compile = Bun.spawnSync(["javac","--release","17","-d",output,source,join(source,"../NativeBoundary.java"),harness]);
   expect(compile.exitCode,compile.stderr.toString()).toBe(0);
   const run = Bun.spawnSync(["java","-cp",output,"IdentityContract"]);
   expect(run.exitCode,run.stderr.toString()).toBe(0);
+});
+
+test("the public iOS bridge keeps APNs bytes in native memory", async () => {
+  const plugIn = await readFile(join(import.meta.dir, "../mobile/ios/App/App/MyChefNativePlugin.swift"), "utf8");
+  const runtime = await readFile(join(import.meta.dir, "../mobile/ios/App/App/NativeRuntime.swift"), "utf8");
+  const callback = plugIn.slice(plugIn.indexOf("@objc func reminderRegistration"), plugIn.indexOf("@objc func stopReminderRegistration"));
+  expect(callback).toContain('if AppleReminderLane(rawValue: identityLane) != nil');
+  expect(callback).toContain('"token": NSNull()');
+  expect(callback).toContain('"nativeGeneration": generation.map');
+  const routed = plugIn.slice(plugIn.indexOf("@objc func request"), plugIn.indexOf("private func startAppleReminderWork"));
+  expect(routed).toContain('AppleReminderLane.registrationPath(path, lane: identityLane)');
+  expect(routed).toContain('guard call.options["body"] == nil');
+  expect(routed).toContain('startAppleReminderWork(call, id: requestId');
+  const publicOrdinary = runtime.slice(runtime.indexOf("static func publicOrdinaryPath"), runtime.indexOf("static func apiPath"));
+  expect(publicOrdinary).toContain('case "planning-reminders/installation": allowed = method == "DELETE"');
+});
+
+test("the generic public Android request path keeps its anonymous policy probe guard", async () => {
+  const output = await mkdtemp(join(tmpdir(), "mychef-public-bridge-jvm-"));
+  temporary.push(output);
+  const bridge = join(import.meta.dir, "../mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview");
+  const harness = join(output, "PublicBridgeContract.java");
+  await writeFile(harness, `import com.gkldevelopment.mychef.preview.NativeAppIdentity;
+import java.util.Map;
+public class PublicBridgeContract {
+  public static void main(String[] args) {
+    String site = "https://mychef.dev", lane = "public-app", id = "dev.mychef.app";
+    String status = "/api/native/v1/identity-status";
+    if (!NativeAppIdentity.apiOrigin(id, lane, site).toString().equals(site)) throw new AssertionError("Production origin changed");
+    if (!NativeAppIdentity.apiPath(lane, status).equals("/api/native/app/v1/identity-status")) throw new AssertionError("Production route changed");
+    NativeAppIdentity.requirePublicProbe(lane, "GET", status, Map.of("accept", "application/json"), "");
+    for (String invalid : new String[]{site + "/", site + ":443", "https://localhost:8977", "https://mychef.dev.example.test"}) {
+      rejects(() -> NativeAppIdentity.apiOrigin(id, lane, invalid));
+    }
+    rejects(() -> NativeAppIdentity.apiOrigin("com.gkldevelopment.mychef.preview", lane, site));
+    rejects(() -> NativeAppIdentity.apiOrigin(id, "app", site));
+    rejects(() -> NativeAppIdentity.requirePublicProbe(lane, "GET", status + "?a=1", Map.of(), ""));
+    rejects(() -> NativeAppIdentity.requirePublicProbe(lane, "POST", status, Map.of(), ""));
+    rejects(() -> NativeAppIdentity.requirePublicProbe(lane, "GET", "/api/native/v1/profile", Map.of(), ""));
+    rejects(() -> NativeAppIdentity.requirePublicProbe(lane, "GET", status, Map.of("authorization", "fixture"), ""));
+    rejects(() -> NativeAppIdentity.requirePublicProbe(lane, "GET", status, Map.of(), "eA=="));
+    NativeAppIdentity.requirePublicProbe("app", "POST", "/api/native/v1/profile", Map.of("authorization", "fixture"), "eA==");
+    String ordinary = "/api/native/v1/ordinary/";
+    if (!NativeAppIdentity.publicOrdinaryPath(lane, "POST", ordinary + "account/deletion").equals("/api/native/app/v1/account/deletion")) throw new AssertionError("Wrong deletion route");
+    if (!NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "menus?from=2026-12-07").equals("/api/native/app/v1/menus?from=2026-12-07")) throw new AssertionError("Wrong Meals route");
+    for (String detail : new String[]{"menus/1", "recipes/9223372036854775807"}) {
+      if (!NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + detail).equals("/api/native/app/v1/" + detail)) throw new AssertionError("Wrong meal detail route");
+      rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "PUT", ordinary + detail));
+      rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + detail + "?owner=1"));
+    }
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "recipes/%31"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "menus/0"));
+    String plan = "planner-permissions/" + "a".repeat(32);
+    for (String action : new String[]{"/prepare", "/allow"}) {
+      if (!NativeAppIdentity.publicOrdinaryPath(lane, "POST", ordinary + plan + action).equals("/api/native/app/v1/" + plan + action)) throw new AssertionError("Wrong planner action route");
+      rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + plan + action));
+    }
+    for (String method : new String[]{"GET", "DELETE"}) {
+      if (!NativeAppIdentity.publicOrdinaryPath(lane, method, ordinary + plan).equals("/api/native/app/v1/" + plan)) throw new AssertionError("Wrong planner record route");
+    }
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + plan + "?owner=1"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "POST", ordinary + plan + "/cancel"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "planner-permissions/" + "A".repeat(32)));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath("preview", "POST", ordinary + plan + "/allow"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath("app", "POST", ordinary + "session"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath("preview", "GET", ordinary + "profile"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "account/deletion"));
+    for (String[] route: new String[][]{
+      {"GET","planning-reminders"},{"PUT","planning-reminders"},{"PUT","planning-reminders/installation"},
+      {"DELETE","planning-reminders/installation"},{"POST","planning-reminders/open"}
+    }) {
+      if (!NativeAppIdentity.publicOrdinaryPath(lane, route[0], ordinary + route[1]).equals("/api/native/app/v1/" + route[1])) throw new AssertionError("Wrong reminder route");
+      rejects(() -> NativeAppIdentity.publicOrdinaryPath("app", route[0], ordinary + route[1]));
+      rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, route[0], ordinary + route[1] + "?unexpected=1"));
+    }
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "planning-reminders/installation"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "DELETE", ordinary + "planning-reminders/open"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "POST", ordinary + "billing/checkout"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "reviewer/profile"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "profile?user=42"));
+    rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane, "PUT", ordinary + "shopping/%32"));
+
+  }
+  static void rejects(Runnable attempt) {
+    try { attempt.run(); } catch (IllegalArgumentException expected) { return; }
+    throw new AssertionError("Unapproved production bridge request");
+  }
+}`);
+  const compile = Bun.spawnSync([
+    "javac", "--release", "17", "-d", output,
+    join(bridge, "NativeBoundary.java"), join(bridge, "NativeAppIdentity.java"), harness,
+  ]);
+  expect(compile.exitCode, compile.stderr.toString()).toBe(0);
+  const run = Bun.spawnSync(["java", "-cp", output, "PublicBridgeContract"]);
+  expect(run.exitCode, run.stderr.toString()).toBe(0);
 });
 
 test("installed probe package selection matches the requested lane and rejects unknown names", () => {
@@ -194,12 +368,35 @@ assert [d.attrib for d in link.findall('data')]==[{a+'scheme':'https',a+'host':'
 assert [n.get(a+'name') for n in link.findall('action')]==['android.intent.action.VIEW']
 assert sorted(n.get(a+'name') for n in link.findall('category'))==['android.intent.category.BROWSABLE','android.intent.category.DEFAULT']
 app.find('./application/activity').remove(link)
+preview_app=base.find('application')
+candidate_app=app.find('application')
+assert preview_app.get(a+'icon')=='@mipmap/ic_launcher'
+assert preview_app.get(a+'roundIcon')=='@mipmap/ic_launcher_round'
+assert candidate_app.get(a+'icon')=='$'+'{mychefLauncherIcon}'
+assert candidate_app.get(a+'roundIcon')=='$'+'{mychefRoundIcon}'
+candidate_app.set(a+'icon',preview_app.get(a+'icon'))
+candidate_app.set(a+'roundIcon',preview_app.get(a+'roundIcon'))
 def shape(n):return (n.tag,sorted(n.attrib.items()),(n.text or '').strip(),[shape(c) for c in n])
 assert shape(base)==shape(app), 'candidate manifest changed unrelated permissions or activities'
 with open('mobile/ios/App/App/AppIdentity.entitlements','rb') as f:ent=plistlib.load(f)
-assert ent=={'aps-environment':'production','com.apple.developer.associated-domains':['applinks:mychef.dev']}
+assert ent=={
+    'aps-environment':'production',
+    'com.apple.developer.associated-domains':['applinks:mychef.dev'],
+    'com.apple.developer.devicecheck.appattest-environment':'production',
+}
 with open('mobile/ios/App/App/PushPreview.entitlements','rb') as f:old=plistlib.load(f)
-assert 'com.apple.developer.associated-domains' not in old
+assert old=={'aps-environment':'production'}
 `],{cwd:join(import.meta.dir,"..")});
  expect(result.exitCode,result.stderr.toString()).toBe(0);
+});
+
+test("the Android reviewer exchange confines the proof and bearer to the native session", async () => {
+  const output = await mkdtemp(join(tmpdir(), "mychef-reviewer-jvm-"));
+  temporary.push(output);
+  const production = join(import.meta.dir, "../mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/PublicReviewerSession.java");
+  const probe = join(import.meta.dir, "native-android/PublicReviewerProbe.java");
+  const compile = Bun.spawnSync(["javac", "--release", "17", "-d", output, production, probe]);
+  expect(compile.exitCode, compile.stderr.toString()).toBe(0);
+  const run = Bun.spawnSync(["java", "-cp", output, "com.gkldevelopment.mychef.preview.PublicReviewerProbe"]);
+  expect(run.exitCode, run.stderr.toString()).toBe(0);
 });

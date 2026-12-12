@@ -2,7 +2,12 @@ package notifications
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"strings"
@@ -67,5 +72,53 @@ func TestPushIdentityConfigurationRequiresItsExactApp(t *testing.T) {
 	}
 	if _, err := NewIdentityPushSender("app", nil, &GooglePush{}); err == nil {
 		t.Fatal("candidate implicitly reused Preview's package")
+	}
+}
+
+func TestPublicNativePushSenderRequiresItsOwnLaneAndCurrentSubmissionPermit(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	material, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &ApplePush{Team: "FIXTURE123", KeyID: "FIXTURE456", Topic: "dev.mychef.app",
+		PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: material})), Environment: "production"}
+	public, err := NewIdentityPushSender("public-app", config, nil)
+	if err != nil {
+		t.Fatal("public sender rejected its production identity", err)
+	}
+	dev := *config
+	dev.Environment = "development"
+	if _, err := NewIdentityPushSender("public-app", &dev, nil); err == nil {
+		t.Fatal("public sender accepted sandbox APNs")
+	}
+	pilot, err := NewIdentityPushSender("app", config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now()
+	wire := 0
+	provider := &http.Client{Transport: pushRoundTrip(func(r *http.Request) (*http.Response, error) {
+		wire++
+		if r.URL.Hostname() != "api.push.apple.com" || r.Header.Get("apns-topic") != config.Topic {
+			t.Fatal("wrong production APNs wire destination")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}
+	public.client, pilot.client = provider, provider
+	delivery := Delivery{IdentityLane: "public-app", Environment: "production", Provider: "apns",
+		Token: strings.Repeat("a", 64), Reference: strings.Repeat("b", 32), Deadline: at.Add(time.Minute)}
+	allowed := WithSubmissionGate(t.Context(), func() (func(), bool) { return func() {}, true })
+	stopped := WithSubmissionGate(t.Context(), func() (func(), bool) { return func() {}, false })
+	if pilot.Send(allowed, delivery).State != Permanent ||
+		public.Send(t.Context(), delivery).State != Permanent ||
+		public.Send(stopped, delivery).State != Permanent || wire != 0 {
+		t.Fatal("wrong-lane, ungated, or withdrawn delivery reached APNs")
+	}
+	if public.Send(allowed, delivery).State != Accepted || wire != 1 {
+		t.Fatal("exact allowed public delivery did not reach APNs once")
 	}
 }

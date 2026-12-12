@@ -10,9 +10,7 @@ import com.google.firebase.messaging.RemoteMessage;
 
 public final class ReminderMessagingService extends FirebaseMessagingService {
     @Override public void onNewToken(String token) {
-        ReminderNotifications.registered(token, ReminderNotifications.registrationGeneration());
-        MainActivity activity = MainActivity.activeReminderActivity();
-        if (activity != null) activity.runOnUiThread(activity::signalRuntime);
+        ReminderRegistration.tokenChanged(this, token);
     }
 
     @Override public void onMessageReceived(RemoteMessage message) {

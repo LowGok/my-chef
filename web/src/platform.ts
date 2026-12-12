@@ -4,11 +4,13 @@ type NativeTokens = components["schemas"]["NativeTokens"];
 export type NativeCredentialStore = {
   read(): Promise<string | null>;
   write(refresh: string | null): Promise<void>;
+  clearExact?(refresh: string): Promise<void>;
 };
 export type PlatformTransport = {
   readonly native: boolean;
   request(path: string, options?: RequestInit): Promise<Response>;
   forget(): Promise<void>;
+  completeServerLogout?(): Promise<void>;
 };
 type NativeOptions = {
   platform: "ios" | "android";
@@ -16,7 +18,10 @@ type NativeOptions = {
   send(path: string, options: RequestInit): Promise<Response>;
   now?: () => number;
   onForget?(): Promise<void>;
-  beforeAccount?(user: unknown): Promise<void>;
+  beforeAccount?(
+    user: unknown,
+    freshLogin?: { accessToken: string; signal: AbortSignal; assertCurrent(): void },
+  ): Promise<void>;
 };
 
 let selected: PlatformTransport | null = null;
@@ -35,6 +40,13 @@ export function forgetPlatformSession() {
   void erasing.catch(() => undefined);
 }
 export const completePlatformErasure = () => erasing;
+export async function completeExplicitPlatformLogout(): Promise<boolean> {
+  const transport = selected;
+  if (!transport?.completeServerLogout) return false;
+  await transport.completeServerLogout();
+  return true;
+}
+
 export class PlatformStorageError extends Error {
   constructor() {
     super("Protected device storage is unavailable.");
@@ -91,6 +103,8 @@ export class NativeTransport implements PlatformTransport {
   #deadline = 0;
   #epoch = 0;
   #work: Promise<void> | null = null;
+  #loginTransfer: AbortController | null = null;
+  #loginAttempt = 0;
   #passwordChange: Promise<Response> | null = null;
   #storage: Promise<void> = Promise.resolve();
   #barrier: Promise<void> = Promise.resolve();
@@ -147,12 +161,14 @@ export class NativeTransport implements PlatformTransport {
       cache: "no-store",
     });
   }
-  async #accept(tokens: NativeTokens, response: Response, epoch: number) {
+  async #accept(tokens: NativeTokens, response: Response, epoch: number, authorize?: () => void) {
     this.#check(epoch);
     await this.#serial(async () => {
       this.#check(epoch);
+      authorize?.();
       await this.#write(tokens.refreshToken);
       this.#check(epoch);
+      authorize?.();
       this.#access = tokens.accessToken;
       const serverDate = Date.parse(response.headers.get("Date") ?? "");
       const base = Number.isFinite(serverDate) ? serverDate : this.#now();
@@ -160,6 +176,23 @@ export class NativeTransport implements PlatformTransport {
         this.#now() +
         Math.max(0, Math.min(300_000, tokens.accessExpiresUnix * 1000 - base));
     });
+  }
+  async #discardInterruptedLogin(tokens: NativeTokens) {
+    try {
+      await this.#serial(async () => {
+        if (this.#access === tokens.accessToken) {
+          this.#access = null;
+          this.#deadline = 0;
+        }
+        if (this.options.credentials.clearExact) {
+          await this.options.credentials.clearExact(tokens.refreshToken);
+        } else if (await this.#read() === tokens.refreshToken) {
+          await this.#write(null);
+        }
+      });
+    } catch {
+      this.#fault = true;
+    }
   }
   async #revoke(access: string | null, refresh: string | null) {
     try {
@@ -194,6 +227,7 @@ export class NativeTransport implements PlatformTransport {
   async forget(revoke = true): Promise<void> {
     const access = this.#access;
     this.#epoch++;
+    this.cancelLoginTransfer();
     this.#access = null;
     this.#deadline = 0;
     this.#work = null;
@@ -215,6 +249,10 @@ export class NativeTransport implements PlatformTransport {
     const refresh = await clear;
     await erase;
     if (revoke) void this.#revoke(access, refresh);
+  }
+  cancelLoginTransfer() {
+    this.#loginTransfer?.abort();
+    this.#loginTransfer = null;
   }
   async #exchange(epoch: number) {
     this.#check(epoch);
@@ -279,6 +317,8 @@ export class NativeTransport implements PlatformTransport {
     const pathname = path.split("?")[0];
     const epoch = this.#epoch;
     if (options.signal?.aborted) throw stale();
+    const loginAttempt = pathname === "/api/v1/login" ? ++this.#loginAttempt : null;
+    if (loginAttempt !== null) this.cancelLoginTransfer();
     try {
       const changing = this.#passwordChange;
       if (changing) await changing.catch(() => undefined);
@@ -319,14 +359,40 @@ export class NativeTransport implements PlatformTransport {
         )
           return response;
         const tokens = readTokens(value.native);
+        const transfer = loginAttempt === null ? null : new AbortController();
+        const cancelTransfer = () => transfer?.abort();
+        const authorize = () => {
+          this.#check(epoch);
+          if (transfer?.signal.aborted || loginAttempt !== this.#loginAttempt) throw stale();
+        };
+        let installing = false;
         try {
           if (options.signal?.aborted) throw stale();
-          await this.options.beforeAccount?.(value.user ?? null);
+          if (transfer) {
+            if (loginAttempt !== this.#loginAttempt) throw stale();
+            this.#loginTransfer = transfer;
+            options.signal?.addEventListener("abort", cancelTransfer, { once: true });
+          }
+          await this.options.beforeAccount?.(
+            value.user ?? null,
+            transfer ? {
+              accessToken: tokens.accessToken,
+              signal: transfer.signal,
+              assertCurrent: authorize,
+            } : undefined,
+          );
           this.#check(epoch);
-          await this.#accept(tokens, response, epoch);
+          if (transfer?.signal.aborted || options.signal?.aborted) throw stale();
+          installing = true;
+          await this.#accept(tokens, response, epoch, transfer ? authorize : undefined);
+          if (transfer) authorize();
         } catch (error) {
+          if (transfer && installing) await this.#discardInterruptedLogin(tokens);
           await this.#revoke(tokens.accessToken, tokens.refreshToken);
           throw error;
+        } finally {
+          options.signal?.removeEventListener("abort", cancelTransfer);
+          if (this.#loginTransfer === transfer) this.#loginTransfer = null;
         }
         // The shared UI receives the public session, never the refresh secret.
         delete value.native;

@@ -117,6 +117,28 @@ def main() -> None:
                 "web/src/analytics-state.ts",
             }
             assert required_analytics_inputs.issubset(paths), "analytics runtime inputs were excluded"
+            required_planner_release_inputs = {
+                "cmd/mychef/public_reviewer_ingress.go",
+                "internal/auth/public_reviewer.go",
+                "internal/config/public_reviewer.go",
+                "internal/domain/planner_permission.go",
+                "internal/http/planner_permissions.go",
+                "internal/http/public_reviewer_challenges.go",
+                "internal/http/public_reviewer_control.go",
+                "internal/http/public_reviewer_core.go",
+                "internal/http/public_reviewer_edge.go",
+                "internal/http/public_reviewer_login.go",
+                "internal/http/public_reviewer_sessions.go",
+                "internal/menus/planner_permissions.go",
+                "internal/providers/planner_dispatch.go",
+                "internal/store/planner_permissions.go",
+                "internal/store/public_reviewer.go",
+                "migrations/032_planner_permissions.sql",
+                "web/src/PlannerPermission.tsx",
+                "web/src/planner-permission.ts",
+                "web/src/secure-uuid.ts",
+            }
+            assert required_planner_release_inputs.issubset(paths), "planner or public reviewer inputs were excluded"
             assert not any(p.startswith("docs/") for p in paths), "private planning documents entered the app container context"
             assert not any(p.startswith("mobile/") for p in paths), "native projects entered the app container context"
             assert not any(any(word in p for word in ("secret", "canary", "node_modules", "test-results", ".streamlit", ".git/", "mychefApp", "_test.go")) for p in paths), "private or generated file entered the build context"

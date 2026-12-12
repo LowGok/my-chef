@@ -17,12 +17,14 @@ var ErrKeyConflict = errors.New("email idempotency key conflict")
 var ErrStorage = errors.New("email outbox unavailable")
 
 type Request struct {
+	PublicBrowserRevision    *int64
 	OwnerID                  int64
 	Key, Recipient, Template string
 	Fields                   map[string]string
 }
 
 type Record struct {
+	PublicBrowserRevision                                               *int64
 	ID                                                                  int64
 	Key, Recipient, Template, Data, State, Outcome, Reason, Fingerprint string
 	ProviderID                                                          *string
@@ -45,7 +47,7 @@ func Enqueue(ctx context.Context, s *store.Store, tx *gorm.DB, at time.Time, req
 	if !validRequest(req) {
 		return 0, errors.New("invalid email recipient or key")
 	}
-	if ProtectedTemplate(req.Template) {
+	if ProtectedTemplate(req.Template) || req.PublicBrowserRevision != nil {
 		return 0, ErrProofUnavailable
 	}
 	if _, err := Render(req.Template, req.Fields); err != nil {

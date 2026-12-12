@@ -66,7 +66,7 @@ func pushApplicationID(lane string) string {
 	switch lane {
 	case "preview":
 		return "com.gkldevelopment.mychef.preview"
-	case "app":
+	case "app", "public-app":
 		return "dev.mychef.app"
 	default:
 		return ""
@@ -76,6 +76,9 @@ func pushApplicationID(lane string) string {
 func NewIdentityPushSender(lane string, apple *ApplePush, google *GooglePush) (*PushSender, error) {
 	appID := pushApplicationID(lane)
 	if appID == "" || apple != nil && apple.Topic != appID || google != nil && google.Package != appID && (google.Package != "" || lane != "preview") {
+		return nil, errPushConfig
+	}
+	if lane == "public-app" && apple != nil && apple.Environment != "production" {
 		return nil, errPushConfig
 	}
 	if apple == nil && google == nil {
@@ -248,7 +251,7 @@ func (s *PushSender) Send(ctx context.Context, d Delivery) Result {
 	if configuredEnvironment == "" {
 		configuredEnvironment = "production"
 	}
-	if _, exists := ctx.Value(submissionGateKey{}).(submissionGate); configuredLane == "app" && !exists {
+	if _, exists := ctx.Value(submissionGateKey{}).(submissionGate); configuredLane != "preview" && !exists {
 		return Result{State: Permanent}
 	}
 	if lane != configuredLane || environment != configuredEnvironment {

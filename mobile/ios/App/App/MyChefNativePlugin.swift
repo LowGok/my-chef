@@ -1,7 +1,9 @@
 import UserNotifications
 import Foundation
+import CoreFoundation
 import Security
 import Capacitor
+import CryptoKit
 import UIKit
 import WebKit
 
@@ -13,20 +15,261 @@ func nativeReply(_ call: CAPPluginCall?, _ data: [String: Any] = [:]) {
 
 private enum NativeFailure: Error { case invalid }
 
+private struct ReviewerReply: Sendable {
+    let status: Int
+    let headers: [String: String]
+    let body: Data
+}
+
+final class NativeNoRedirectHTTPDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        completionHandler(challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
+                          ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
+    }
+}
+
+private actor PublicReviewerClient {
+    private let origin = "https://mychef.dev/api/native/app/v1/"
+    private var generation = UUID()
+    private struct Grant: Sendable {
+        let token: String
+        let deadline: TimeInterval
+    }
+
+    private var bearer: Grant?
+    private var revokeOnly: Grant?
+    private var revocationID: String?
+    private var revokeExpired = false
+    private var loginID: String?
+    private var requests: [String: Task<ReviewerReply, Error>] = [:]
+    private var cancelled: [String: TimeInterval] = [:]
+    private let http: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 20
+        return URLSession(configuration: config, delegate: NativeNoRedirectHTTPDelegate(), delegateQueue: nil)
+    }()
+
+    func request(id: String, path: String, method: String, headerNames: [String], encoded: String?) async throws -> ReviewerReply {
+        expireCancellations()
+        guard requests[id] == nil, cancelled[id] == nil,
+              Set(headerNames).isSubset(of: ["accept", "content-type"]),
+              headerNames.count == Set(headerNames).count else { throw NativeFailure.invalid }
+        let route = try Self.route(path, method, encoded)
+        if let grant = revokeOnly, ProcessInfo.processInfo.systemUptime >= grant.deadline {
+            revokeOnly = nil
+            revokeExpired = true
+        }
+        let work: Task<ReviewerReply, Error>
+        if route.path == "reviewer/logout" {
+            guard revocationID == nil else { throw NativeFailure.invalid }
+            if let grant = bearer {
+                revokeExpired = ProcessInfo.processInfo.systemUptime >= grant.deadline
+                revokeOnly = revokeExpired ? nil : grant
+            }
+            let grant = revokeOnly
+            let expired = revokeExpired
+            reset()
+            revocationID = id
+            work = Task { try await self.revoke(grant, expired: expired) }
+        } else {
+            guard requests.count < 16 else { throw NativeFailure.invalid }
+            work = Task { try await self.execute(id: id, path: route.path, method: method, body: route.body) }
+        }
+        requests[id] = work
+        defer {
+            requests.removeValue(forKey: id)
+            if revocationID == id { revocationID = nil }
+        }
+        return try await work.value
+    }
+
+    func cancel(_ id: String) {
+        expireCancellations()
+        if cancelled.count >= 64, let oldest = cancelled.min(by: { $0.value < $1.value })?.key {
+            cancelled.removeValue(forKey: oldest)
+        }
+        cancelled[id] = ProcessInfo.processInfo.systemUptime + 20
+        requests[id]?.cancel()
+        if loginID == id { reset() }
+    }
+
+    func close() {
+        reset()
+        revokeOnly = nil
+        for request in requests.values { request.cancel() }
+        cancelled.removeAll()
+        http.invalidateAndCancel()
+    }
+
+    private func expireCancellations() {
+        let now = ProcessInfo.processInfo.systemUptime
+        cancelled = cancelled.filter { $0.value > now }
+    }
+
+    private func reset() {
+        generation = UUID()
+        loginID = nil
+        bearer = nil
+    }
+
+    private static func route(_ path: String, _ method: String, _ encoded: String?) throws -> (path: String, body: Data?) {
+        let prefix = "/api/native/v1/"
+        guard path.hasPrefix(prefix) else { throw NativeFailure.invalid }
+        let suffix = String(path.dropFirst(prefix.count))
+        if suffix == "reviewer/login" && method == "POST" {
+            return (suffix, try decode(encoded, limit: 4096))
+        }
+        if (suffix == "reviewer/profile" && method == "GET") || (suffix == "reviewer/logout" && method == "POST") {
+            guard encoded == nil else { throw NativeFailure.invalid }
+            return (suffix, nil)
+        }
+        if suffix.range(of: #"^shopping/[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil {
+            if method == "PUT" { return (suffix, try decode(encoded, limit: 65536)) }
+            if method == "GET" && encoded == nil { return (suffix, nil) }
+        }
+        if suffix.hasPrefix("menus?"), method == "GET", encoded == nil, suffix.count <= 134,
+           suffix.range(of: #"^menus\?[a-z0-9=&-]+$"#, options: .regularExpression) != nil,
+           let items = URLComponents(string: suffix)?.queryItems,
+           Set(items.map(\.name)).count == items.count,
+           items.allSatisfy({ ["from", "to", "limit", "offset"].contains($0.name) }) {
+            return (suffix, nil)
+        }
+        throw NativeFailure.invalid
+    }
+
+    private static func decode(_ encoded: String?, limit: Int) throws -> Data {
+        guard let encoded, encoded.utf8.count <= ((limit + 2) / 3) * 4,
+              let data = Data(base64Encoded: encoded), !data.isEmpty, data.count <= limit else { throw NativeFailure.invalid }
+        return data
+    }
+
+    private func execute(id: String, path: String, method: String, body: Data?) async throws -> ReviewerReply {
+        try Task.checkCancellation()
+        if path == "reviewer/login" {
+            guard revokeOnly == nil, bearer == nil else { throw NativeFailure.invalid }
+            revokeExpired = false
+            reset()
+            loginID = id
+            let current = generation
+            let challenge = try await fetch("reviewer/challenge", "POST", limit: 4096)
+            try check(current)
+            guard challenge.status == 200 else { return publicFailure(challenge) }
+            guard let proof = try field("proof", in: challenge.body, matching: #"^[A-Za-z0-9_-]{43}$"#) else { throw NativeFailure.invalid }
+            let login = try await fetch(path, method, body: body, proof: proof, limit: 4096)
+            try check(current)
+            guard login.status == 200 else { return publicFailure(login) }
+            guard let token = try field("token", in: login.body, matching: #"^[a-f0-9]{64}$"#) else { throw NativeFailure.invalid }
+            // Use the server's maximum grant lifetime, measured conservatively from receipt.
+            bearer = Grant(token: token, deadline: ProcessInfo.processInfo.systemUptime + 30 * 60)
+            return ReviewerReply(status: 204, headers: [:], body: Data())
+        }
+        guard let grant = bearer else { return ReviewerReply(status: 401, headers: [:], body: Data()) }
+        let current = generation
+        let reply = try await fetch(path, method, body: body, token: grant.token, limit: 2 * 1024 * 1024)
+        try check(current)
+        if reply.status == 401 || reply.status == 403 { reset() }
+        return reply
+    }
+
+    private func revoke(_ grant: Grant?, expired: Bool) async throws -> ReviewerReply {
+        try Task.checkCancellation()
+        guard let grant else {
+            return ReviewerReply(status: expired ? 410 : 204, headers: [:], body: Data())
+        }
+        let answer: ReviewerReply
+        do {
+            answer = try await fetch("reviewer/logout", "POST", token: grant.token, limit: 4096)
+        } catch {
+            return ReviewerReply(status: 503, headers: [:], body: Data())
+        }
+        guard answer.status == 204 else { return ReviewerReply(status: 503, headers: [:], body: Data()) }
+        if revokeOnly?.token == grant.token { revokeOnly = nil }
+        return ReviewerReply(status: 204, headers: [:], body: Data())
+    }
+
+    private func check(_ current: UUID) throws {
+        try Task.checkCancellation()
+        guard current == generation else { throw NativeFailure.invalid }
+    }
+
+    private func publicFailure(_ reply: ReviewerReply) -> ReviewerReply {
+        return ReviewerReply(status: reply.status >= 400 ? reply.status : 502, headers: [:], body: Data())
+    }
+
+    func ordinaryShoppingAccount(_ accessToken: String) async throws -> (String, String) {
+        let response = try await fetch("profile", "GET", token: accessToken, limit: 32768)
+        guard response.status == 200,
+              let owner = try field("id", in: response.body, matching: "^[0-9]{1,20}$"),
+              let instance = try field("accountInstance", in: response.body, matching: "^[a-f0-9]{32}$"),
+              response.headers["X-MyChef-User"] == owner else { throw NativeFailure.invalid }
+        return (owner, instance)
+    }
+
+    private func field(_ name: String, in data: Data, matching regex: String) throws -> String? {
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let text = value[name] as? String,
+              text.range(of: regex, options: .regularExpression) != nil else { return nil }
+        return text
+    }
+
+    private func fetch(_ path: String, _ method: String, body: Data? = nil, token: String? = nil,
+                       proof: String? = nil, limit: Int) async throws -> ReviewerReply {
+        guard let url = URL(string: origin + path) else { throw NativeFailure.invalid }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+        if let proof { request.setValue(proof, forHTTPHeaderField: "X-MyChef-Reviewer-Proof") }
+        let (bytes, result) = try await http.bytes(for: request)
+        guard let response = result as? HTTPURLResponse, response.url == url,
+              (200...599).contains(response.statusCode), !(300...399).contains(response.statusCode),
+              response.expectedContentLength <= Int64(limit) else { throw NativeFailure.invalid }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw NativeFailure.invalid }
+            data.append(byte)
+        }
+        var headers: [String: String] = [:]
+        for name in ["Content-Type", "X-MyChef-User", "Retry-After"] {
+            headers[name] = response.value(forHTTPHeaderField: name)
+        }
+        return ReviewerReply(status: response.statusCode, headers: headers, body: data)
+    }
+}
+
 // This-device-only Keychain items are unavailable while the device is locked.
 // The app-container marker also prevents a reinstall reviving a retained item.
 final class ProtectedRefresh {
-    private let service = "com.gkldevelopment.mychef.preview.refresh.v1"
+    private let service: String
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
          kSecAttrAccount as String: "installation",
          kSecAttrSynchronizable as String: false]
     }
-    init() throws {
+    init(publicLane: Bool = false) throws {
+        service = publicLane ? "dev.mychef.app.public.refresh.v1" : "com.gkldevelopment.mychef.preview.refresh.v1"
         let manager = FileManager.default
+        let name = publicLane ? "MyChefPublicNative" : "MyChefNative"
         var directory = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                        appropriateFor: nil, create: true).appendingPathComponent("MyChefNative", isDirectory: true)
+                                        appropriateFor: nil, create: true).appendingPathComponent(name, isDirectory: true)
         try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                     attributes: [.protectionKey: FileProtectionType.complete])
         var resources = URLResourceValues(); resources.isExcludedFromBackup = true
@@ -91,9 +334,15 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
         CAPPluginMethod(name: "configuration", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "readRefresh", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "writeRefresh", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "readPublicRefresh", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "writePublicRefresh", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "readShopping", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "writeShopping", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "clearShopping", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "readPublicShopping", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "writePublicShopping", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "clearPublicShopping", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "pilotShoppingUpdate", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "pickPhotos", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "saveExport", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "openExternal", returnType: CAPPluginReturnPromise),
@@ -108,12 +357,22 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
     private var media: NativeMedia?
     private var runtimeObserver: NSObjectProtocol?
     private var origin: String?
+    private var identityLane: String { getConfig().getString("identityLane") ?? "preview" }
+
+    private func keepPrivateStorageClosed(_ call: CAPPluginCall) -> Bool {
+        guard NativeAppIdentity.isPublic(identityLane) else { return false }
+        call.reject("Public account storage is unavailable", "native_storage")
+        return true
+    }
     private let lock = NSLock()
     private var pending: [Int: NativeRequestState] = [:]
+    private var shoppingRequests = Set<String>()
+    private var appleReminderRequest: (id: String, task: Task<Void, Never>?)?
     private let maximumResponse = 32 * 1024 * 1024
     private let safeRequestHeaders: Set<String> = ["accept", "content-type", "authorization", "idempotency-key", "x-mychef-analytics-revision", "if-match", "if-none-match"]
     private let safeResponseHeaders: Set<String> = ["content-type", "content-disposition", "date", "etag", "x-mychef-user", "retry-after"]
     private var http: URLSession?
+    private let reviewer = PublicReviewerClient()
     private func configureHTTP() {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil; config.httpShouldSetCookies = false; config.urlCache = nil
@@ -126,13 +385,10 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
         runtimeObserver = NotificationCenter.default.addObserver(forName: NativeRuntime.changed, object: nil, queue: .main) { [weak self] _ in
             self?.notifyListeners("runtime", data: [:])
         }
-        guard NativeAppIdentity.matches(bundle: Bundle.main.bundleIdentifier,
-                                        lane: getConfig().getString("identityLane") ?? "preview") else { return }
-        let value = getConfig().getString("apiOrigin") ?? ""
-        if let url = URLComponents(string: value), url.scheme == "https", let host = url.host,
-           host == "localhost" || host.range(of: "^[a-z0-9-]+\\.tail[a-z0-9]+\\.ts\\.net$", options: .regularExpression) != nil,
-           url.user == nil, url.password == nil, url.path.isEmpty, url.query == nil, url.fragment == nil,
-           (url.port == nil || (1...65535).contains(url.port!)) { origin = value; configureHTTP() }
+        origin = NativeAppIdentity.apiOrigin(bundle: Bundle.main.bundleIdentifier,
+                                             lane: identityLane,
+                                             value: getConfig().getString("apiOrigin") ?? "")
+        if origin != nil { configureHTTP() }
     }
     @objc func readRuntime(_ call: CAPPluginCall) {
         DispatchQueue.main.async { [self] in
@@ -145,14 +401,11 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
         }
     }
     private var reminderPermissionGeneration = 0
+    private var explicitAppleReminderConsent = false
 
     #if targetEnvironment(simulator)
     fileprivate var isReminderFixture: Bool { origin == "https://localhost:8977" }
     #endif
-
-    private func reminderAllowed(_ status: UNAuthorizationStatus) -> Bool {
-        status == .authorized || status == .provisional || status == .ephemeral
-    }
 
     @objc func reminderPermission(_ call: CAPPluginCall) {
         DispatchQueue.main.async { [self] in
@@ -163,6 +416,7 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
                 DispatchQueue.main.async { [self] in
                     let active = generation == reminderPermissionGeneration && allowed
                     if active {
+                        if call.getBool("prompt") == true { explicitAppleReminderConsent = true }
                         #if targetEnvironment(simulator)
                         if origin == "https://localhost:8977" { NativeRuntime.shared.startFixtureReminderRegistration() }
                         #else
@@ -176,7 +430,7 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
                 if settings.authorizationStatus == .notDetermined && call.getBool("prompt") == true {
                     center.requestAuthorization(options: [.alert, .sound]) { allowed, _ in finish(allowed) }
                 } else {
-                    finish(reminderAllowed(settings.authorizationStatus))
+                    finish(NativeRuntime.reminderPermissionAllows(settings.authorizationStatus))
                 }
             }
         }
@@ -185,10 +439,20 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
     @objc func reminderRegistration(_ call: CAPPluginCall) {
         UNUserNotificationCenter.current().getNotificationSettings { [self] settings in
             DispatchQueue.main.async { [self] in
-                let allowed = reminderAllowed(settings.authorizationStatus)
-                if !allowed { NativeRuntime.shared.stopReminderRegistration() }
-                let token = allowed ? NativeRuntime.shared.currentReminderToken() : nil
-                nativeReply(call, ["allowed": allowed, "token": token as Any? ?? NSNull()])
+                let allowed = NativeRuntime.reminderPermissionAllows(settings.authorizationStatus)
+                if !allowed {
+                    explicitAppleReminderConsent = false
+                    cancelAppleReminderWork()
+                    NativeRuntime.shared.stopReminderRegistration()
+                }
+                if AppleReminderLane(rawValue: identityLane) != nil {
+                    let generation = allowed ? NativeRuntime.shared.appleReminderProofGeneration() : nil
+                    nativeReply(call, ["allowed": allowed, "token": NSNull(),
+                                       "nativeGeneration": generation.map { $0.uuidString } as Any? ?? NSNull()])
+                } else {
+                    let token = allowed ? NativeRuntime.shared.currentReminderToken() : nil
+                    nativeReply(call, ["allowed": allowed, "token": token as Any? ?? NSNull()])
+                }
             }
         }
     }
@@ -196,6 +460,8 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
     @objc func stopReminderRegistration(_ call: CAPPluginCall) {
         DispatchQueue.main.async { [self] in
             reminderPermissionGeneration += 1
+            explicitAppleReminderConsent = false
+            cancelAppleReminderWork()
             NativeRuntime.shared.stopReminderRegistration()
             nativeReply(call)
         }
@@ -218,20 +484,42 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
         nativeReply(call, ["platform": "ios", "apiOrigin": origin, "identityLane": getConfig().getString("identityLane") ?? "preview"])
     }
     @objc func readRefresh(_ call: CAPPluginCall) {
+        if !keepPrivateStorageClosed(call) { readRefreshValue(call, publicLane: false) }
+    }
+    @objc func writeRefresh(_ call: CAPPluginCall) {
+        if !keepPrivateStorageClosed(call) { writeRefreshValue(call, publicLane: false) }
+    }
+    @objc func readPublicRefresh(_ call: CAPPluginCall) {
+        guard NativeAppIdentity.isPublic(identityLane) else { call.reject("Protected device storage is unavailable", "native_storage"); return }
+        readRefreshValue(call, publicLane: true)
+    }
+    @objc func writePublicRefresh(_ call: CAPPluginCall) {
+        guard NativeAppIdentity.isPublic(identityLane) else { call.reject("Protected device storage is unavailable", "native_storage"); return }
+        writeRefreshValue(call, publicLane: true)
+    }
+    private func readRefreshValue(_ call: CAPPluginCall, publicLane: Bool) {
         storageQueue.async { [self] in
             do {
-                if refresh == nil { refresh = try ProtectedRefresh() }
+                if refresh == nil { refresh = try ProtectedRefresh(publicLane: publicLane) }
                 let value = try refresh!.read()
                 nativeReply(call, ["value": value as Any? ?? NSNull()])
             } catch { call.reject("Protected device storage is unavailable", "native_storage") }
         }
     }
-    @objc func writeRefresh(_ call: CAPPluginCall) {
+    private func writeRefreshValue(_ call: CAPPluginCall, publicLane: Bool) {
         storageQueue.async { [self] in
             do {
                 guard let input = call.options["value"], input is String || input is NSNull else { throw NativeFailure.invalid }
-                if refresh == nil { refresh = try ProtectedRefresh() }
-                try refresh!.write(input as? String); nativeReply(call)
+                if refresh == nil { refresh = try ProtectedRefresh(publicLane: publicLane) }
+                if let conditional = call.options["expected"] {
+                    guard publicLane, input is NSNull, let expected = conditional as? String,
+                          expected.range(of: #"\A[a-f0-9]{64}\z"#, options: .regularExpression) != nil
+                    else { throw NativeFailure.invalid }
+                    if try refresh!.read() == expected { try refresh!.write(nil) }
+                } else {
+                    try refresh!.write(input as? String)
+                }
+                nativeReply(call)
             } catch { call.reject("Protected device storage is unavailable", "native_storage") }
         }
     }
@@ -242,15 +530,48 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
                   !path.contains("\r"), !path.contains("\n"),
                   !path.split(separator: "?", maxSplits: 1)[0].contains("%"),
                   !path.split(separator: "?", maxSplits: 1)[0].split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
-                  let routed = NativeAppIdentity.apiPath(lane: getConfig().getString("identityLane") ?? "preview", logicalPath: path),
-                  let target = URL(string: origin + routed),
                   let requestId = call.getString("requestId"), UUID(uuidString: requestId) != nil,
                   let method = call.getString("method"), ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].contains(method)
             else { throw NativeFailure.invalid }
+            let headers = call.getObject("headers") ?? [:]
+            if let lane = AppleReminderLane(rawValue: identityLane) {
+                if method == "PUT", AppleReminderLane.registrationPath(path, lane: identityLane) {
+                    let authorization = headers.filter { $0.key.lowercased() == "authorization" }
+                    guard call.options["body"] == nil, authorization.count == 1,
+                          let value = authorization.first?.value as? String,
+                          value.range(of: #"\ABearer [a-f0-9]{64}\z"#, options: .regularExpression) != nil
+                    else { throw NativeFailure.invalid }
+                    startAppleReminderWork(call, id: requestId, origin: origin, lane: lane, bearer: String(value.dropFirst(7)))
+                    return
+                }
+                let prefix = lane == .publicApp ? NativeAppIdentity.ordinaryPrefix : "/api/native/v1/"
+                if (method == "POST" && ["login", "refresh", "logout", "account/deletion"].contains(where: { path == prefix + $0 })) ||
+                    (method == "DELETE" && AppleReminderLane.registrationPath(path, lane: identityLane)) {
+                    cancelAppleReminderWork()
+                }
+            }
+            let ordinary = path.hasPrefix(NativeAppIdentity.ordinaryPrefix)
+            let routed = ordinary
+                ? NativeAppIdentity.publicOrdinaryPath(lane: identityLane, method: method, logicalPath: path)
+                : NativeAppIdentity.apiPath(lane: identityLane, logicalPath: path)
+            guard let routed, let target = URL(string: origin + routed) else { throw NativeFailure.invalid }
+            let encodedBody = call.getString("body")
+            if !ordinary && !NativeAppIdentity.allowsPublicProbe(lane: identityLane, method: method, path: path,
+                                                   headerNames: headers.keys.map { $0.lowercased() }, body: encodedBody) {
+                let headerNames = headers.keys.map { $0.lowercased() }
+                Task { [reviewer] in
+                    do {
+                        let reply = try await reviewer.request(id: requestId, path: path, method: method,
+                                                               headerNames: headerNames, encoded: encodedBody)
+                        nativeReply(call, ["status": reply.status, "headers": reply.headers, "body": reply.body.base64EncodedString()])
+                    } catch { call.reject("Reviewer access is unavailable", "native_request") }
+                }
+                return
+            }
             var request = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
             request.httpMethod = method; request.httpShouldHandleCookies = false
             request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-            for (key, raw) in call.getObject("headers") ?? [:] {
+            for (key, raw) in headers {
                 let name = key.lowercased()
                 if !safeRequestHeaders.contains(name) { continue }
                 guard let value = raw as? String, value.utf8.count <= 8192, !value.contains("\r"), !value.contains("\n"),
@@ -258,7 +579,7 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
                 else { throw NativeFailure.invalid }
                 request.setValue(value, forHTTPHeaderField: name)
             }
-            if let encoded = call.getString("body") {
+            if let encoded = encodedBody {
                 guard encoded.count <= 32 * 1024 * 1024,
                       let bytes = Data(base64Encoded: encoded), bytes.count <= 24 * 1024 * 1024,
                       method != "GET", method != "HEAD" else { throw NativeFailure.invalid }
@@ -271,30 +592,355 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
             lock.unlock(); task.resume()
         } catch { call.reject("The private API request failed", "native_request") }
     }
+    private func startAppleReminderWork(_ call: CAPPluginCall, id: String, origin: String,
+                                        lane: AppleReminderLane, bearer: String) {
+        lock.lock()
+        guard appleReminderRequest == nil else {
+            lock.unlock()
+            nativeReply(call, ["status": 409, "headers": [:], "body": ""])
+            return
+        }
+        appleReminderRequest = (id, nil)
+        lock.unlock()
+        let task = Task { @MainActor [self] in
+            defer { finishAppleReminderWork(id) }
+            do {
+                guard let generation = NativeRuntime.shared.appleReminderProofGeneration()
+                else { throw AppleReminderProofError.unavailable }
+                let permissionGeneration = reminderPermissionGeneration
+                let explicit = explicitAppleReminderConsent
+                let requireCurrent = {
+                    try Task.checkCancellation()
+                    guard self.appleReminderWorkCurrent(id),
+                          self.reminderPermissionGeneration == permissionGeneration,
+                          NativeRuntime.shared.appleReminderProofGeneration() == generation
+                    else { throw AppleReminderProofError.unavailable }
+                }
+                let (exchange, account) = try await AppleReminderExchange.connected(
+                    origin: origin, lane: lane.rawValue, bearer: bearer, generation: generation, requireSession: requireCurrent)
+                try requireCurrent()
+                let vault = try AppleReminderVault(account)
+                let coordinator = AppleReminderCoordinator(exchange: exchange, read: vault.read, save: vault.save,
+                                                           requireCurrent: requireCurrent,
+                                                           uptime: AppleReminderLease.continuousTime)
+                let callback = try NativeRuntime.shared.appleReminderCallback(generation: generation)
+                try await coordinator.sync(lane: lane, callback: callback, explicitConsent: explicit)
+                try requireCurrent()
+                nativeReply(call, ["status": 204, "headers": ["X-MyChef-User": account.id], "body": ""])
+            } catch let failure as AppleReminderExchange.Rejected {
+                let allowedStatuses = [401, 403, 429, 503]
+                nativeReply(call, ["status": allowedStatuses.contains(failure.status) ? failure.status : 503,
+                                   "headers": [:], "body": ""])
+            } catch {
+                nativeReply(call, ["status": 503, "headers": [:], "body": ""])
+            }
+        }
+        lock.lock()
+        if appleReminderRequest?.id == id {
+            appleReminderRequest = (id, task)
+            lock.unlock()
+        } else {
+            lock.unlock()
+            task.cancel()
+        }
+    }
+
+    private func appleReminderWorkCurrent(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return appleReminderRequest?.id == id
+    }
+
+    private func finishAppleReminderWork(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        if appleReminderRequest?.id == id { appleReminderRequest = nil }
+    }
+
+    private func cancelAppleReminderWork(_ id: String? = nil) {
+        lock.lock()
+        guard let active = appleReminderRequest, id == nil || id == active.id else {
+            lock.unlock()
+            return
+        }
+        appleReminderRequest = nil
+        lock.unlock()
+        active.task?.cancel()
+    }
+
     @objc func readShopping(_ call: CAPPluginCall) {
+        if !keepPrivateStorageClosed(call) { readShoppingValue(call, publicLane: false) }
+    }
+    @objc func readPublicShopping(_ call: CAPPluginCall) {
+        guard NativeAppIdentity.isPublic(identityLane) else { call.reject("Protected shopping storage is unavailable", "native_storage"); return }
+        readShoppingValue(call, publicLane: true)
+    }
+    private func readShoppingValue(_ call: CAPPluginCall, publicLane: Bool) {
         storageQueue.async { [self] in
-            do { if shopping == nil { shopping = try ProtectedShopping() }; nativeReply(call, try shopping!.read()) }
+            do { if shopping == nil { shopping = try ProtectedShopping(publicLane: publicLane) }; nativeReply(call, try shopping!.read()) }
             catch { call.reject("Protected shopping storage is unavailable", "native_storage") }
         }
     }
     @objc func writeShopping(_ call: CAPPluginCall) {
+        if !keepPrivateStorageClosed(call) { writeShoppingValue(call, publicLane: false) }
+    }
+    @objc func writePublicShopping(_ call: CAPPluginCall) {
+        guard NativeAppIdentity.isPublic(identityLane) else { call.reject("Protected shopping storage is unavailable", "native_storage"); return }
+        writeShoppingValue(call, publicLane: true)
+    }
+    private func writeShoppingValue(_ call: CAPPluginCall, publicLane: Bool) {
         storageQueue.async { [self] in
             do {
                 guard let raw = call.options["value"], raw is [String: Any] || raw is NSNull else { throw NativeFailure.invalid }
-                if shopping == nil { shopping = try ProtectedShopping() }
+                if shopping == nil { shopping = try ProtectedShopping(publicLane: publicLane) }
                 try shopping!.write(expected: call.getString("generation") ?? "", value: raw as? [String: Any]); nativeReply(call)
             } catch { call.reject("Protected shopping storage is unavailable", "native_storage") }
         }
     }
     @objc func clearShopping(_ call: CAPPluginCall) {
+        if !keepPrivateStorageClosed(call) { clearShoppingValue(call, publicLane: false) }
+    }
+    @objc func clearPublicShopping(_ call: CAPPluginCall) {
+        guard NativeAppIdentity.isPublic(identityLane) else { call.reject("Protected shopping storage is unavailable", "native_storage"); return }
+        clearShoppingValue(call, publicLane: true)
+    }
+    @objc func pilotShoppingUpdate(_ call: CAPPluginCall) {
+        guard NativeAppIdentity.isPublic(identityLane), origin == "https://mychef.dev",
+              let step = call.getString("step"), ["inspect", "commit", "retire"].contains(step),
+              let id = call.getString("requestId"), UUID(uuidString: id) != nil,
+              let access = call.getString("accessToken"), access.range(of: #"\A[a-f0-9]{64}\z"#, options: .regularExpression) != nil
+        else { rejectShoppingUpdate(call); return }
+        lock.lock()
+        let registered = shoppingRequests.count < 32 && shoppingRequests.insert(id).inserted
+        lock.unlock()
+        guard registered else { rejectShoppingUpdate(call); return }
         storageQueue.async { [self] in
-            do { if shopping == nil { shopping = try ProtectedShopping() }; nativeReply(call, try shopping!.clear()) }
+            do {
+                guard shoppingRequestCurrent(id) else { throw NativeFailure.invalid }
+                let pilot = try ProtectedShopping()
+                if shopping == nil { shopping = try ProtectedShopping(publicLane: true) }
+                if let shopping, step == "inspect", !pilot.hasSnapshot(),
+                   try shopping.hasRecoverableUpdate() == false {
+                    finishShoppingRequest(id)
+                    nativeReply(call, ["value": NSNull()])
+                    return
+                }
+                Task { [self] in
+                    do {
+                        let (owner, instance) = try await reviewer.ordinaryShoppingAccount(access)
+                        storageQueue.async { [self] in
+                            defer { finishShoppingRequest(id) }
+                            do {
+                                nativeReply(call, try updatePilotShopping(call, step: step, pilot: pilot,
+                                                                         owner: owner, instance: instance, id: id))
+                            } catch { rejectShoppingUpdate(call) }
+                        }
+                    } catch {
+                        finishShoppingRequest(id)
+                        rejectShoppingUpdate(call)
+                    }
+                }
+            } catch {
+                finishShoppingRequest(id)
+                rejectShoppingUpdate(call)
+            }
+        }
+    }
+    private func shoppingRequestCurrent(_ id: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return shoppingRequests.contains(id)
+    }
+    private func finishShoppingRequest(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        shoppingRequests.remove(id)
+    }
+    private func rejectShoppingUpdate(_ call: CAPPluginCall) {
+        call.reject("Protected shopping update is unavailable", "native_storage")
+    }
+    private func shoppingOwner(_ value: [String: Any]?, _ owner: String, _ instance: String) -> Bool {
+        value?["version"] as? Int == 1 && value?["accountId"] as? String == owner &&
+            value?["accountInstance"] as? String == instance
+    }
+    private func updatePilotShopping(_ call: CAPPluginCall, step: String, pilot: ProtectedShopping,
+                                     owner: String, instance: String, id: String) throws -> [String: Any] {
+        guard let shopping, shoppingRequestCurrent(id) else { throw NativeFailure.invalid }
+        let storageChanged = step == "inspect" ? try shopping.preparePendingFor(owner: owner, instance: instance,
+            isCurrent: { self.shoppingRequestCurrent(id) }) : false
+        let committed = try shopping.pendingReceipt(owner: owner, instance: instance)
+        let source = try pilot.read()["value"] as? [String: Any]
+        let payload = shoppingOwner(source, owner, instance) ? source?["payload"] as? String : nil
+        let receipt = payload.map {
+            SHA256.hash(data: Data("\(owner):\(instance):\($0)".utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
+        if step == "inspect" {
+            var result: [String: Any] = storageChanged ? ["storageChanged": true] : [:]
+            if let committed {
+                if source != nil && receipt != committed { throw NativeFailure.invalid }
+                result["committedReceipt"] = committed
+            } else if let source, let receipt {
+                result["value"] = source
+                result["receipt"] = receipt
+            } else {
+                result["value"] = NSNull()
+            }
+            return result
+        }
+        if step == "retire" {
+            guard let committed, call.getString("receipt") == committed else { throw NativeFailure.invalid }
+            if source != nil {
+                guard receipt == committed, shoppingRequestCurrent(id) else { throw NativeFailure.invalid }
+                _ = try pilot.clear()
+            }
+            guard !pilot.hasSnapshot(), shoppingRequestCurrent(id) else { throw NativeFailure.invalid }
+            return ["generation": try shopping.finishUpdate(owner: owner, instance: instance, receipt: committed)]
+        }
+        guard let payload, let receipt, call.getString("receipt") == receipt else { throw NativeFailure.invalid }
+        let current = try shopping.read()["value"] as? [String: Any]
+        if let current {
+            guard let expected = call.getObject("expected"), shoppingOwner(current, owner, instance),
+                  shoppingOwner(expected, owner, instance),
+                  current["payload"] as? String == expected["payload"] as? String
+            else { throw NativeFailure.invalid }
+        } else if !(call.options["expected"] is NSNull) {
+            throw NativeFailure.invalid
+        }
+        guard var proposed = call.getObject("value"), shoppingOwner(proposed, owner, instance),
+              let raw = proposed["payload"] as? String,
+              let generation = call.getString("generation") else { throw NativeFailure.invalid }
+        let destination = try canonicalShoppingSnapshot(raw)
+        guard try containsPendingShopping(payload, destination, owner: owner, instance: instance) else {
+            throw NativeFailure.invalid
+        }
+        if let currentPayload = current?["payload"] as? String,
+           try containsPendingShopping(currentPayload, destination, owner: owner, instance: instance) == false {
+            throw NativeFailure.invalid
+        }
+        guard try retainsShoppingListData(payload, current?["payload"] as? String, destination) else {
+            throw NativeFailure.invalid
+        }
+        guard shoppingRequestCurrent(id) else { throw NativeFailure.invalid }
+        proposed["payload"] = destination
+        return ["generation": try shopping.commitUpdate(expected: generation, value: proposed, receipt: receipt)]
+    }
+
+    private func canonicalShoppingSnapshot(_ raw: String) throws -> String {
+        guard raw.utf8.count <= 8 * 1024 * 1024,
+              var snapshot = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              let entries = snapshot["entries"] as? [String: String] else { throw NativeFailure.invalid }
+        var normalized: [String: String] = [:]
+        for (name, value) in entries {
+            if name == "mychef.shopping.suspended" {
+                guard value == "1" else { throw NativeFailure.invalid }
+                normalized[name] = value
+            } else {
+                guard let object = try JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any] else {
+                    throw NativeFailure.invalid
+                }
+                let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+                normalized[name] = String(decoding: bytes, as: UTF8.self)
+            }
+        }
+        snapshot["entries"] = normalized
+        return String(decoding: try JSONSerialization.data(withJSONObject: snapshot, options: [.sortedKeys]), as: UTF8.self)
+    }
+
+    private func retainsShoppingListData(_ source: String, _ current: String?, _ destination: String) throws -> Bool {
+        func listData(_ raw: String, pendingOnly: Bool) throws -> [String: Data] {
+            guard let snapshot = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+                  let entries = snapshot["entries"] as? [String: String] else { throw NativeFailure.invalid }
+            var lists: [String: Data] = [:]
+            for (name, value) in entries where name.hasPrefix("mychef.shopping.list.") {
+                guard var list = try JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
+                      let queue = list.removeValue(forKey: "queue") as? [[String: Any]] else { throw NativeFailure.invalid }
+                if pendingOnly && queue.isEmpty { continue }
+                lists[name] = try JSONSerialization.data(withJSONObject: list, options: [.sortedKeys])
+            }
+            return lists
+        }
+        var trusted = try listData(source, pendingOnly: true)
+        if let current {
+            trusted.merge(try listData(current, pendingOnly: false)) { _, publicList in publicList }
+        }
+        return try trusted == listData(destination, pendingOnly: false)
+    }
+
+    private func containsPendingShopping(_ source: String, _ destination: String,
+                                         owner: String, instance: String) throws -> Bool {
+        func pendingByWeek(_ raw: String) throws -> [String: [[String: Any]]] {
+            guard raw.utf8.count <= 8 * 1024 * 1024,
+                  let object = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+                  object["version"] as? Int == 1, let values = object["entries"] as? [String: String],
+                  let saved = values["mychef.shopping.owner"],
+                  let cached = try JSONSerialization.jsonObject(with: Data(saved.utf8)) as? [String: Any],
+                  let profile = cached["profile"] as? [String: Any],
+                  profile["id"] as? String == owner, profile["accountInstance"] as? String == instance,
+                  cached["week"] is String else { throw NativeFailure.invalid }
+            let prefix = "mychef.shopping.list.\(owner)."
+            var weeks: [String: [[String: Any]]] = [:]
+            var keys = Set<String>()
+            for (name, rawList) in values where name != "mychef.shopping.owner" && name != "mychef.shopping.suspended" {
+                guard name.hasPrefix(prefix) else { throw NativeFailure.invalid }
+                let week = String(name.dropFirst(prefix.count))
+                guard week.range(of: #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#, options: .regularExpression) != nil,
+                      let list = try JSONSerialization.jsonObject(with: Data(rawList.utf8)) as? [String: Any],
+                      let base = list["base"] as? [String: Any], base["week"] as? String == week,
+                      try shoppingImportsAllowed(list["privateImports"]), try shoppingImportsAllowed(base["privateImports"]),
+                      base["items"] is [Any], base["meals"] is [Any],
+                      base["sourceVersion"] is String, let revision = base["revision"] as? NSNumber,
+                      CFGetTypeID(revision) != CFBooleanGetTypeID(),
+                      revision.doubleValue.rounded(.towardZero) == revision.doubleValue,
+                      (0...9007199254740991).contains(revision.doubleValue),
+                      let operations = list["queue"] as? [[String: Any]] else { throw NativeFailure.invalid }
+                for operation in operations {
+                    guard let key = operation["key"] as? String, keys.insert(key).inserted else { throw NativeFailure.invalid }
+                }
+                weeks[week] = operations
+            }
+            return weeks
+        }
+        func edit(_ operation: [String: Any]) throws -> Data {
+            guard let change = operation["edit"] as? [String: Any] else { throw NativeFailure.invalid }
+            var value: [String: Any] = ["edit": change]
+            if let before = operation["before"] { value["before"] = before }
+            return try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+        }
+        let target = try pendingByWeek(destination)
+        var carried = Set<String>()
+        for (week, previous) in try pendingByWeek(source) {
+            if previous.isEmpty { continue }
+            guard let proposed = target[week] else { return false }
+            var next = 0
+            for operation in proposed {
+                guard let key = operation["key"] as? String else { return false }
+                if next == previous.count || previous[next]["key"] as? String != key { continue }
+                guard carried.insert(key).inserted,
+                      try edit(previous[next]) == edit(operation) else { return false }
+                next += 1
+            }
+            if next != previous.count { return false }
+        }
+        return true
+    }
+    private func shoppingImportsAllowed(_ value: Any?) throws -> Bool {
+        guard let value else { return true }
+        return try JSONSerialization.data(withJSONObject: [value]) == Data("[false]".utf8)
+    }
+    private func clearShoppingValue(_ call: CAPPluginCall, publicLane: Bool) {
+        storageQueue.async { [self] in
+            do { if shopping == nil { shopping = try ProtectedShopping(publicLane: publicLane) }; nativeReply(call, try shopping!.clear()) }
             catch { call.reject("Protected shopping storage is unavailable", "native_storage") }
         }
     }
     @objc func cancelRequest(_ call: CAPPluginCall) {
         lock.lock(); let task = pending.values.first(where: { $0.requestId == call.getString("requestId") })?.task; lock.unlock()
-        task?.cancel(); nativeReply(call)
+        task?.cancel()
+        if let id = call.getString("requestId"), UUID(uuidString: id) != nil {
+            cancelAppleReminderWork(id)
+        }
+        if NativeAppIdentity.isPublic(identityLane), let id = call.getString("requestId"), UUID(uuidString: id) != nil {
+            finishShoppingRequest(id)
+            Task { [reviewer] in await reviewer.cancel(id) }
+        }
+        nativeReply(call)
     }
     private func mediaProvider() throws -> NativeMedia {
         if let media = media { return media }
@@ -353,7 +999,12 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
     func shutdown() {
         if let runtimeObserver = runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) }
         runtimeObserver = nil;
+        cancelAppleReminderWork()
         http?.invalidateAndCancel()
+        lock.lock()
+        shoppingRequests.removeAll()
+        lock.unlock()
+        Task { [reviewer] in await reviewer.close() }
         DispatchQueue.main.async { [media = self.media] in media?.cancel { _ in } }
     }
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/LowGok/my-chef/internal/domain"
 	"github.com/LowGok/my-chef/migrations"
@@ -39,6 +40,40 @@ func shoppingMeal(t *testing.T, s *Store, owner int64, date, name, quantity stri
 	}
 	return m
 }
+func TestPublicBrowserShoppingRechecksSessionInTransaction(t *testing.T) {
+	s := shoppingStore(t)
+	now := time.Now()
+	policy, err := s.SetPublicNativeIdentityPolicy(t.Context(), 0, true, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const week = "2026-12-07"
+	bound := WithPublicNativeIdentityAuthority(t.Context(), policy.Revision, 0)
+	session := Session{Hash: "browser-session", UserID: Ptr(int64(1)), ExpiresUnix: now.Add(time.Hour).Unix(), PublicBrowserRevision: &policy.Revision}
+	private := Session{Hash: "private-session", UserID: session.UserID, ExpiresUnix: session.ExpiresUnix}
+	if err := s.DB.Create(&[]Session{session, private}).Error; err != nil {
+		t.Fatal(err)
+	}
+	actor := PersonalActor{UserID: 1, SessionHash: session.Hash}
+	list, err := s.Shopping(bound, 1, week, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateActor := PersonalActor{UserID: 1, SessionHash: private.Hash}
+	if _, err := s.Shopping(bound, 1, week, privateActor); !errors.Is(err, ErrAccountAccess) {
+		t.Fatalf("private session reached public Shopping: %v", err)
+	}
+	if err := s.DB.Delete(&session).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveShopping(bound, 1, week, list, actor); !errors.Is(err, ErrAccountAccess) {
+		t.Fatalf("revoked browser session could save Shopping: %v", err)
+	}
+	if _, err := s.Shopping(bound, 1, week, actor); !errors.Is(err, ErrAccountAccess) {
+		t.Fatalf("revoked browser session could reconcile Shopping: %v", err)
+	}
+}
+
 func TestShoppingPersistenceReconciliationAndConflicts(t *testing.T) {
 	s := shoppingStore(t)
 	ctx := context.Background()

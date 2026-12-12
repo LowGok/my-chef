@@ -30,6 +30,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import okhttp3.Authenticator;
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -53,9 +55,24 @@ public class MyChefNativePlugin extends Plugin {
         .authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .connectTimeout(20, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).build();
+    private final PublicReviewerSession reviewer = new PublicReviewerSession();
+    private final ExecutorService reviewerExecutor = Executors.newFixedThreadPool(4);
+    private final OkHttpClient reviewerHTTP = http.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS).build();
     private ProtectedRefresh refresh;
     private ProtectedShopping shopping;
     private URI origin;
+
+    private String identityLane() {
+        return getConfig().getString("identityLane", "preview");
+    }
+
+    private boolean keepPrivateStorageClosed(PluginCall call) {
+        if (!NativeAppIdentity.isPublic(identityLane())) return false;
+        call.reject("Public account storage is unavailable", "native_storage");
+        return true;
+    }
     private ConnectivityManager connectivity;
     private ConnectivityManager.NetworkCallback networkCallback;
     private final java.util.concurrent.atomic.AtomicLong reminderPermissionGeneration = new java.util.concurrent.atomic.AtomicLong();
@@ -131,7 +148,7 @@ public class MyChefNativePlugin extends Plugin {
                 long generation = ReminderNotifications.begin(getContext());
                 if (generation >= 0) ReminderNotifications.registered("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", generation);
             } else {
-                ReminderRegistration.start((MainActivity)getActivity());
+                ReminderRegistration.start((MainActivity)getActivity(), identityLane());
             }
         }
         JSObject result = new JSObject();
@@ -169,8 +186,8 @@ public class MyChefNativePlugin extends Plugin {
         value.put("_callNonce", call.getString("_callNonce", "")); call.resolve(value);
     }
     @Override public void load() {
-        refresh = new ProtectedRefresh(getContext());
-        shopping = new ProtectedShopping(getContext());
+        refresh = new ProtectedRefresh(getContext(), NativeAppIdentity.isPublic(identityLane()));
+        shopping = new ProtectedShopping(getContext(), NativeAppIdentity.isPublic(identityLane()));
         connectivity = (ConnectivityManager)getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network network) { runtimeChanged(); }
@@ -178,8 +195,8 @@ public class MyChefNativePlugin extends Plugin {
         };
         if (connectivity != null) connectivity.registerDefaultNetworkCallback(networkCallback);
         try {
-            NativeAppIdentity.require(getContext().getPackageName(), getConfig().getString("identityLane", "preview"));
-            origin = NativeBoundary.origin(getConfig().getString("apiOrigin", ""));
+            origin = NativeAppIdentity.apiOrigin(
+                getContext().getPackageName(), identityLane(), getConfig().getString("apiOrigin", ""));
         }
         catch (Exception ignored) { origin = null; }
     }
@@ -188,21 +205,210 @@ public class MyChefNativePlugin extends Plugin {
         JSObject value = new JSObject(); value.put("platform", "android"); value.put("apiOrigin", origin.toString()); value.put("identityLane", getConfig().getString("identityLane", "preview")); reply(call, value);
     }
     @PluginMethod public void readRefresh(PluginCall call) {
-        try { String value = refresh.read(); JSObject result = new JSObject(); result.put("value", value == null ? org.json.JSONObject.NULL : value); reply(call, result); }
-        catch (Exception ignored) { call.reject("Protected device storage is unavailable", "native_storage"); }
+        if (!keepPrivateStorageClosed(call)) readRefreshValue(call);
     }
     @PluginMethod public void writeRefresh(PluginCall call) {
+        if (!keepPrivateStorageClosed(call)) writeRefreshValue(call);
+    }
+    @PluginMethod public void readPublicRefresh(PluginCall call) {
+        if (NativeAppIdentity.isPublic(identityLane())) readRefreshValue(call);
+        else call.reject("Protected device storage is unavailable", "native_storage");
+    }
+    @PluginMethod public void writePublicRefresh(PluginCall call) {
+        if (NativeAppIdentity.isPublic(identityLane())) writeRefreshValue(call);
+        else call.reject("Protected device storage is unavailable", "native_storage");
+    }
+    private void readRefreshValue(PluginCall call) {
+        try {
+            String value = refresh.read();
+            JSObject result = new JSObject();
+            result.put("value", value == null ? org.json.JSONObject.NULL : value);
+            reply(call, result);
+        } catch (Exception ignored) {
+            call.reject("Protected device storage is unavailable", "native_storage");
+        }
+    }
+    private void writeRefreshValue(PluginCall call) {
         try {
             if (!call.getData().has("value")) throw new IllegalArgumentException();
             if (!call.getData().isNull("value") && !(call.getData().get("value") instanceof String)) throw new IllegalArgumentException();
-            refresh.write(call.getString("value")); reply(call);
-        } catch (Exception ignored) { call.reject("Protected device storage is unavailable", "native_storage"); }
+            if (call.getData().has("expected")) {
+                if (!NativeAppIdentity.isPublic(identityLane()) || !call.getData().isNull("value") ||
+                        !(call.getData().get("expected") instanceof String expected) ||
+                        !expected.matches("[a-f0-9]{64}")) throw new IllegalArgumentException();
+                synchronized (refresh) {
+                    if (expected.equals(refresh.read())) refresh.write(null);
+                }
+            } else {
+                refresh.write(call.getString("value"));
+            }
+            reply(call);
+        } catch (Exception ignored) {
+            call.reject("Protected device storage is unavailable", "native_storage");
+        }
     }
     @PluginMethod public void readShopping(PluginCall call) {
+        if (!keepPrivateStorageClosed(call)) readShoppingValue(call);
+    }
+    @PluginMethod public void writeShopping(PluginCall call) {
+        if (!keepPrivateStorageClosed(call)) writeShoppingValue(call);
+    }
+    @PluginMethod public void clearShopping(PluginCall call) {
+        if (!keepPrivateStorageClosed(call)) clearShoppingValue(call);
+    }
+    @PluginMethod public void readPublicShopping(PluginCall call) {
+        if (NativeAppIdentity.isPublic(identityLane())) readShoppingValue(call);
+        else call.reject("Protected shopping storage is unavailable", "native_storage");
+    }
+    @PluginMethod public void writePublicShopping(PluginCall call) {
+        if (NativeAppIdentity.isPublic(identityLane())) writeShoppingValue(call);
+        else call.reject("Protected shopping storage is unavailable", "native_storage");
+    }
+    @PluginMethod public void clearPublicShopping(PluginCall call) {
+        if (NativeAppIdentity.isPublic(identityLane())) clearShoppingValue(call);
+        else call.reject("Protected shopping storage is unavailable", "native_storage");
+    }
+    @PluginMethod public void pilotShoppingUpdate(PluginCall call) {
+        String id = call.getString("requestId", "");
+        String step = call.getString("step", "");
+        String access = call.getString("accessToken", "");
+        if (!NativeAppIdentity.isPublic(identityLane()) || origin == null ||
+                !"https://mychef.dev".equals(origin.toString()) || !access.matches("[a-f0-9]{64}") ||
+                !Arrays.asList("inspect", "commit", "retire").contains(step) ||
+                !id.matches("[a-f0-9-]{36}")) {
+            rejectShoppingUpdate(call);
+            return;
+        }
+        ProtectedShopping pilot = new ProtectedShopping(getContext(), false);
+        try {
+            synchronized (shopping) {
+                if ("inspect".equals(step) && !pilot.hasSnapshot() && !shopping.hasRecoverableUpdate()) {
+                    JSObject result = new JSObject();
+                    result.put("value", org.json.JSONObject.NULL);
+                    reply(call, result);
+                    return;
+                }
+            }
+        } catch (Exception ignored) {
+            rejectShoppingUpdate(call);
+            return;
+        }
+        String target = "https://mychef.dev/api/native/app/v1/profile";
+        Request request = new Request.Builder().url(target).get()
+            .header("Accept", "application/json").header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer " + access).build();
+        Call pending = reviewerHTTP.newCall(request);
+        if (calls.size() >= 32 || calls.putIfAbsent(id, pending) != null) {
+            rejectShoppingUpdate(call);
+            return;
+        }
+        pending.enqueue(new Callback() {
+            @Override public void onFailure(Call operation, IOException error) {
+                calls.remove(id, operation);
+                rejectShoppingUpdate(call);
+            }
+            @Override public void onResponse(Call operation, Response response) {
+                try (Response owned = response) {
+                    if (response.code() != 200 || !response.request().url().toString().equals(target) ||
+                            response.body() == null || response.body().contentLength() > 32768) throw new IOException();
+                    ByteArrayOutputStream data = new ByteArrayOutputStream();
+                    try (InputStream stream = response.body().byteStream()) {
+                        byte[] buffer = new byte[4096];
+                        int count;
+                        while ((count = stream.read(buffer)) != -1) {
+                            if (data.size() + count > 32768) throw new IOException();
+                            data.write(buffer, 0, count);
+                        }
+                    }
+                    org.json.JSONObject profile = new org.json.JSONObject(data.toString(java.nio.charset.StandardCharsets.UTF_8.name()));
+                    String owner = profile.getString("id"), instance = profile.getString("accountInstance");
+                    if (!owner.matches("[0-9]{1,20}") || !instance.matches("[a-f0-9]{32}") ||
+                            !owner.equals(response.header("X-MyChef-User"))) throw new IOException();
+                    reply(call, updatePilotShopping(call, step, pilot, owner, instance, operation));
+                } catch (Exception ignored) {
+                    rejectShoppingUpdate(call);
+                } finally {
+                    calls.remove(id, operation);
+                }
+            }
+        });
+    }
+    private static void rejectShoppingUpdate(PluginCall call) {
+        call.reject("Protected shopping update is unavailable", "native_storage");
+    }
+    private static boolean shoppingOwner(org.json.JSONObject value, String owner, String instance) {
+        return value != null && value.optInt("version", 0) == 1 &&
+                owner.equals(value.opt("accountId")) && instance.equals(value.opt("accountInstance"));
+    }
+    private JSObject updatePilotShopping(PluginCall call, String step, ProtectedShopping pilot,
+                                       String owner, String instance, Call operation) throws Exception {
+        synchronized (shopping) {
+            if (operation.isCanceled()) throw new IOException();
+            boolean storageChanged = "inspect".equals(step) &&
+                    shopping.preparePendingFor(owner, instance, () -> !operation.isCanceled());
+            String committed = shopping.pendingReceipt(owner, instance);
+            org.json.JSONObject source = pilot.read().optJSONObject("value");
+            String sourcePayload = shoppingOwner(source, owner, instance) ? source.getString("payload") : null;
+            String receipt = sourcePayload == null ? null : shoppingSourceReceipt(owner, instance, sourcePayload);
+            if ("inspect".equals(step)) {
+                JSObject result = new JSObject();
+                if (storageChanged) result.put("storageChanged", true);
+                if (committed != null) {
+                    if (source != null && !committed.equals(receipt)) throw new IOException();
+                    result.put("committedReceipt", committed);
+                } else if (receipt != null) {
+                    result.put("value", source);
+                    result.put("receipt", receipt);
+                } else {
+                    result.put("value", org.json.JSONObject.NULL);
+                }
+                return result;
+            }
+            if ("retire".equals(step)) {
+                if (committed == null || !committed.equals(call.getString("receipt"))) throw new IOException();
+                if (source != null) {
+                    if (!committed.equals(receipt)) throw new IOException();
+                    if (operation.isCanceled()) throw new IOException();
+                    pilot.clear();
+                }
+                if (pilot.hasSnapshot() || operation.isCanceled()) throw new IOException();
+                JSObject result = new JSObject();
+                result.put("generation", shopping.finishUpdate(owner, instance, committed));
+                return result;
+            }
+            if (receipt == null || !receipt.equals(call.getString("receipt"))) throw new IOException();
+            org.json.JSONObject current = shopping.read().optJSONObject("value");
+            org.json.JSONObject expected = call.getData().optJSONObject("expected");
+            JSObject proposed = call.getObject("value");
+            if (!call.getData().has("expected") || (current == null && !call.getData().isNull("expected")) ||
+                    (current != null && (!shoppingOwner(current, owner, instance) || !shoppingOwner(expected, owner, instance) ||
+                        !current.getString("payload").equals(expected.getString("payload")))) ||
+                    !shoppingOwner(proposed, owner, instance)) throw new IOException();
+            String destination = ShoppingTransfer.canonicalSnapshot(proposed.getString("payload"));
+            String currentPayload = current == null ? null : current.getString("payload");
+            if (!ShoppingTransfer.containsPending(sourcePayload, destination, owner, instance) ||
+                    (currentPayload != null && !ShoppingTransfer.containsPending(currentPayload, destination, owner, instance)) ||
+                    !ShoppingTransfer.retainsListData(sourcePayload, currentPayload, destination))
+                throw new IOException();
+            if (operation.isCanceled()) throw new IOException();
+            proposed.put("payload", destination);
+            JSObject result = new JSObject();
+            result.put("generation", shopping.commitUpdate(call.getString("generation"), proposed, receipt));
+            return result;
+        }
+    }
+    private static String shoppingSourceReceipt(String owner, String instance, String payload) throws Exception {
+        byte[] fingerprint = java.security.MessageDigest.getInstance("SHA-256").digest(
+            (owner + ":" + instance + ":" + payload).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        StringBuilder hex = new StringBuilder(64);
+        for (byte value : fingerprint) hex.append(String.format(java.util.Locale.ROOT, "%02x", value & 0xff));
+        return hex.toString();
+    }
+    private void readShoppingValue(PluginCall call) {
         try { reply(call, shopping.read()); }
         catch (Exception ignored) { call.reject("Protected shopping storage is unavailable", "native_storage"); }
     }
-    @PluginMethod public void writeShopping(PluginCall call) {
+    private void writeShoppingValue(PluginCall call) {
         try {
             if (!call.getData().has("value")) throw new IllegalArgumentException();
             JSObject value = call.getObject("value");
@@ -210,7 +416,7 @@ public class MyChefNativePlugin extends Plugin {
             shopping.write(call.getString("generation", ""), value); reply(call);
         } catch (Exception ignored) { call.reject("Protected shopping storage is unavailable", "native_storage"); }
     }
-    @PluginMethod public void clearShopping(PluginCall call) {
+    private void clearShoppingValue(PluginCall call) {
         try { reply(call, shopping.clear()); }
         catch (Exception ignored) { call.reject("Protected shopping storage is unavailable", "native_storage"); }
     }
@@ -221,13 +427,21 @@ public class MyChefNativePlugin extends Plugin {
         try {
             if (origin == null || !requestId.matches("[a-f0-9-]{36}") || calls.size() >= 32) throw new IllegalArgumentException();
             NativeBoundary.target(origin, path);
-            URI target = new URI(origin + NativeAppIdentity.apiPath(getConfig().getString("identityLane", "preview"), path));
+            boolean ordinary = path.startsWith(NativeAppIdentity.ORDINARY_PREFIX);
+            String routed = ordinary ? NativeAppIdentity.publicOrdinaryPath(identityLane(), method, path)
+                : NativeAppIdentity.apiPath(identityLane(), path);
+            URI target = new URI(origin + routed);
             if (!Arrays.asList("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE").contains(method)) throw new IllegalArgumentException();
             JSObject input = call.getObject("headers", new JSObject());
             Map<String, String> raw = new HashMap<>();
             for (Iterator<String> keys = input.keys(); keys.hasNext();) { String key = keys.next(); raw.put(key, input.getString(key)); }
+            if (NativeAppIdentity.isPublic(identityLane()) && !ordinary && !"/api/native/v1/identity-status".equals(path)) {
+                reviewerRequest(call, requestId, path, method, raw);
+                return;
+            }
             Map<String, String> headers = NativeBoundary.headers(raw);
             String encoded = call.getString("body", "");
+            if (!ordinary) NativeAppIdentity.requirePublicProbe(identityLane(), method, path, headers, encoded);
             if (encoded.length() > NativeBoundary.MAX_REQUEST * 4 / 3 + 4) throw new IllegalArgumentException();
             byte[] bytes = Base64.decode(encoded, Base64.NO_WRAP);
             if (bytes.length > NativeBoundary.MAX_REQUEST) throw new IllegalArgumentException();
@@ -243,6 +457,71 @@ public class MyChefNativePlugin extends Plugin {
             call.reject("The private API request failed", "native_request");
         }
     }
+    private void reviewerRequest(PluginCall call, String id, String path, String method, Map<String, String> headers) throws IOException {
+        String encoded = call.getString("body");
+        if (encoded != null && (encoded.length() > 87384 || !encoded.matches("[A-Za-z0-9+/]+={0,2}")))
+            throw new IOException("Invalid public reviewer body");
+        byte[] body = encoded == null ? null : Base64.decode(encoded, Base64.NO_WRAP);
+        PublicReviewerSession.Operation op = reviewer.begin(id, path, method, headers, body);
+        try {
+            reviewerExecutor.execute(() -> {
+                try {
+                    PublicReviewerSession.Reply response = reviewer.execute(op, this::fetchReviewer,
+                        (json, field) -> new org.json.JSONObject(new String(json, java.nio.charset.StandardCharsets.UTF_8)).opt(field));
+                    JSObject safeHeaders = new JSObject();
+                    for (Map.Entry<String, String> header : response.headers.entrySet())
+                        safeHeaders.put(header.getKey(), header.getValue());
+                    JSObject answer = new JSObject();
+                    answer.put("status", response.status);
+                    answer.put("headers", safeHeaders);
+                    answer.put("body", Base64.encodeToString(response.body, Base64.NO_WRAP));
+                    reply(call, answer);
+                } catch (Exception ignored) {
+                    call.reject("Reviewer access is unavailable", "native_request");
+                } finally {
+                    reviewer.finish(op);
+                }
+            });
+        } catch (RuntimeException error) {
+            reviewer.finish(op);
+            throw error;
+        }
+    }
+
+    private PublicReviewerSession.Reply fetchReviewer(PublicReviewerSession.Operation op, String suffix,
+            String method, byte[] body, String bearer, String proof, int limit) throws IOException {
+        String target = "https://mychef.dev/api/native/app/v1/" + suffix;
+        Request.Builder request = new Request.Builder().url(target)
+            .header("Accept", "application/json").header("Cache-Control", "no-store");
+        if (bearer != null) request.header("Authorization", "Bearer " + bearer);
+        if (proof != null) request.header("X-MyChef-Reviewer-Proof", proof);
+        RequestBody payload = body != null ? RequestBody.create(body, MediaType.get("application/json"))
+            : "POST".equals(method) ? RequestBody.create(new byte[0], (MediaType)null) : null;
+        Call operation = reviewerHTTP.newCall(request.method(method, payload).build());
+        op.bindNetwork(operation::cancel);
+        try (Response response = operation.execute()) {
+            int status = response.code();
+            if (!response.request().url().toString().equals(target) || status < 200 || status > 599 ||
+                (status >= 300 && status < 400) || response.body() == null || response.body().contentLength() > limit)
+                throw new IOException("Invalid public reviewer response");
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (InputStream stream = response.body().byteStream()) {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = stream.read(buffer)) != -1) {
+                    if (bytes.size() + count > limit) throw new IOException("Public reviewer response exceeds limit");
+                    bytes.write(buffer, 0, count);
+                }
+            }
+            Map<String, String> safe = new HashMap<>();
+            for (String name : Arrays.asList("content-type", "x-mychef-user", "retry-after")) {
+                String value = response.header(name);
+                if (value != null) safe.put(name, value);
+            }
+            return new PublicReviewerSession.Reply(status, safe, bytes.toByteArray());
+        }
+    }
+
     private void enqueue(PluginCall call, Request request, String requestId, boolean image) {
         String path = request.url().encodedPath(), method = request.method();
         try {
@@ -398,12 +677,18 @@ public class MyChefNativePlugin extends Plugin {
     // Private files, source URIs and export bytes are never activity-restorable.
     @Override protected Bundle saveInstanceState() { return null; }
     @PluginMethod public void cancelRequest(PluginCall call) {
-        Call operation = calls.get(call.getString("requestId", "")); if (operation != null) operation.cancel(); reply(call);
+        String id = call.getString("requestId", "");
+        Call operation = calls.get(id);
+        if (operation != null) operation.cancel();
+        if (NativeAppIdentity.isPublic(identityLane()) && id.matches("[a-f0-9-]{36}")) reviewer.cancel(id);
+        reply(call);
     }
     @Override protected void handleOnDestroy() {
         if (connectivity != null && networkCallback != null) connectivity.unregisterNetworkCallback(networkCallback);
         mediaEpoch++; clearExport(); mediaPending = null;
         for (Call call : calls.values()) call.cancel(); calls.clear();
+        reviewer.close();
+        reviewerExecutor.shutdownNow();
         http.dispatcher().executorService().shutdown(); http.connectionPool().evictAll();
         super.handleOnDestroy();
     }

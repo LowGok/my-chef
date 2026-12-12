@@ -46,6 +46,11 @@ func (a *API) admitNativeIdentity(w http.ResponseWriter, r *http.Request) (*http
 		return r, release, false
 	}
 	suffix := strings.TrimPrefix(r.URL.Path, nativeAppPrefix)
+	if isAppleReminderExchange(path.Clean(suffix)) &&
+		(r.URL.EscapedPath() != nativeAppPrefix+suffix || suffix != path.Clean(suffix) || r.URL.RawQuery != "" || r.URL.ForceQuery) {
+		http.NotFound(w, r)
+		return r, release, false
+	}
 	if suffix == "identity-status" && r.Method == http.MethodGet {
 		a.write(w, 200, map[string]bool{"active": policy.Active})
 		return r, release, false

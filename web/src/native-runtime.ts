@@ -1,4 +1,4 @@
-import {validAppOpeningLink,nativeIdentityLane,reportNativeLinkFailure,suspendNativeIdentity} from "./native-app-identity";
+import {validAppOpeningLink,nativeIdentityLane,reportNativeLinkFailure,suspendNativeIdentity,type NativeIdentityLane} from "./native-app-identity";
 import { captureReminderOpen } from "./reminder-device";
 import type { ProofEntry } from "./EmailVerification";
 import type { RecoveryEntry } from "./PasswordRecovery";
@@ -48,7 +48,7 @@ export function createNativeRuntime(
   bridge: NativeRuntimeBridge,
   origin: string,
   publish: (event: RuntimeEvent) => void,
-  identityLane: "preview"|"app"="preview",
+  identityLane: NativeIdentityLane = "preview",
 ) {
   let stopped = false,
     work: Promise<void> | null = null,

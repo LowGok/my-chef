@@ -82,9 +82,10 @@ type Ingredient struct {
 	Date     *string
 }
 type Session struct {
-	Hash        string `gorm:"primaryKey"`
-	UserID      *int64
-	ExpiresUnix int64
+	PublicBrowserRevision *int64
+	Hash                  string `gorm:"primaryKey"`
+	UserID                *int64
+	ExpiresUnix           int64
 }
 
 type NativeFamily struct {

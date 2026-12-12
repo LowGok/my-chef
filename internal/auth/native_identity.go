@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/LowGok/my-chef/internal/store"
+	"gorm.io/gorm"
 )
 
 var ErrNativeIdentityPolicy = errors.New("native identity requires fresh sign-in")
@@ -24,7 +27,9 @@ func nativeIdentity(ctx context.Context) string {
 	return value
 }
 
-func validNativeIdentity(lane string) bool { return lane == "preview" || lane == "app" }
+func validNativeIdentity(lane string) bool {
+	return lane == "preview" || lane == "app" || lane == store.PublicNativeLane
+}
 
 type nativeIdentityPolicyKey struct{}
 type nativeIdentityPolicy struct{ revision, until int64 }
@@ -43,4 +48,22 @@ func identityPolicy(ctx context.Context) (nativeIdentityPolicy, bool) {
 func identityPermits(ctx context.Context, revision int64, userID *int64) bool {
 	p, checked := identityPolicy(ctx)
 	return !checked || p.revision == revision && (p.until == 0 || p.until > time.Now().Unix() && userID != nil)
+}
+
+func requirePublicNativePolicy(ctx context.Context, db *gorm.DB) error {
+	if nativeIdentity(ctx) != store.PublicNativeLane {
+		return nil
+	}
+	p, ok := identityPolicy(ctx)
+	if !ok {
+		return ErrNativeIdentityPolicy
+	}
+	allowed, err := store.PublicNativeIdentityAllowed(db, p.revision, p.until)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrNativeIdentityPolicy
+	}
+	return nil
 }

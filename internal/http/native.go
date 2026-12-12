@@ -19,6 +19,7 @@ const nativeDispatchPrefix = "/api/v1/"
 func nativeRequest(r *http.Request, prefix, lane string) *http.Request {
 	current := info(r)
 	current.Native = true
+	current.NativeLane = lane
 	ctx := auth.WithNativeIdentity(r.Context(), lane)
 	next := r.Clone(context.WithValue(ctx, contextKey{}, current))
 	for _, name := range []string{"X-MyChef-Identity", "X-MyChef-Identity-Lane", "X-MyChef-Native-Lane", "X-MyChef-App-ID"} {

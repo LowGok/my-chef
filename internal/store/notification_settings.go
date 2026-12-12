@@ -143,10 +143,41 @@ func validReminderPreferences(p ReminderPreferences) bool {
 	return err == nil
 }
 
-func loadReminderPreferences(tx *gorm.DB, incarnation string) (ReminderPreferences, error) {
+func reminderPreferenceScope(ctx context.Context, tx *gorm.DB, actor PersonalActor) (bool, error) {
+	revision, publicAuthority := PublicNativeIdentityOpenRevision(ctx)
+	if !actor.Native && !publicAuthority {
+		return false, nil
+	}
+	var lane string
+	var familyRevision int64
+	err := tx.Raw(`SELECT f.identity_lane,f.identity_revision FROM native_accesses a
+JOIN native_families f ON f.id=a.family_id WHERE a.hash=?`, actor.SessionHash).Row().Scan(&lane, &familyRevision)
+	if errors.Is(err, sql.ErrNoRows) && !publicAuthority {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if lane != PublicNativeLane && !publicAuthority {
+		return false, nil
+	}
+	if !actor.Native || lane != PublicNativeLane || !publicAuthority || familyRevision != revision {
+		return false, ErrReminderPermission
+	}
+	active, err := PublicNativeIdentityAllowed(tx, revision, 0)
+	if err != nil {
+		return false, err
+	}
+	if !active {
+		return false, ErrReminderPermission
+	}
+	return true, nil
+}
+
+func loadReminderPreferences(tx *gorm.DB, incarnation string, public bool) (ReminderPreferences, error) {
 	var p ReminderPreferences
 	err := tx.Raw(`SELECT zone,current_enabled,advance_enabled,advance_day,advance_minute,revision
-FROM reminder_preferences WHERE incarnation=?`, incarnation).Row().Scan(&p.Zone, &p.Current, &p.Advance, &p.AdvanceDay, &p.AdvanceMinute, &p.Revision)
+FROM reminder_preferences WHERE incarnation=? AND public_app=?`, incarnation, public).Row().Scan(&p.Zone, &p.Current, &p.Advance, &p.AdvanceDay, &p.AdvanceMinute, &p.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReminderPreferences{}, nil
 	}
@@ -166,7 +197,11 @@ func (s *ReminderSettings) Preferences(ctx context.Context, actor PersonalActor,
 		if err != nil {
 			return err
 		}
-		p, err = loadReminderPreferences(tx, owner)
+		public, err := reminderPreferenceScope(ctx, tx, actor)
+		if err != nil {
+			return err
+		}
+		p, err = loadReminderPreferences(tx, owner, public)
 		if err != nil {
 			return err
 		}
@@ -179,7 +214,7 @@ func (s *ReminderSettings) Preferences(ctx context.Context, actor PersonalActor,
 			p.AdvanceDay, p.AdvanceMinute = 0, 0
 		}
 		if len(families) != 0 && families[0] != "" {
-			return tx.Raw("SELECT EXISTS(SELECT 1 FROM reminder_installations WHERE family_id=? AND incarnation=?)", families[0], owner).Row().Scan(&p.DeviceEnabled)
+			return tx.Raw("SELECT EXISTS(SELECT 1 FROM reminder_installations WHERE family_id=? AND incarnation=? AND (identity_lane='public-app')=?)", families[0], owner, public).Row().Scan(&p.DeviceEnabled)
 		}
 		return nil
 	})
@@ -203,7 +238,11 @@ func (s *ReminderSettings) SetPreferences(ctx context.Context, actor PersonalAct
 		if !p.Premium && (p.Advance || p.AdvanceDay != 0 || p.AdvanceMinute != 0) {
 			return ErrReminderPermission
 		}
-		previous, err := loadReminderPreferences(tx, owner)
+		public, err := reminderPreferenceScope(ctx, tx, actor)
+		if err != nil {
+			return err
+		}
+		previous, err := loadReminderPreferences(tx, owner, public)
 		if err != nil {
 			return err
 		}
@@ -216,25 +255,36 @@ func (s *ReminderSettings) SetPreferences(ctx context.Context, actor PersonalAct
 			return nil
 		}
 		p.DeviceEnabled = false
-		err = tx.Raw(`INSERT INTO reminder_preferences(incarnation,zone,current_enabled,advance_enabled,advance_day,advance_minute,revision,next_evaluation)
-VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(incarnation) DO UPDATE SET zone=excluded.zone,current_enabled=excluded.current_enabled,
+		err = tx.Raw(`INSERT INTO reminder_preferences(incarnation,public_app,zone,current_enabled,advance_enabled,advance_day,advance_minute,revision,next_evaluation)
+VALUES(?,?,?,?,?,?,?,1,?) ON CONFLICT(incarnation,public_app) DO UPDATE SET zone=excluded.zone,current_enabled=excluded.current_enabled,
 advance_enabled=excluded.advance_enabled,advance_day=excluded.advance_day,advance_minute=excluded.advance_minute,
 revision=reminder_preferences.revision+1,next_evaluation=excluded.next_evaluation RETURNING revision`,
-			owner, p.Zone, p.Current, p.Advance, p.AdvanceDay, p.AdvanceMinute, at.Unix()).Row().Scan(&p.Revision)
+			owner, public, p.Zone, p.Current, p.Advance, p.AdvanceDay, p.AdvanceMinute, at.Unix()).Row().Scan(&p.Revision)
 		if err != nil {
 			return err
 		}
 		// An explicit opt-out retires any not-yet-sent copies. A later opt-in
 		// cannot revive those copies in a batch that has already started.
 		if (previous.Current && !p.Current) || (previous.Advance && !p.Advance) {
+			if err := tx.Exec("DELETE FROM reminder_apple_registration_permits WHERE incarnation=? AND (lane='public-app')=?",
+				owner, public).Error; err != nil {
+				return err
+			}
+			// A source-only ticket does not yet grant the destination anything.
+			// Once claimed, it cannot survive withdrawal on either side.
+			if err := tx.Exec(`DELETE FROM reminder_apple_handoffs WHERE incarnation=?
+AND ((source_lane='public-app')=? OR (destination_family IS NOT NULL AND (source_lane='public-app')<>?))`,
+				owner, public, public).Error; err != nil {
+				return err
+			}
 			if err := tx.Exec(`UPDATE reminder_dispatches SET state='suppressed' WHERE state='pending' AND occurrence IN (
-SELECT id FROM reminder_occurrences WHERE incarnation=? AND ((purpose='current' AND ?) OR (purpose='advance' AND ?)))`,
-				owner, previous.Current && !p.Current, previous.Advance && !p.Advance).Error; err != nil {
+SELECT id FROM reminder_occurrences WHERE incarnation=? AND public_app=? AND ((purpose='current' AND ?) OR (purpose='advance' AND ?)))`,
+				owner, public, previous.Current && !p.Current, previous.Advance && !p.Advance).Error; err != nil {
 				return err
 			}
 		}
 		if !p.Current && !p.Advance {
-			return tx.Exec("DELETE FROM reminder_installations WHERE incarnation=?", owner).Error
+			return tx.Exec("DELETE FROM reminder_installations WHERE incarnation=? AND (identity_lane='public-app')=?", owner, public).Error
 		}
 		return nil
 	})
@@ -255,6 +305,24 @@ JOIN sessions s ON s.hash=f.anchor_hash WHERE f.id=? AND f.platform=? AND a.hash
 	return nil
 }
 
+func (s *ReminderSettings) reminderEnrollmentOptedIn(ctx context.Context, tx *gorm.DB, userID int64, owner string, public bool, at time.Time) error {
+	prefs, err := loadReminderPreferences(tx, owner, public)
+	if err != nil {
+		return err
+	}
+	if prefs.Current {
+		return nil
+	}
+	premium, err := s.reminderPremium(ctx, tx, userID, owner, at)
+	if err != nil {
+		return err
+	}
+	if !prefs.Advance || !premium {
+		return ErrReminderPermission
+	}
+	return nil
+}
+
 func (s *ReminderSettings) Register(ctx context.Context, actor PersonalActor, family, platform, provider, token string, osAllowed bool) error {
 	if !osAllowed {
 		return ErrReminderPermission
@@ -265,63 +333,85 @@ func (s *ReminderSettings) Register(ctx context.Context, actor PersonalActor, fa
 		return ErrReminderInput
 	}
 	return s.store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		at := s.now()
-		owner, err := personalAuthority(tx, actor, at)
-		if err != nil {
-			return err
-		}
-		if err := reminderFamily(tx, actor, family, platform, at); err != nil {
-			return err
-		}
-		var identity struct {
-			IdentityLane     string
-			IdentityRevision int64
-		}
-		if err := tx.Raw("SELECT identity_lane,identity_revision FROM native_families WHERE id=?", family).Scan(&identity).Error; err != nil {
-			return err
-		}
-		route, enabled := s.reminderRoute(identity.IdentityLane)
-		if !enabled || !route.supports(provider) {
-			return ErrReminderPermission
-		}
-		prefs, err := loadReminderPreferences(tx, owner)
-		if err != nil {
-			return err
-		}
-		if !prefs.Current {
-			premium, err := s.reminderPremium(ctx, tx, actor.UserID, owner, at)
-			if err != nil {
-				return err
-			}
-			if !prefs.Advance || !premium {
-				return ErrReminderPermission
-			}
-		}
-		mac := hmac.New(sha256.New, s.key)
-		_, _ = mac.Write([]byte("reminder-token:" + provider + ":" + token))
-		tag := mac.Sum(nil)
-		var crossLane int64
-		if err := tx.Raw("SELECT count(*) FROM reminder_installations WHERE token_tag=? AND (identity_lane<>? OR environment<>?)", tag, identity.IdentityLane, route.environment).Scan(&crossLane).Error; err != nil {
-			return err
-		}
-		if crossLane != 0 {
-			return ErrReminderPermission
-		}
-		if err := tx.Raw("SELECT count(*) FROM reminder_installations WHERE family_id=? AND (identity_lane<>? OR environment<>? OR identity_revision<>?)", family, identity.IdentityLane, route.environment, identity.IdentityRevision).Scan(&crossLane).Error; err != nil {
-			return err
-		}
-		if crossLane != 0 {
-			return ErrReminderPermission
-		}
-
-		ciphertext := s.vault.Seal(nil, nil, []byte(token), []byte(owner+":"+family+":"+provider))
-		if err := tx.Exec("DELETE FROM reminder_installations WHERE token_tag=? AND family_id<>?", tag, family).Error; err != nil {
-			return err
-		}
-		return tx.Exec(`INSERT INTO reminder_installations(family_id,incarnation,platform,provider,token_tag,token_cipher,refreshed_unix,identity_lane,environment,identity_revision)
-VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(family_id) DO UPDATE SET token_tag=excluded.token_tag,token_cipher=excluded.token_cipher,
-refreshed_unix=excluded.refreshed_unix`, family, owner, platform, provider, tag, ciphertext, at.Unix(), identity.IdentityLane, route.environment, identity.IdentityRevision).Error
+		return s.registerReminderIn(ctx, tx, actor, family, platform, provider, token, s.now())
 	})
+}
+
+func (s *ReminderSettings) registerReminderIn(ctx context.Context, tx *gorm.DB, actor PersonalActor,
+	family, platform, provider, token string, at time.Time) error {
+	owner, err := personalAuthority(tx, actor, at)
+	if err != nil {
+		return err
+	}
+	if err := reminderFamily(tx, actor, family, platform, at); err != nil {
+		return err
+	}
+	var identity struct {
+		IdentityLane     string
+		IdentityRevision int64
+	}
+	if err := tx.Raw("SELECT identity_lane,identity_revision FROM native_families WHERE id=?", family).Scan(&identity).Error; err != nil {
+		return err
+	}
+	route, enabled := s.reminderRoute(identity.IdentityLane)
+	if !enabled || !route.supports(provider) {
+		return ErrReminderPermission
+	}
+	public, err := reminderPreferenceScope(ctx, tx, actor)
+	if err != nil {
+		return err
+	}
+	if public != (identity.IdentityLane == PublicNativeLane) {
+		return ErrReminderPermission
+	}
+	if err := s.reminderEnrollmentOptedIn(ctx, tx, actor.UserID, owner, public, at); err != nil {
+		return err
+	}
+	tag := s.reminderTokenTag(provider, []byte(token))
+	var appleTag []byte
+	if provider == "apns" {
+		digest, err := appleCallbackDigest([]byte(token))
+		if err != nil {
+			return err
+		}
+		appleTag = s.appleCallbackTag(digest)
+		if err := appleRegistrationAvailable(tx, family, appleTag, at); err != nil {
+			return err
+		}
+	}
+	var crossLane int64
+	if err := tx.Raw("SELECT count(*) FROM reminder_installations WHERE token_tag=? AND (identity_lane<>? OR environment<>?)", tag, identity.IdentityLane, route.environment).Scan(&crossLane).Error; err != nil {
+		return err
+	}
+	if crossLane != 0 {
+		return ErrReminderPermission
+	}
+	if err := tx.Raw(`SELECT count(*) FROM reminder_installations WHERE family_id=? AND
+(incarnation<>? OR platform<>? OR provider<>? OR identity_lane<>? OR environment<>? OR identity_revision<>?)`,
+		family, owner, platform, provider, identity.IdentityLane, route.environment, identity.IdentityRevision).Scan(&crossLane).Error; err != nil {
+		return err
+	}
+	if crossLane != 0 {
+		return ErrReminderPermission
+	}
+
+	ciphertext := s.vault.Seal(nil, nil, []byte(token), []byte(owner+":"+family+":"+provider))
+	if err := tx.Exec("DELETE FROM reminder_installations WHERE token_tag=? AND family_id<>?", tag, family).Error; err != nil {
+		return err
+	}
+	return tx.Exec(`INSERT INTO reminder_installations(family_id,incarnation,platform,provider,token_tag,token_cipher,refreshed_unix,identity_lane,environment,identity_revision,apple_callback_tag)
+VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(family_id) DO UPDATE SET
+token_cipher=CASE WHEN reminder_installations.token_tag=excluded.token_tag THEN reminder_installations.token_cipher ELSE excluded.token_cipher END,
+apple_handoff_attempt=CASE WHEN reminder_installations.token_tag=excluded.token_tag THEN reminder_installations.apple_handoff_attempt ELSE NULL END,
+token_tag=excluded.token_tag,refreshed_unix=excluded.refreshed_unix,apple_callback_tag=excluded.apple_callback_tag`,
+		family, owner, platform, provider, tag, ciphertext, at.Unix(), identity.IdentityLane, route.environment, identity.IdentityRevision, appleTag).Error
+}
+
+func (s *ReminderSettings) reminderTokenTag(provider string, token []byte) []byte {
+	mac := hmac.New(sha256.New, s.key)
+	_, _ = mac.Write([]byte("reminder-token:" + provider + ":"))
+	_, _ = mac.Write(token)
+	return mac.Sum(nil)
 }
 
 func (s *ReminderSettings) Unregister(ctx context.Context, actor PersonalActor, family, platform string) error {
@@ -334,10 +424,29 @@ func (s *ReminderSettings) Unregister(ctx context.Context, actor PersonalActor, 
 		if err := reminderFamily(tx, actor, family, platform, at); err != nil {
 			return err
 		}
-		if err := tx.Exec(`UPDATE reminder_dispatches SET state='suppressed' WHERE family_id=? AND state='pending'
-AND occurrence IN (SELECT id FROM reminder_occurrences WHERE incarnation=?)`, family, owner).Error; err != nil {
+		public, err := reminderPreferenceScope(ctx, tx, actor)
+		if err != nil {
 			return err
 		}
-		return tx.Exec("DELETE FROM reminder_installations WHERE incarnation=? AND family_id=?", owner, family).Error
+		if err := tx.Exec(`UPDATE reminder_dispatches SET state='suppressed' WHERE family_id=? AND state='pending'
+AND occurrence IN (SELECT id FROM reminder_occurrences WHERE incarnation=? AND public_app=?)`, family, owner, public).Error; err != nil {
+			return err
+		}
+		if platform == "ios" {
+			if err := tx.Exec(`INSERT INTO reminder_apple_device_withdrawals (family_id,revision)
+SELECT id,1 FROM native_families WHERE id=? AND identity_lane IN ('app','public-app')
+ON CONFLICT(family_id) DO UPDATE SET revision=revision+1`, family).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec("DELETE FROM reminder_apple_registration_permits WHERE incarnation=? AND family_id=? AND (lane='public-app')=?",
+				owner, family, public).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec("DELETE FROM reminder_apple_handoffs WHERE incarnation=? AND (source_family=? OR destination_family=?)",
+				owner, family, family).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Exec("DELETE FROM reminder_installations WHERE incarnation=? AND family_id=? AND (identity_lane='public-app')=?", owner, family, public).Error
 	})
 }

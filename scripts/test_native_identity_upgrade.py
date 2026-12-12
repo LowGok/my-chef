@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse schema 28 to 31 on disposable builds and verify the Preview fallback."""
+"""Rehearse schema 28 to 32 on disposable builds and verify the Preview fallback."""
 import argparse
 from contextlib import closing
 import json
@@ -89,7 +89,7 @@ def main():
                 sql.executescript("DROP TRIGGER reject_identity_rehearsal;")
             migrate(args.candidate_migrate).check_returncode()
             with closing(sqlite3.connect(db)) as sql:
-                assert sql.execute("SELECT version,dirty FROM schema_migrations").fetchone() == (31, 0)
+                assert sql.execute("SELECT version,dirty FROM schema_migrations").fetchone() == (32, 0)
                 assert sql.execute("SELECT DISTINCT identity_lane FROM native_families").fetchall() == [("preview",)]
             with server(args.candidate_app.resolve(), db, origin, env, log, journal):
                 native("app", "POST", "/session", {"platform": "ios"}, status=404)

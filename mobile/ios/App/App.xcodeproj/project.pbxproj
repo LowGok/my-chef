@@ -8,6 +8,9 @@
 
 /* Begin PBXBuildFile section */
 		A10300000000000000000001 /* NativeMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10300000000000000000002 /* NativeMedia.swift */; };
+		A10800000000000000000001 /* AppleReminderProof.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10800000000000000000002 /* AppleReminderProof.swift */; };
+		A10900000000000000000001 /* AppleReminderExchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10900000000000000000002 /* AppleReminderExchange.swift */; };
+		A11000000000000000000001 /* AppleReminderCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11000000000000000000002 /* AppleReminderCoordinator.swift */; };
 		A10400000000000000000001 /* NativeRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10400000000000000000002 /* NativeRuntime.swift */; };
 		A10200000000000000000001 /* ProtectedShopping.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10200000000000000000002 /* ProtectedShopping.swift */; };
 		A10100000000000000000001 /* MyChefNativePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10100000000000000000002 /* MyChefNativePlugin.swift */; };
@@ -25,6 +28,9 @@
 
 /* Begin PBXFileReference section */
 		A10300000000000000000002 /* NativeMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMedia.swift; sourceTree = "<group>"; };
+		A10800000000000000000002 /* AppleReminderProof.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleReminderProof.swift; sourceTree = "<group>"; };
+		A10900000000000000000002 /* AppleReminderExchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleReminderExchange.swift; sourceTree = "<group>"; };
+		A11000000000000000000002 /* AppleReminderCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleReminderCoordinator.swift; sourceTree = "<group>"; };
 		A10400000000000000000002 /* NativeRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRuntime.swift; sourceTree = "<group>"; };
 		A10200000000000000000002 /* ProtectedShopping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtectedShopping.swift; sourceTree = "<group>"; };
 		A10100000000000000000002 /* MyChefNativePlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyChefNativePlugin.swift; sourceTree = "<group>"; };
@@ -75,6 +81,9 @@
 			isa = PBXGroup;
 			children = (
 				A10300000000000000000002 /* NativeMedia.swift */,
+				A10800000000000000000002 /* AppleReminderProof.swift */,
+				A10900000000000000000002 /* AppleReminderExchange.swift */,
+				A11000000000000000000002 /* AppleReminderCoordinator.swift */,
 				A10400000000000000000002 /* NativeRuntime.swift */,
 				A10200000000000000000002 /* ProtectedShopping.swift */,
 				A10100000000000000000002 /* MyChefNativePlugin.swift */,
@@ -175,6 +184,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10300000000000000000001 /* NativeMedia.swift in Sources */,
+				A10800000000000000000001 /* AppleReminderProof.swift in Sources */,
+				A10900000000000000000001 /* AppleReminderExchange.swift in Sources */,
+				A11000000000000000000001 /* AppleReminderCoordinator.swift in Sources */,
 				A10400000000000000000001 /* NativeRuntime.swift in Sources */,
 				A10200000000000000000001 /* ProtectedShopping.swift in Sources */,
 				A10100000000000000000001 /* MyChefNativePlugin.swift in Sources */,

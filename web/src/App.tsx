@@ -1,5 +1,5 @@
 import {nativeIdentityEvent,refreshNativeIdentity,nativeIdentityLane} from "./native-app-identity";
-import { clearReminderOpen, enableReminderDevice, hasReminderBridge, peekReminderOpen, reminderDeviceActive } from "./reminder-device";
+import { enableReminderDevice, hasReminderBridge, listenForReminderOpen, reminderDeviceActive } from "./reminder-device";
 import {
   takeNativeProof,
   peekNativeProof,
@@ -28,6 +28,8 @@ refreshAnalyticsPreference,
   type Menu,
   type MenuInput,
   type Operation,
+  type PlannerAllow,
+  type PlannerRequestStatus,
   type Profile,
   type Recipe,
   type RecipePage,
@@ -50,6 +52,8 @@ import {
 } from "./components";
 import { addDays, dateLabel, monday, today } from "./dates";
 import { Planner } from "./Planner";
+import { PlannerImageSuppression } from "./RecipeImage";
+import { plannerPath, readPlannerPointer, type PlannerPointer } from "./planner-permission";
 import { PasswordRecovery, readRecoveryProof } from "./PasswordRecovery";
 import { Favorites, QueuedFavorites } from "./Favorites";
 import { RecipeCard, RecipeDetail } from "./Recipes";
@@ -83,7 +87,6 @@ function pushAppHistory(url: string) {
   history.pushState(state, "", url);
 }
 
-type Pending = { key: string; input: MenuInput; id?: string };
 export function App() {
   const [favoriteRevision, setFavoriteRevision] = useState(0);
   const [verificationRequired, setVerificationRequired] = useState(false);
@@ -111,7 +114,7 @@ export function App() {
     [error, setError] = useState("");
   const activeAccount = useRef<Profile | null>(null);
   useEffect(() => {
-    const failed = () => {if(nativeIdentityLane()!=="app")setError("This link could not be opened.");};
+    const failed = () => {if(nativeIdentityLane()==="preview")setError("This link could not be opened.");};
     window.addEventListener("mychef-native-link-error", failed);
     return () => window.removeEventListener("mychef-native-link-error", failed);
   }, []);
@@ -129,9 +132,15 @@ export function App() {
     [planning, setPlanning] = useState(false);
   const [operation, setOperation] = useState<Operation | null>(null),
     [submitting, setSubmitting] = useState(false),
-    [pending, setPending] = useState<Pending | null>(null),
+    [pending, setPending] = useState<PlannerPointer | null>(null),
     [pollPaused, setPollPaused] = useState(false),
     [pollEpoch, setPollEpoch] = useState(0);
+  const [providerFree, setProviderFree] = useState(false);
+  const [showCatalogueUnavailable, setShowCatalogueUnavailable] = useState(false);
+  const [cancellingPlanner, setCancellingPlanner] = useState(false);
+  const plannerAction = useRef(0);
+  const openedPlannerMenu = useRef("");
+  const plannerReviewInput = useRef<MenuInput | null>(null);
   const [nextOffset, setNextOffset] = useState<number | null>(null),
     [reload, setReload] = useState(0),
     [imagePolls, setImagePolls] = useState(0);
@@ -235,32 +244,10 @@ export function App() {
   }, [user?.accountInstance, offlineOnly]);
   useEffect(() => {
     if (!user || offlineOnly || proofEntry) return;
-    let disposed = false;
-    let opening = "";
-    const open = () => {
-      const reference = peekReminderOpen();
-      if (!reference || opening === reference) return;
-      opening = reference;
-      void api<{ week: string }>("/planning-reminders/open", {
-        method: "POST",
-        body: JSON.stringify({ reference }),
-      }).then(({ week: target }) => {
-        if (disposed || peekReminderOpen() !== reference) return;
-        clearReminderOpen(reference);
-        if (validDate(target)) navigate({ week: target });
-      }).catch(() => {
-        if (!disposed && peekReminderOpen() === reference) {
-          clearReminderOpen(reference);
-          setError("This planning reminder is no longer available.");
-        }
-      });
-    };
-    window.addEventListener("mychef-reminder-open", open);
-    open();
-    return () => {
-      disposed = true;
-      window.removeEventListener("mychef-reminder-open", open);
-    };
+    return listenForReminderOpen(
+      (target) => { if (validDate(target)) navigate({ week: target }); },
+      () => setError("This planning reminder is no longer available."),
+    );
   }, [user?.accountInstance, offlineOnly, proofEntry]);
   useEffect(() => {
     if (feedbackView) window.scrollTo({ top: 0, left: 0, behavior: "instant" });
@@ -323,6 +310,11 @@ export function App() {
     setPending(null);
     setPlanning(false);
     setPlanningInput(null);
+    setProviderFree(false);
+    setShowCatalogueUnavailable(false);
+    setCancellingPlanner(false);
+    plannerAction.current++;
+    plannerReviewInput.current = null;
     setNextOffset(null);
     resumed.current = "";
     sending.current = false;
@@ -620,114 +612,150 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
       window.removeEventListener(nativeResumeEvent, online);
     };
   }, []);
-  function reviewChangedWeek(input: MenuInput) {
+  function reviewPlannerConflict(input: MenuInput) {
     sessionStorage.removeItem(key);
     setPending(null);
     setOperation(null);
     setPlanningInput(input);
     setPlanning(true);
-    setError(
-      "Your week has changed. Review your menu again to choose whether to replace it.",
-    );
+    setError("Your week has changed. Review your menu again to choose whether to replace it.");
   }
-  async function submitPending(value: Pending) {
-    if (!user || offlineOnly || sending.current) return;
+
+  function applyPlannerStatus(value: PlannerPointer, status: PlannerRequestStatus) {
+    if (status.operation?.errorCode === "menu_exists" && plannerReviewInput.current) {
+      reviewPlannerConflict(plannerReviewInput.current);
+      return true;
+    }
+    if (status.operation) setOperation(status.operation);
+    if (status.operation?.status === "succeeded" && status.operation.menuId &&
+        openedPlannerMenu.current !== status.operation.menuId) {
+      openedPlannerMenu.current = status.operation.menuId;
+      navigate({ menu: status.operation.menuId, week: value.week });
+    }
+    const terminal = ["cancelled", "expired", "completed", "interrupted"].includes(status.state);
+    if (terminal) {
+      sessionStorage.removeItem(key);
+      setPending(null);
+      setPollPaused(false);
+      if (status.state === "expired" || status.state === "cancelled") {
+        setProviderFree(true);
+        if (!status.operation || status.operation.status !== "succeeded") setOperation(null);
+        setError(status.state === "expired" ? "Permission for this plan expired." : "Permission for this plan is closed.");
+      }
+    }
+    return terminal;
+  }
+
+  async function submitPlanner(handle: string, value: PlannerAllow) {
+    if (!user || offlineOnly || sending.current || pending) return;
+    const owner = user.accountInstance || user.id;
+    const pointer = { key: handle, week: monday(value.input.dates[0]), owner };
     const started = sessionEpoch();
+    const action = ++plannerAction.current;
+    try {
+      sessionStorage.setItem(key, JSON.stringify(pointer));
+    } catch {
+      setError("Request recovery storage is unavailable. Try again after storage is restored.");
+      return;
+    }
+    plannerReviewInput.current = value.input;
     sending.current = true;
     setSubmitting(true);
     setPollPaused(false);
     setError("");
+    setProviderFree(false);
+    setShowCatalogueUnavailable(false);
+    setOperation(null);
     setPlanning(false);
-    setPending(value);
-    sessionStorage.setItem(key, JSON.stringify(value));
+    setPending(pointer);
+    const reply = new AbortController();
+    const timeout = setTimeout(() => reply.abort(), 12_000);
     try {
-      const op = value.id
-        ? await api<Operation>(`/generations/${encodeURIComponent(value.id)}`)
-        : await api<Operation>("/generations", {
-            method: "POST",
-            headers: { "Idempotency-Key": value.key },
-            body: JSON.stringify(value.input),
-          });
-      if (started !== sessionEpoch()) return;
-      setOperation(op);
-      setPlanningInput(null);
-      const updated = { ...value, id: op.id };
-      setPending(updated);
-      sessionStorage.setItem(key, JSON.stringify(updated));
-      setPollEpoch((v) => v + 1);
-    } catch (err) {
-      if (started === sessionEpoch() && !isStale(err)) {
-        if (
-          err instanceof APIError &&
-          ["menu_exists", "favorite_conflict", "favorite_input"].includes(
-            err.code,
-          )
-        ) {
-          reviewChangedWeek(value.input);
-          return;
+      const result = await api<PlannerRequestStatus>(`${plannerPath(handle)}/allow`, {
+        method: "POST",
+        body: JSON.stringify(value),
+        signal: reply.signal,
+      });
+      if (started === sessionEpoch() && action === plannerAction.current)
+        applyPlannerStatus(pointer, result);
+    } catch (failure) {
+      if (started === sessionEpoch() && action === plannerAction.current && !isStale(failure)) {
+        if (failure instanceof APIError && ([400, 429].includes(failure.status) ||
+            ["menu_exists", "favorite_conflict", "favorite_input"].includes(failure.code))) {
+          if (failure.code === "menu_exists") reviewPlannerConflict(value.input);
+          else {
+            sessionStorage.removeItem(key);
+            setPending(null);
+            setPlanningInput(value.input);
+            setPlanning(true);
+            setError(message(failure));
+          }
+        } else {
+          setProviderFree(true);
+          setError("The permission outcome is unknown. Check status or cancel this request.");
         }
-        setError(message(err));
-        setPollPaused(true);
       }
     } finally {
+      clearTimeout(timeout);
       if (started === sessionEpoch()) {
         sending.current = false;
         setSubmitting(false);
       }
     }
   }
-  useEffect(() => {
-    if (!user || offlineOnly || resumed.current === user.id) return;
-    resumed.current = user.id;
+
+  async function cancelPlannerRequest(value: PlannerPointer) {
+    if (cancellingPlanner || offlineOnly) return;
+    const started = sessionEpoch();
+    const action = ++plannerAction.current;
+    setProviderFree(true);
+    setCancellingPlanner(true);
     try {
-      const saved = sessionStorage.getItem(key);
-      if (saved) {
-        const value = JSON.parse(saved) as Pending;
-        if (value.input && value.key) void submitPending(value);
+      const result = await api<PlannerRequestStatus>(plannerPath(value.key), {method: "DELETE"});
+      if (action === plannerAction.current && started === sessionEpoch()) applyPlannerStatus(value, result);
+    } catch (failure) {
+      if (action === plannerAction.current && started === sessionEpoch() && !isStale(failure)) {
+        setPollPaused(true);
+        setError("Cancellation could not be confirmed. Check status or try cancelling again.");
       }
-    } catch {
-      sessionStorage.removeItem(key);
+    } finally {
+      if (started === sessionEpoch()) setCancellingPlanner(false);
     }
-  }, [user?.id]);
+  }
+
   useEffect(() => {
-    if (!user || offlineOnly || !operation) return;
+    if (!user || offlineOnly) return;
+    const owner = user.accountInstance || user.id;
+    if (resumed.current === owner) return;
+    resumed.current = owner;
+    const pointer = readPlannerPointer(sessionStorage.getItem(key), owner);
+    if (pointer) setPending(pointer);
+    else sessionStorage.removeItem(key);
+  }, [user?.id, user?.accountInstance, offlineOnly]);
+
+  useEffect(() => {
+    if (!user || offlineOnly || !pending || submitting || cancellingPlanner || pollPaused) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
+    const pointer = pending;
+    const action = plannerAction.current;
     async function poll() {
       try {
-        const value = await api<Operation>(`/generations/${operation!.id}`);
-        if (!active) return;
-        setOperation(value);
-        if (value.status === "succeeded" && value.menuId) {
-          sessionStorage.removeItem(key);
-          setPending(null);
-          navigate({
-            menu: value.menuId,
-            week: pending?.input.dates[0]
-              ? monday(pending.input.dates[0])
-              : week,
-          });
-          return;
-        }
-        if (value.status === "failed") {
-          if (value.errorCode === "menu_exists" && pending)
-            reviewChangedWeek(pending.input);
-          return;
-        }
-        timer = setTimeout(poll, 1000);
-      } catch (err) {
-        if (active && !isStale(err)) {
-          setError(message(err));
+        const value = await api<PlannerRequestStatus>(plannerPath(pointer.key));
+        if (!active || action !== plannerAction.current) return;
+        if (!applyPlannerStatus(pointer, value)) timer = setTimeout(poll, 1000);
+      } catch (failure) {
+        if (active && action === plannerAction.current && !isStale(failure)) {
           setPollPaused(true);
+          setProviderFree(true);
+          setError("The permission outcome is unknown. Check status or cancel this request.");
         }
       }
     }
     void poll();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, [user?.id, operation?.id, pollEpoch]);
+    return () => {active = false; clearTimeout(timer);};
+  }, [user?.id, pending?.key, offlineOnly, submitting, cancellingPlanner, pollPaused, pollEpoch]);
+
   useEffect(() => {
     if (!user || offlineOnly || profileView || shoppingView) return;
     let active = true;
@@ -1106,6 +1134,17 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
               />
             )}
           {error && <Alert>{error}</Alert>}
+          {pending && (
+            <div className="notice" role="status">
+              <p>{operation?.status === "succeeded" ? "Your meals are saved. Image work can still be cancelled." : "You can check or cancel this plan request."}</p>
+              <div className="button-row">
+                <button className="button secondary" disabled={offlineOnly || cancellingPlanner}
+                  onClick={() => {setPollPaused(false); setPollEpoch((v) => v + 1);}}>Check request status</button>
+                <button className="button secondary" disabled={offlineOnly || cancellingPlanner}
+                  onClick={() => void cancelPlannerRequest(pending)}>{cancellingPlanner ? "Cancelling…" : "Cancel request"}</button>
+              </div>
+            </div>
+          )}
           {!offlineOnly &&
             (profileView || search.get("return") === "profile") && (
               <div hidden={!profileView || feedbackView || personalView}>
@@ -1303,29 +1342,23 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                   </button>
                 </Alert>
               )}
-              {pending && !working && operation?.status !== "failed" && (
-                <div className="notice">
-                  <p>
-                    Your last request can be checked without creating a new one.
-                  </p>
-                  <button
-                    className="button secondary"
-                    onClick={() => void submitPending(pending)}
-                  >
-                    Check request status
-                  </button>
-                </div>
-              )}
               {planning && (
                 <Planner
                   preferences={user.preferences}
                   initialInput={planningInput}
                   onCancel={() => setPlanning(false)}
-                  onSubmit={(input) =>
-                    void submitPending({ key: crypto.randomUUID(), input })
-                  }
+                  onAllow={(handle, value) => void submitPlanner(handle, value)}
+                  onDecline={(input) => {
+                    setProviderFree(true);
+                    setShowCatalogueUnavailable(true);
+                    setOperation(null);
+                    setPlanning(false);
+                    setPlanningInput(null);
+                    navigate({ week: monday(input.dates[0]) });
+                  }}
                 />
               )}
+              <PlannerImageSuppression.Provider value={providerFree || planning}>
               <section className="menu-section">
                 <div className="section-title">
                   <div>
@@ -1367,6 +1400,9 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                     </button>
                   </div>
                 </div>
+                {showCatalogueUnavailable && (
+                  <p className="notice" role="status">Compatible catalogue suggestions are unavailable right now. Your saved meals and Shopping list are still available.</p>
+                )}
                 <QueuedFavorites
                   key={`${user.id}/${week}/${search.get("menu") ?? ""}`}
                   week={week}
@@ -1382,13 +1418,15 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                         <RecipeCard
                           key={recipe.id}
                           recipe={recipe}
-                          onOpen={() =>
+                          onOpen={() => {
+                            setProviderFree(false);
+                            setShowCatalogueUnavailable(false);
                             navigate({
                               recipe: recipe.id,
                               menu: search.get("menu") ?? undefined,
                               week,
-                            })
-                          }
+                            });
+                          }}
                         />
                       ))}
                     </div>
@@ -1426,6 +1464,7 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                   </p>
                 )}
               </section>
+              </PlannerImageSuppression.Provider>
             </>
           )}
           <footer className="app-footer">

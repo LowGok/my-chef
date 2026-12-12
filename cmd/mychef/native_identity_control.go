@@ -21,10 +21,14 @@ var errNativeIdentityControl = errors.New("invalid private native identity contr
 // The operator socket belongs to the same process as request and push
 // admission. Filesystem permissions keep its handler off the app's TCP server.
 func startNativeIdentityControl(s *store.Store, path string, ingress bool, logger *slog.Logger) (func(), error) {
+	return startPrivateControl(path, "native-identity.sock", ingress, nativeIdentityControl(s), logger)
+}
+
+func startPrivateControl(path, name string, ingress bool, handler http.Handler, logger *slog.Logger) (func(), error) {
 	if path == "" {
 		return func() {}, nil
 	}
-	if !ingress || !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Base(path) != "native-identity.sock" {
+	if !ingress || !filepath.IsAbs(path) || filepath.Clean(path) != path || filepath.Base(path) != name {
 		return nil, errNativeIdentityControl
 	}
 	directory := filepath.Dir(path)
@@ -54,7 +58,7 @@ func startNativeIdentityControl(s *store.Store, path string, ingress bool, logge
 		return nil, errNativeIdentityControl
 	}
 	server := &http.Server{
-		Handler:           nativeIdentityControl(s),
+		Handler:           handler,
 		ReadHeaderTimeout: 3 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      25 * time.Second,
@@ -63,7 +67,7 @@ func startNativeIdentityControl(s *store.Store, path string, ingress bool, logge
 	}
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("native identity operator socket stopped")
+			logger.Error("private operator socket stopped", "socket", name)
 		}
 	}()
 	return func() { _ = server.Close() }, nil

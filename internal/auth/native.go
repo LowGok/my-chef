@@ -84,7 +84,7 @@ func (m *Manager) NativeBind(ctx context.Context, token, platform, previousFamil
 	err := m.Store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		now := time.Now().UTC()
 		var anchor store.Session
-		err := tx.Where(`hash=? AND expires_unix>? AND
+		err := tx.Where(`hash=? AND expires_unix>? AND public_browser_revision IS NULL AND
 NOT EXISTS (SELECT 1 FROM native_accesses a WHERE a.hash=sessions.hash) AND
 NOT EXISTS (SELECT 1 FROM native_families f WHERE f.anchor_hash=sessions.hash)`, Hash(token), now.Unix()).Take(&anchor).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -105,6 +105,9 @@ NOT EXISTS (SELECT 1 FROM native_families f WHERE f.anchor_hash=sessions.hash)`,
 }
 
 func nativeBind(ctx context.Context, tx *gorm.DB, anchor store.Session, platform, lane string, now time.Time) (NativeTokens, error) {
+	if err := requirePublicNativePolicy(ctx, tx); err != nil {
+		return NativeTokens{}, err
+	}
 	id, err := nativeSecret(16)
 	if err != nil {
 		return NativeTokens{}, err
@@ -177,6 +180,9 @@ func (m *Manager) NativeLoad(ctx context.Context, token string) (NativeSession, 
 	if p, checked := identityPolicy(ctx); checked && p.revision != row.IdentityRevision {
 		return NativeSession{}, ErrNativeIdentityPolicy
 	}
+	if err := requirePublicNativePolicy(ctx, m.Store.DB.WithContext(ctx)); err != nil {
+		return NativeSession{}, err
+	}
 	if !identityPermits(ctx, row.IdentityRevision, row.UserID) {
 		return NativeSession{}, ErrSession
 	}
@@ -217,6 +223,9 @@ func (m *Manager) NativeRefresh(ctx context.Context, token string) (NativeTokens
 			policyRejected = true
 			return nil
 		}
+		if err := requirePublicNativePolicy(ctx, tx); err != nil {
+			return err
+		}
 		if !identityPermits(ctx, family.IdentityRevision, anchor.UserID) {
 			rejected = true
 			return nil
@@ -253,5 +262,21 @@ func (m *Manager) NativeRefresh(ctx context.Context, token string) (NativeTokens
 }
 
 func (m *Manager) NativeRevoke(ctx context.Context, familyID string) error {
-	return m.Store.DB.WithContext(ctx).Where("id=? AND identity_lane=?", familyID, nativeIdentity(ctx)).Delete(&store.NativeFamily{}).Error
+	lane := nativeIdentity(ctx)
+	db := m.Store.DB.WithContext(ctx)
+	revoke := func(tx *gorm.DB) error {
+		return tx.Where("id=? AND identity_lane=?", familyID, lane).Delete(&store.NativeFamily{}).Error
+	}
+	if lane != store.PublicNativeLane {
+		return revoke(db)
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if p, _ := identityPolicy(ctx); p.until != 0 {
+			return ErrSession
+		}
+		if err := requirePublicNativePolicy(ctx, tx); err != nil {
+			return err
+		}
+		return revoke(tx)
+	})
 }

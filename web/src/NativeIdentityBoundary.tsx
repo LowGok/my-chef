@@ -1,8 +1,7 @@
+import { AppPrivacyLink } from "./AppPrivacyLink";
 import { useEffect, useState, type ReactNode } from "react";
 import { Brand } from "./components";
-import { mediaPlatform } from "./platform-media";
 import {
-  appBrowserFallback,
   nativeIdentityAllowed,
   nativeIdentityEvent,
   refreshNativeIdentity,
@@ -10,18 +9,29 @@ import {
   nativeLinkFailureEvent,
   clearNativeLinkFailure,
   nativeIdentityLane,
+  openNativeAppBrowserFallback,
+  publicNativeAdmission,
 } from "./native-app-identity";
 
 export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
   const [allowed, setAllowed] = useState(nativeIdentityAllowed);
   const [started, setStarted] = useState(allowed);
+  const [publicIdentityKey, setPublicIdentityKey] = useState(() => {
+    const publicMode = publicNativeAdmission();
+    return publicMode.mode + ":" + (publicMode.revision ?? "");
+  });
   const [checking, setChecking] = useState(false);
   const [linkFailed, setLinkFailed] = useState(nativeLinkFailed);
   useEffect(() => {
     const update = () => {
       const next = nativeIdentityAllowed();
       setAllowed(next);
-      if (next) setStarted(true);
+      if (next) {
+        setStarted(true);
+        const publicMode = publicNativeAdmission();
+        if (nativeIdentityLane() === "public-app")
+          setPublicIdentityKey(publicMode.mode + ":" + (publicMode.revision ?? ""));
+      }
     };
     window.addEventListener(nativeIdentityEvent, update);
     update();
@@ -33,11 +43,11 @@ export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
     update();
     return () => window.removeEventListener(nativeLinkFailureEvent, update);
   }, []);
-  if (nativeIdentityLane() !== "app") return <>{children}</>;
+  if (nativeIdentityLane() === "preview") return <>{children}</>;
   return (
     <>
       {started && (
-        <div hidden={!allowed} inert={!allowed}>
+        <div key={publicIdentityKey} hidden={!allowed} inert={!allowed}>
           {children}
         </div>
       )}
@@ -45,14 +55,11 @@ export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
         <aside className="native-link-fallback" role="alert">
           <p>This link could not be opened.</p>
           <button
-            onClick={() =>
-              void mediaPlatform()
-                ?.openExternal(appBrowserFallback)
-                .catch(() => undefined)
-            }
+            onClick={() => void openNativeAppBrowserFallback().catch(() => undefined)}
           >
             Open in browser
           </button>
+          <AppPrivacyLink />
           <button onClick={clearNativeLinkFailure}>Dismiss</button>
         </aside>
       )}
@@ -77,14 +84,11 @@ export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
             {checking ? "Checking…" : "Check again"}
           </button>
           <button
-            onClick={() =>
-              void mediaPlatform()
-                ?.openExternal(appBrowserFallback)
-                .catch(() => undefined)
-            }
+            onClick={() => void openNativeAppBrowserFallback().catch(() => undefined)}
           >
             Open in browser
           </button>
+          <AppPrivacyLink />
         </main>
       )}
     </>
