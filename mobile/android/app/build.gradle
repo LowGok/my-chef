@@ -41,11 +41,6 @@ android {
         }
     }
     buildTypes {
-        debug {
-            if (providers.gradleProperty('mychefUnsignedDependencyCompile').orNull == 'true') {
-                signingConfig = null
-            }
-        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
