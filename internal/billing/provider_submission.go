@@ -63,7 +63,7 @@ func submitProviderRequest(client *http.Client, req *http.Request) (*http.Respon
 	fixedBody := req.Method == http.MethodPost && req.Body != nil && req.ContentLength > 0
 	if (!bodyless && !fixedBody) || len(req.TransferEncoding) != 0 || len(req.Trailer) != 0 ||
 		req.Header.Get("Expect") != "" || req.Header.Get("Transfer-Encoding") != "" ||
-		req.URL.Scheme != "https" || transport.DialTLS != nil || transport.DialTLSContext != nil {
+		req.URL.Scheme != "https" || transport.DialTLS != nil || transport.DialTLSContext != nil { //nolint:staticcheck // Reject legacy TLS hooks that bypass the guarded dialer.
 		return nil, ErrStoreUnavailable
 	}
 	if transport.Proxy != nil {

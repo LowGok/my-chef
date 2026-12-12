@@ -27,8 +27,8 @@ func (b *syntheticPlannerBody) Read(contents []byte) (int, error) {
 	select {
 	case <-b.release:
 		return b.Reader.Read(contents)
-	case <-b.Context.Done():
-		return 0, b.Context.Err()
+	case <-b.Done():
+		return 0, b.Err()
 	}
 }
 
