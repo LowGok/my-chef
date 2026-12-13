@@ -51,24 +51,41 @@ const adbBinary = join(
   process.env.ANDROID_HOME ?? "/missing",
   "platform-tools/adb",
 );
-const adb = (...args: string[]) => {
+const adbCommand = (timeout: number | undefined, ...args: string[]) => {
   const result = Bun.spawnSync([adbBinary, "-s", "emulator-5554", ...args], {
     stdout: "pipe",
     stderr: "pipe",
+    timeout,
+    killSignal: "SIGKILL",
   });
-  if (result.exitCode) throw new Error("Disposable Android control failed.");
+  if (result.exitCode !== 0)
+    throw new Error("Disposable Android control failed.");
   return result.stdout.toString().trim();
 };
+const adb = (...args: string[]) => adbCommand(undefined, ...args);
 let device: AndroidDevice | undefined;
 let page: Page;
+let finishProbe: ((relaunch: boolean) => Promise<void>) | undefined;
+let probeSequence = 0;
 let stage = "connect";
 const passed: string[] = [];
 const browserErrors: string[] = [];
+
+async function settleProbe(relaunch = false) {
+  const finish = finishProbe;
+  finishProbe = undefined;
+  if (!finish && relaunch)
+    throw new Error("Disposable instrumentation is missing before relaunch.");
+  await finish?.(relaunch);
+}
+
 async function connect() {
   stage = "wake disposable Android emulator";
   adb("shell", "input", "keyevent", "KEYCODE_WAKEUP");
   adb("shell", "wm", "dismiss-keyguard");
   stage = "start disposable instrumentation";
+  const probeRun = String(++probeSequence).padStart(3, "0");
+  const probeLog = join(state, `probe-${group}-${probeRun}-private.log`);
   const probe = Bun.spawn(
     [
       adbBinary,
@@ -80,19 +97,41 @@ async function connect() {
       "-w",
       `${app}.test/com.gkldevelopment.mychef.testing.NativeJourneyProbe`,
     ],
-    { stdout: Bun.file(join(state, "probe-private.log")), stderr: "ignore" },
+    { stdout: Bun.file(probeLog), stderr: "ignore" },
   );
+  const probeRunning = () => probe.exitCode === null && probe.signalCode === null;
+  const waitForExit = (millis: number) =>
+    Promise.race([probe.exited, Bun.sleep(millis).then(() => null)]);
+  finishProbe = async (relaunch) => {
+    try {
+      if (relaunch) {
+        if (!probeRunning())
+          throw new Error("Disposable instrumentation stopped before relaunch.");
+        adbCommand(5_000, "shell", "am", "force-stop", app);
+      } else if (probeRunning()) {
+        adbCommand(5_000, "shell", "run-as", app, "touch", "cache/native-check-finish");
+      }
+      const status = await waitForExit(5_000);
+      if (status === null)
+        throw new Error("Disposable instrumentation did not exit after stop.");
+      if (relaunch) return;
+      const log = await readFile(probeLog, "utf8");
+      if (status !== 0 || !/^INSTRUMENTATION_CODE: -1\s*$/m.test(log))
+        throw new Error("Disposable instrumentation did not finish normally.");
+    } finally {
+      if (probeRunning()) {
+        probe.kill("SIGKILL");
+        await waitForExit(2_000);
+      }
+    }
+  };
   await expect
     .poll(
       async () => {
-        const log = await readFile(
-          join(state, "probe-private.log"),
-          "utf8",
-        ).catch(() => "");
-        if (/INSTRUMENTATION_STATUS: probe=ready/.test(log)) return true;
-        if (probe.exitCode !== null)
+        if (!probeRunning())
           throw new Error("Disposable instrumentation stopped before ready.");
-        return false;
+        const log = await readFile(probeLog, "utf8").catch(() => "");
+        return /INSTRUMENTATION_STATUS: probe=ready/.test(log);
       },
       { timeout: 30_000 },
     )
@@ -404,7 +443,7 @@ async function expectPausedIdentity() {
 }
 
 async function restartApp() {
-  adb("shell", "am", "force-stop", app);
+  await settleProbe(true);
   await device?.close().catch(() => undefined);
   await connect();
 }
@@ -779,12 +818,16 @@ async function coreJourneys() {
 }
 
 async function mediaJourneys() {
+  stage = "media sign-in";
   await login();
+  stage = "open Profile for media";
   await profile();
   await check("OS photo picker cancellation retains the draft", async () => {
     await openLibrary();
     await button("Create a recipe").click();
-    await fillPersonalDraft(page);
+    await fillPersonalDraft(page, (step) => {
+      stage = "prepare media recipe draft - " + step;
+    });
     stage = "open dish photo picker before cancellation";
     await choosePhoto("Choose recipe photo");
     stage = "dismiss the focused Android dish photo picker";
@@ -924,9 +967,7 @@ async function mediaJourneys() {
           await expect(
             page.locator(".shopping-progress [role=status]"),
           ).toHaveText("Pending sync · 1 change");
-          adb("shell", "am", "force-stop", app);
-          await device?.close().catch(() => undefined);
-          await connect();
+          await restartApp();
           stage = "imported shopping after offline relaunch";
           await expect(
             page.getByText(
@@ -1209,6 +1250,10 @@ try {
     reminders: reminderJourney,
     "reminder-text": reminderTextJourney,
   }[group]();
+  // The next group clears and relaunches the same package. Keep its process
+  // separate from the previous instrumentation shutdown.
+  stage = "retire disposable instrumentation";
+  await settleProbe();
   await writeFile(
     join(state, `native-android-journeys-${group}.json`),
     JSON.stringify(
@@ -1224,8 +1269,6 @@ try {
   for (const browserError of browserErrors) console.error(browserError);
   throw new Error(safeJourneyError(error, stage, privateValues));
 } finally {
-  try {
-    adb("shell", "run-as", app, "touch", "cache/native-check-finish");
-  } catch {}
+  await settleProbe().catch(() => undefined);
   await device?.close().catch(() => undefined);
 }

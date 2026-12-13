@@ -583,14 +583,14 @@ def android_journeys(state, receipt, metadata, events, reminders=False):
     for name in ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "NATIVE_PLATFORM"):
         if name in os.environ:
             ENV[name] = os.environ[name]
-    def diagnose():
+    def diagnose(group):
         print("Disposable native route statuses: " + str(events[-20:]), flush=True)
         try:
             android_request_diagnostics(adb_path)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             print("Disposable Android bridge stages unavailable", flush=True)
-        probe = state / "probe-private.log"
-        if probe.is_file():
+        probe = max(state.glob(f"probe-{group}-[0-9][0-9][0-9]-private.log"), default=None)
+        if probe is not None and probe.is_file():
             safe = [line for line in probe.read_text(errors="replace").splitlines()
                     if re.fullmatch(r"INSTRUMENTATION_(?:STATUS|RESULT): (?:pickerWindow=(?:documents|no-root|app|android-system|photos|other|no-focus)|probe=(?:ready|failed)|probeReason=(?:launch|webview|pinch-disabled|probe-timeout|instrumentation|native-control|native-window-(?:unfocused|bounds)|control-timeout|input-denied|picker-(?:window|target|activation|confirmation|return)|accessibility-controls))|INSTRUMENTATION_CODE: -?[0-9]+", line)]
             print("Disposable probe status: " + "; ".join(safe[-8:]), flush=True)
@@ -639,7 +639,7 @@ def android_journeys(state, receipt, metadata, events, reminders=False):
             if isinstance(error, RuntimeError):
                 print(str(error), flush=True)
             print("Installed Android group failed: " + group, flush=True)
-            diagnose()
+            diagnose(group)
     if failed:
         raise RuntimeError("Installed Android groups failed: " + ", ".join(failed))
     if reminders:
