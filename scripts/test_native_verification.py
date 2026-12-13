@@ -132,7 +132,9 @@ class NativeVerificationTest(unittest.TestCase):
             root = Path(temporary)
             (root / "fixture-inbox.json").write_text(json.dumps({"capability": "x" * 43}))
             native_groups = []
+            events = []
             incomplete = True
+            emit_deletion = True
             counts = {"core": 7, "media": 5, "pages": 1, "account": 4}
             page_check = "system recipe-page picker consent and source/dish separation"
             source = {"sourceCommit": "b" * 40}
@@ -144,6 +146,8 @@ class NativeVerificationTest(unittest.TestCase):
                     native_groups.append(group)
                     if incomplete and group == "media":
                         raise RuntimeError("Synthetic picker failure")
+                    if group == "account" and emit_deletion:
+                        events.append(("POST", "account/deletion", 200))
                     (root / f"native-android-journeys-{group}.json").write_text(json.dumps({
                         "group": group, "passed": [page_check] if group == "pages"
                         else [f"{group} check {i}" for i in range(counts[group])],
@@ -157,12 +161,17 @@ class NativeVerificationTest(unittest.TestCase):
                     patch.object(native_fixture_account, "seed", return_value={}), \
                     patch.object(installed, "android_request_diagnostics"), redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(RuntimeError, "groups failed: media"):
-                    installed.android_journeys(root, build, {}, [])
+                    installed.android_journeys(root, build, {}, events)
                 self.assertEqual(native_groups, ["core", "media", "pages", "account"])
                 output = root / "installed-journeys.json"
                 self.assertFalse(output.exists())
                 incomplete = False
-                installed.android_journeys(root, build, {}, [])
+                emit_deletion = False
+                with self.assertRaisesRegex(RuntimeError, "groups failed: account"):
+                    installed.android_journeys(root, build, {}, events)
+                self.assertFalse(output.exists())
+                emit_deletion = True
+                installed.android_journeys(root, build, {}, events)
             result = json.loads(output.read_text())
             self.assertEqual(result["source"], source)
             self.assertEqual(result["artifactSha256"], build["artifactSha256"])
