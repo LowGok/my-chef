@@ -248,7 +248,7 @@ func (r PlayReconciler) refreshCarryover(ctx context.Context, token, owner, cano
 	if !ok {
 		return ErrStoreUnavailable
 	}
-	fresh, err := store.VerifyReplacement(ctx, token)
+	fresh, err := store.VerifyReplacement(r.bindPublicProofOwner(ctx, owner), token)
 	if err != nil {
 		return err
 	}

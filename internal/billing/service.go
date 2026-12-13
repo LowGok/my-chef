@@ -38,6 +38,40 @@ type AppleWorker struct {
 	report               func(AppleWorkerHealth)
 }
 
+// NewPublicAppleWorker uses the protected production runtime for discovery,
+// renewal polling and completion. Provider admission is independent of the
+// checkout gate so already-authorized purchases can finish after a stop.
+func NewPublicAppleWorker(ctx context.Context, provider *AppleProvider, j *Journal, offers []Offer,
+	withOwner func(context.Context, string, func() error) error, beginOwner func(context.Context, string) (func(), error),
+	admit func(context.Context) (func(), error), report func(AppleWorkerHealth)) (*AppleWorker, error) {
+	if admit == nil {
+		return nil, ErrStoreUnavailable
+	}
+	r, err := NewPublicAppleNoticeReconciler(ctx, j, provider, offers, withOwner, beginOwner)
+	if err != nil {
+		return nil, err
+	}
+	r.Now = provider.now
+	guard := func(run appleStageRun) appleStageRun {
+		return func(ctx context.Context) (ReconcileBatch, error) {
+			ctx = WithProviderSubmission(ctx, func(ctx context.Context) (func(), error) {
+				if err := j.CurrentRuntime(ctx); err != nil {
+					return nil, err
+				}
+				return admit(ctx)
+			})
+			if err := admitProviderProof(ctx); err != nil {
+				return ReconcileBatch{}, err
+			}
+			return run(ctx)
+		}
+	}
+	history := func(ctx context.Context) (ReconcileBatch, error) {
+		return ReconcileBatch{}, provider.SyncNotificationHistory(ctx, j)
+	}
+	return &AppleWorker{history: guard(history), poll: guard(r.PollKnown), drain: guard(r.RunBatch), report: report}, nil
+}
+
 // NewAppleWorker creates the service loop only from a configured store
 // adapter and a restore-safe lifecycle fence. Nil provider keeps it disabled.
 // The health callback must be safe to call from both worker lanes.

@@ -28,6 +28,11 @@ const methods = [
   "publicImage",
   "saveExport",
   "openExternal",
+  "restorePublicSubscription",
+  "purchasePublicSubscription",
+  "readPublicAppleOffers",
+  "purchasePublicAppleSubscription",
+  "invalidatePublicAppleCheckout",
   "cancelMedia",
 ];
 

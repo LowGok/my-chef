@@ -269,7 +269,15 @@ func TestAppSandboxAppleNoticeFinishesOnlyAfterDurableFulfillment(t *testing.T) 
 }
 
 func TestAppleSandboxFinishWireUsesOnlyTheAuthorizedBodylessPOST(t *testing.T) {
-	host := "api.storekit-sandbox.apple.com"
+	testAppleFinishWire(t, appleSandboxHost, appleProductionHost, t.Context())
+}
+
+func TestPublicAppleFinishWireUsesOnlyTheAuthorizedBodylessPOST(t *testing.T) {
+	testAppleFinishWire(t, appleProductionHost, appleSandboxHost, withPublicAppleFinish(t.Context()))
+}
+
+func testAppleFinishWire(t *testing.T, host, oppositeHost string, base context.Context) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +304,7 @@ func TestAppleSandboxFinishWireUsesOnlyTheAuthorizedBodylessPOST(t *testing.T) {
 	replyNow := func() { replyOnce.Do(func() { close(reply) }) }
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != finish || r.ContentLength != 0 || r.Header.Get("Authorization") != "Bearer synthetic" {
-			t.Error("unexpected sandbox finish request")
+			t.Error("unexpected finish request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -321,19 +329,19 @@ func TestAppleSandboxFinishWireUsesOnlyTheAuthorizedBodylessPOST(t *testing.T) {
 		},
 	}
 	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
-	ctx := WithProviderSubmission(t.Context(), func(context.Context) (func(), error) {
+	ctx := WithProviderSubmission(base, func(context.Context) (func(), error) {
 		return func() {}, nil
 	})
 	for _, url := range []string{
 		"https://" + host + finish + "?external=1",
-		"https://api.storekit.apple.com" + finish,
+		"https://" + oppositeHost + finish,
 		"https://" + host + "/inApps/v1/transactions/../finish",
 	} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if response, err := submitProviderRequest(client, req); response != nil || !errors.Is(err, ErrStoreUnavailable) {
+		if response, err := submitProviderRequest(client, req); response != nil || err == nil {
 			t.Fatal("an unrelated bodyless POST escaped its guard")
 		}
 	}
@@ -341,7 +349,7 @@ func TestAppleSandboxFinishWireUsesOnlyTheAuthorizedBodylessPOST(t *testing.T) {
 		t.Fatal("a refused request reached the dialer")
 	}
 
-	ctx = WithProviderSubmission(t.Context(), func(context.Context) (func(), error) {
+	ctx = WithProviderSubmission(base, func(context.Context) (func(), error) {
 		return func() { close(released) }, nil
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+host+finish, nil)

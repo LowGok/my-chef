@@ -367,6 +367,7 @@ internal/notifications/**
 
 # Public reviewer transport and per-request planner permission.
 !cmd/mychef/public_reviewer_ingress.go
+!cmd/mychef/public_subscriber_runtime.go
 !internal/auth/public_reviewer.go
 !internal/config/public_reviewer.go
 !internal/domain/planner_permission.go
@@ -392,6 +393,10 @@ internal/notifications/**
 !internal/auth/subscriber.go
 !internal/http/public_ordinary_routes.go
 !internal/http/public_subscriber.go
+!internal/http/public_apple_checkout.go
+!internal/http/public_play_checkout.go
+!internal/http/public_play_installation.go
+!internal/http/public_play_launch.go
 !internal/store/public_browser_authority.go
 !internal/store/public_native_identity.go
 !migrations/033_public_native_identity.sql
@@ -403,6 +408,9 @@ internal/notifications/**
 # Protected billing journal recovery.
 !internal/billing/
 internal/billing/**
+!internal/billing/android_attestation.go
+!internal/billing/android_attestation_roots.pem
+!internal/billing/android_attestation_status.go
 !internal/billing/apple.go
 !internal/billing/apple_app_attestation_root.pem
 !internal/billing/apple_app_completion.go
@@ -421,6 +429,9 @@ internal/billing/**
 !internal/billing/play_app_completion.go
 !internal/billing/play_catalog.go
 !internal/billing/play_inbox.go
+!internal/billing/play_integrity.go
+!internal/billing/play_installation_proof.go
+!internal/billing/play_installation_registry.go
 !internal/billing/play_poll.go
 !internal/billing/play_pull.go
 !internal/billing/play_replacement.go
@@ -430,6 +441,12 @@ internal/billing/**
 !internal/billing/play_worker.go
 !internal/billing/privacy.go
 !internal/billing/provider_submission.go
+!internal/billing/public_checkout.go
+!internal/billing/public_apple_installation.go
+!internal/billing/public_apple_launch.go
+!internal/billing/public_apple_refusal.go
+!internal/billing/public_play_launch.go
+!internal/billing/public_play_refusal.go
 !internal/billing/reconciliation.go
 !internal/billing/runtime.go
 !internal/billing/service.go

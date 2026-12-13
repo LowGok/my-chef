@@ -1,4 +1,4 @@
-import { decodeNativeBytes } from "./native-bytes";
+import { decodeNativeBytes, encodeNativeBytes } from "./native-bytes";
 import { secureUUID } from "./secure-uuid";
 import type { NativeBridge } from "./native-platform";
 import type { NativeMediaBridge } from "./platform-media";
@@ -12,8 +12,22 @@ function isNativeIdentityLane(lane: unknown): lane is NativeIdentityLane {
 export const appOpeningLink = "https://mychef.dev/app/open";
 export const appBrowserFallback = "https://mychef.dev/app/";
 export const appPrivacyPolicy = "https://mychef.dev/privacy/app/";
+const subscriptionManagementURLs = {
+  ios: "https://apps.apple.com/account/subscriptions",
+  android: "https://play.google.com/store/account/subscriptions",
+} as const;
 let openBrowserFallback: (() => Promise<void>) | undefined;
 let openPrivacyPolicy: (() => Promise<void>) | undefined;
+let openSubscriptionManagement: (() => Promise<void>) | undefined;
+
+export type NativeSubscriberStatus =
+  | { state: "active"; paidThrough: number }
+  | { state: "pending" | "ended" | "revoked" | "unavailable" };
+let loadSubscriberStatus: ((email: string, password: string) => Promise<NativeSubscriberStatus>) | undefined;
+type NativeSubscriberRestoreBridge = {
+  restorePublicSubscription(input: { email: string; password: string }): Promise<unknown>;
+};
+let restoreSubscriber: ((email: string, password: string) => Promise<boolean>) | undefined;
 
 export async function openNativeAppBrowserFallback(): Promise<void> {
   if (!openBrowserFallback) throw new Error("The browser fallback is unavailable.");
@@ -22,6 +36,45 @@ export async function openNativeAppBrowserFallback(): Promise<void> {
 export async function openNativeAppPrivacyPolicy(): Promise<void> {
   if (!openPrivacyPolicy) throw new Error("The privacy link is unavailable.");
   await openPrivacyPolicy();
+}
+export async function openNativeSubscriptionManagement(): Promise<void> {
+  if (!openSubscriptionManagement) throw new Error("Subscription management is unavailable.");
+  await openSubscriptionManagement();
+}
+
+export async function readNativeSubscriptionStatus(email: string, password: string): Promise<NativeSubscriberStatus> {
+  if (!loadSubscriberStatus) throw new Error("Subscription status is unavailable.");
+  return loadSubscriberStatus(email, password);
+}
+
+let subscriberRestoreStore: string | undefined;
+export const nativeSubscriptionRestoreStore = () => subscriberRestoreStore;
+
+export async function restoreNativeSubscription(email: string, password: string): Promise<boolean> {
+  if (!restoreSubscriber) throw new Error("Subscription restore is unavailable.");
+  return restoreSubscriber(email, password);
+}
+
+function parseSubscriberStatus(value: unknown): NativeSubscriberStatus {
+  if (typeof value !== "object" || !value || !("pending" in value) || typeof value.pending !== "boolean")
+    throw new Error("Subscription status is unavailable.");
+  if ("subscription" in value) {
+    const subscription = value.subscription;
+    if (typeof subscription !== "object" || !subscription || !("paidThrough" in subscription) ||
+        typeof subscription.paidThrough !== "string") throw new Error("Subscription status is unavailable.");
+    const paidThrough = Date.parse(subscription.paidThrough);
+    if (!Number.isFinite(paidThrough)) throw new Error("Subscription status is unavailable.");
+    return { state: "active", paidThrough };
+  }
+  if ("management" in value) {
+    const management = value.management;
+    if (typeof management !== "object" || !management || !("state" in management))
+      throw new Error("Subscription status is unavailable.");
+    if (management.state === "ended" || management.state === "revoked") return { state: management.state };
+    if (management.state === "pending_verification") return { state: "pending" };
+    throw new Error("Subscription status is unavailable.");
+  }
+  return { state: value.pending ? "pending" : "unavailable" };
 }
 
 export function validAppOpeningLink(value: unknown, lane: unknown) {
@@ -138,15 +191,44 @@ export const refreshNativeIdentity = () => authorization.refresh();
 export const suspendNativeIdentity = () => authorization.suspend();
 
 export async function installNativeIdentity(
-  bridge: Pick<NativeBridge, "request" | "cancelRequest"> & Pick<NativeMediaBridge, "openExternal">,
+  bridge: Pick<NativeBridge, "request" | "cancelRequest"> & Pick<NativeMediaBridge, "openExternal"> & Partial<NativeSubscriberRestoreBridge>,
   lane: unknown,
   reviewerClient = false,
+  platform?: keyof typeof subscriptionManagementURLs,
 ) {
   if (!isNativeIdentityLane(lane))
     throw new Error("Unsupported native identity.");
   identityLane = lane;
   openBrowserFallback = lane === "preview" ? undefined : () => bridge.openExternal({ url: appBrowserFallback });
   openPrivacyPolicy = lane === "public-app" ? () => bridge.openExternal({ url: appPrivacyPolicy }) : undefined;
+  openSubscriptionManagement = lane === "public-app" && platform
+    ? () => bridge.openExternal({ url: subscriptionManagementURLs[platform] })
+    : undefined;
+  loadSubscriberStatus = lane === "public-app" && platform ? async (email, password) => {
+    const payload = new TextEncoder().encode(JSON.stringify({ email, password }));
+    if (!email.trim() || !password || payload.byteLength > 4096) throw new Error("Check your sign-in details.");
+    const answer = await bridge.request({
+      requestId: secureUUID(),
+      path: "/api/native/v1/subscription/status",
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/json" },
+      body: encodeNativeBytes(payload),
+    });
+    if (answer.status === 404) return { state: "unavailable" };
+    if (answer.status !== 200 || answer.body.length > 5464) throw new Error("Subscription status is unavailable.");
+    return parseSubscriberStatus(JSON.parse(new TextDecoder().decode(decodeNativeBytes(answer.body, 4096))));
+  } : undefined;
+  const nativeRestore = bridge.restorePublicSubscription;
+  subscriberRestoreStore = lane === "public-app" && platform && nativeRestore
+    ? platform === "ios" ? "App Store" : "Google Play"
+    : undefined;
+  restoreSubscriber = subscriberRestoreStore && nativeRestore ? async (email, password) => {
+    const result = await nativeRestore({ email, password });
+    if (!result || typeof result !== "object" || Object.keys(result).length !== 1 ||
+        !("restored" in result) || typeof result.restored !== "boolean")
+      throw new Error("Subscription restore is unavailable.");
+    return result.restored;
+  } : undefined;
   authorization = createIdentityAuthorization(
     lane,
     async () => {

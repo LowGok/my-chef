@@ -118,7 +118,7 @@ CREATE INDEX IF NOT EXISTS billing_subscriptions_owner ON billing_subscriptions(
 // against the ordinary application database or at application startup.
 func Migrate(ctx context.Context, db *sql.DB) error {
 	return transaction(ctx, db, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, schema+appleReconciliationSchema+applePollSchema+playInboxSchema+playPollSchema+playReplacementSchema+playSignupSchema+playSandboxAckSchema+privacySchema+runtimeSchema+nativeCancellationSchema+appleAttestRegistrySchema); err != nil {
+		if _, err := tx.ExecContext(ctx, schema+appleReconciliationSchema+applePollSchema+playInboxSchema+playPollSchema+playReplacementSchema+playSignupSchema+playSandboxAckSchema+playPublicAckSchema+privacySchema+runtimeSchema+nativeCancellationSchema+appleAttestRegistrySchema+publicCheckoutSchema+publicAppleLaunchSchema+publicPlayLaunchSchema+playInstallationRegistrySchema+publicPlayRefusalSchema); err != nil {
 			return err
 		}
 		if err := migrateAppleAttestedKeys(ctx, tx); err != nil {
@@ -168,17 +168,18 @@ func validOffer(s Store, e Environment, i Interval) bool {
 func timeNS(t time.Time) int64 { return t.UnixNano() }
 
 func (j *Journal) Reserve(ctx context.Context, owner string, env Environment, store Store, interval Interval, now time.Time) (Attempt, error) {
-	return j.reserve(ctx, owner, "", env, store, interval, now)
+	return j.reserve(ctx, owner, "", env, store, interval, now, nil, nil)
 }
 
 func (j *Journal) ReserveNative(ctx context.Context, owner, family string, env Environment, store Store, interval Interval, now time.Time) (Attempt, error) {
 	if !validOwner(family) {
 		return Attempt{}, ErrPurchaseBinding
 	}
-	return j.reserve(ctx, owner, family, env, store, interval, now)
+	return j.reserve(ctx, owner, family, env, store, interval, now, nil, nil)
 }
 
-func (j *Journal) reserve(ctx context.Context, owner, family string, env Environment, store Store, interval Interval, now time.Time) (Attempt, error) {
+func (j *Journal) reserve(ctx context.Context, owner, family string, env Environment, store Store, interval Interval, now time.Time,
+	admit func(context.Context, *sql.Tx) error, bind func(context.Context, *sql.Tx, Attempt) error) (Attempt, error) {
 	if !validOwner(owner) || !validOffer(store, env, interval) || now.IsZero() {
 		return Attempt{}, ErrPurchaseBinding
 	}
@@ -200,6 +201,11 @@ func (j *Journal) reserve(ctx context.Context, owner, family string, env Environ
 		}
 		if err := j.requireRuntime(ctx, tx); err != nil {
 			return err
+		}
+		if admit != nil {
+			if err := admit(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if blocked, err := ownerFenced(ctx, tx, owner); err != nil {
 			return err
@@ -231,6 +237,9 @@ AND state='reserved' AND expires_ns>?`,
 				owner, env, store, interval, family, timeNS(now)).Scan(&prev.ID, &prev.Binding)
 			if err == nil {
 				attempt = prev
+				if bind != nil {
+					return bind(ctx, tx, attempt)
+				}
 				return nil
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
@@ -243,10 +252,16 @@ AND state='reserved' AND expires_ns>?`,
 			return err
 		}
 		num, err := result.RowsAffected()
-		if err == nil && num != 1 {
+		if err != nil {
+			return err
+		}
+		if num != 1 {
 			return ErrCheckoutBusy
 		}
-		return err
+		if bind != nil {
+			return bind(ctx, tx, attempt)
+		}
+		return nil
 	})
 	if err != nil {
 		return Attempt{}, err
@@ -277,6 +292,7 @@ AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_a
 func (j *Journal) Launch(ctx context.Context, attempt Attempt, now time.Time) error {
 	return transition(ctx, j.db, `UPDATE billing_attempts SET state='launched'
  WHERE id=? AND binding=? AND environment=? AND store=? AND interval=? AND state='reserved' AND expires_ns>?
+ AND family NOT GLOB '`+publicCheckoutFamilyPrefix+`*'
  AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_attempts.incarnation AND d.state!='cancelled')
  AND `+currentGenerationSQL+`=?`,
 		attempt.ID, attempt.Binding, attempt.Environment, attempt.Store, attempt.Interval, timeNS(now), j.generation)
@@ -291,7 +307,11 @@ func (j *Journal) ReleaseUnused(ctx context.Context, attempt Attempt) error {
 		attempt.ID, attempt.Binding, attempt.Environment, attempt.Store, attempt.Interval, j.generation)
 }
 
-func transition(ctx context.Context, db *sql.DB, query string, args ...any) error {
+type journalExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func transition(ctx context.Context, db journalExecutor, query string, args ...any) error {
 	r, err := db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -304,12 +324,12 @@ func transition(ctx context.Context, db *sql.DB, query string, args ...any) erro
 }
 
 func (j *Journal) Fulfil(ctx context.Context, p VerifiedPeriod) error {
-	return j.fulfil(ctx, p, "", false, nil)
+	return j.fulfil(ctx, p, "", false, nil, nil)
 }
 
 type journalWriteCheck func(context.Context, *sql.Tx) error
 
-func (j *Journal) fulfil(ctx context.Context, p VerifiedPeriod, expectedOwner string, existingOnly bool, beforeWrite journalWriteCheck) error {
+func (j *Journal) fulfil(ctx context.Context, p VerifiedPeriod, expectedOwner string, existingOnly bool, proof *ProviderProof, beforeWrite journalWriteCheck) error {
 	if !validOffer(p.Store, p.Environment, p.Interval) || p.Binding == "" || len(p.Subscription) == 0 || len(p.Subscription) > 256 ||
 		len(p.Transaction) == 0 || len(p.Transaction) > 256 || p.StartsAt.IsZero() || !p.PaidThrough.After(p.StartsAt) || p.ObservedAt.IsZero() {
 		return ErrPurchaseBinding
@@ -328,17 +348,25 @@ func (j *Journal) fulfil(ctx context.Context, p VerifiedPeriod, expectedOwner st
 				return err
 			}
 		}
-		var owner, state string
-		var original Interval
-		err := tx.QueryRowContext(ctx, `SELECT incarnation,state,interval FROM billing_attempts WHERE binding=? AND environment=? AND store=?`,
-			p.Binding, p.Environment, p.Store).Scan(&owner, &state, &original)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && (state != "launched" && state != "fulfilled" || state == "launched" && original != p.Interval) {
+		attempt := Attempt{Binding: p.Binding, Environment: p.Environment, Store: p.Store}
+		var owner, family, state string
+		err := tx.QueryRowContext(ctx, `SELECT id,incarnation,family,state,interval FROM billing_attempts WHERE binding=? AND environment=? AND store=?`,
+			p.Binding, p.Environment, p.Store).Scan(&attempt.ID, &owner, &family, &state, &attempt.Interval)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && (state != "launched" && state != "fulfilled" || state == "launched" && attempt.Interval != p.Interval) {
 			return ErrPurchaseBinding
 		}
 		if err != nil {
 			return err
 		}
 		if expectedOwner != "" && owner != expectedOwner || existingOnly && state != "fulfilled" {
+			return ErrPurchaseBinding
+		}
+		original, err := authorizedPublicOffer(ctx, tx, attempt, family)
+		if err != nil {
+			return err
+		}
+		if original.Product != "" && (proof == nil || proof.App != original.App ||
+			state == "launched" && !original.admits(attempt, *proof)) {
 			return ErrPurchaseBinding
 		}
 		if blocked, err := ownerFenced(ctx, tx, owner); err != nil {
@@ -568,6 +596,14 @@ func (j *Journal) overview(ctx context.Context, owner, family string, env Enviro
 		return NativeOverview{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	overview, err := j.readOverview(ctx, tx, owner, family, env, store, now)
+	if err != nil {
+		return NativeOverview{}, err
+	}
+	return overview, tx.Commit()
+}
+
+func (j *Journal) readOverview(ctx context.Context, tx *sql.Tx, owner, family string, env Environment, store Store, now time.Time) (NativeOverview, error) {
 	if err := j.requireRuntime(ctx, tx); err != nil {
 		return NativeOverview{}, err
 	}
@@ -577,6 +613,7 @@ func (j *Journal) overview(ctx context.Context, owner, family string, env Enviro
 		return NativeOverview{}, ErrPurchaseBinding
 	}
 	var result NativeOverview
+	var err error
 	result.Pending, err = j.pendingRuntimeVerification(ctx, tx, owner, env)
 	if err != nil {
 		return NativeOverview{}, err
@@ -625,5 +662,5 @@ func (j *Journal) overview(ctx context.Context, owner, family string, env Enviro
 			return NativeOverview{}, err
 		}
 	}
-	return result, tx.Commit()
+	return result, nil
 }

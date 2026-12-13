@@ -40,6 +40,13 @@ public final class NativeAppIdentity {
     }
 
     public static final String ORDINARY_PREFIX = "/api/native/v1/ordinary/";
+    public static final String SUBSCRIBER_PREFIX = "/api/native/v1/subscription/";
+
+    public static String publicSubscriberStatusPath(String lane, String method, String logicalPath) {
+        if (!isPublic(lane) || !"POST".equals(method) || !(SUBSCRIBER_PREFIX + "status").equals(logicalPath))
+            throw new IllegalArgumentException("Invalid public subscriber status route");
+        return "/api/native/app/v1/subscription/status";
+    }
 
     public static String publicOrdinaryPath(String lane, String method, String logicalPath) {
         if (!isPublic(lane) || !logicalPath.startsWith(ORDINARY_PREFIX))
@@ -58,7 +65,7 @@ public final class NativeAppIdentity {
             case "planning-reminders/installation":
                 allowed = "PUT".equals(method) || "DELETE".equals(method);
                 break;
-            case "menus":
+            case "menus": case "billing/play/offers":
                 allowed = "GET".equals(method);
                 break;
             case "login": case "refresh": case "logout": case "account/deletion": case "planning-reminders/open":
