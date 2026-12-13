@@ -241,7 +241,7 @@ def fixture(state, stack, journeys=False):
                 self.wfile.write(body)
                 # Fixed route groups only: no IDs, query values or response bodies.
                 route = logical_path.split("?", 1)[0].removeprefix("/api/native/v1/")
-                event_kind = route if route in ("session", "refresh", "login", "profile", "menus", "generations", "personal-recipes", "feedback", "planning-reminders/installation", "planning-reminders/open") else "feature"
+                event_kind = route if route in ("session", "refresh", "login", "profile", "menus", "generations", "personal-recipes", "feedback", "account/deletion", "planning-reminders/installation", "planning-reminders/open") else "feature"
                 if re.fullmatch(r"favorite-weeks/\d{4}-\d{2}-\d{2}", route):
                     event_kind = "favorite-week"
                 events.append((self.command, event_kind, response.status))
@@ -625,6 +625,8 @@ def android_journeys(state, receipt, metadata, events, reminders=False):
                     raise RuntimeError("Unexpected installed reminder registration sequence")
             if group == "reminder-text" and any(event[1] == "planning-reminders/installation" for event in events[before:]):
                 raise RuntimeError("Reminder text verification attempted device registration")
+            if group == "account" and ("POST", "account/deletion", 200) not in events[before:]:
+                raise RuntimeError("Installed account removal did not receive a successful backend response")
             result = json.loads((state / f"native-android-journeys-{group}.json").read_text())
             checks = result.get("passed") if isinstance(result, dict) else None
             if (not isinstance(result, dict) or result.get("group") != group

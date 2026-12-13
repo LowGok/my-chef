@@ -1160,11 +1160,43 @@ async function accountJourneys() {
     await dialog
       .getByLabel("Type DELETE to confirm", { exact: true })
       .fill("DELETE");
-    await activate("Permanently delete account");
-    await expect(
-      page.getByRole("heading", { name: "Welcome back.", exact: true }),
-    ).toBeVisible();
-    await expect(button("Profile")).toHaveCount(0);
+    const beforeDeletion = await page.evaluate(() => performance.timeOrigin);
+    // Arm the navigation event before tapping, including a replacement
+    // that happens to keep the current URL.
+    const [replacement] = await Promise.all([
+      page.waitForEvent("framenavigated", (frame) => {
+        if (frame !== page.mainFrame()) return false;
+        const url = new URL(frame.url());
+        return url.pathname === "/app/" && !url.search && !url.hash;
+      }),
+      activate("Permanently delete account"),
+    ]);
+    await replacement.waitForLoadState("domcontentloaded");
+    await expect.poll(() =>
+      page.evaluate((original) => {
+        const controls = Array.from(document.querySelectorAll("button"));
+        const label = (control: HTMLButtonElement) =>
+          control.getAttribute("aria-label") ?? control.textContent?.trim();
+        const visible = (element: HTMLElement) =>
+          getComputedStyle(element).visibility === "visible" &&
+          Array.from(element.getClientRects()).some((box) => box.width > 0 && box.height > 0);
+        const signedOutHeading = Array.from(document.querySelectorAll("h2")).some(
+          (heading) => heading.textContent?.trim() === "Welcome back." && visible(heading),
+        );
+        return {
+          loadedReplacement: performance.timeOrigin !== original &&
+            location.pathname === "/app/" && !location.search && !location.hash,
+          signedOutHeading,
+          canSignIn: controls.some((control) =>
+            label(control) === "Sign in to MyChef" && !control.disabled && visible(control),
+          ),
+          hasProfile: controls.some((control) => label(control) === "Profile"),
+        };
+      }, beforeDeletion),
+      { message: "Deleted account must leave the replaced app signed out" },
+    ).toEqual({
+      loadedReplacement: true, signedOutHeading: true, canSignIn: true, hasProfile: false,
+    });
   });
   await check("actual two-pointer pinch gesture", async () => {
     const before = await page.evaluate(() => visualViewport?.scale ?? 1);
