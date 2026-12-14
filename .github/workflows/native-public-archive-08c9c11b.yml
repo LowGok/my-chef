@@ -1,0 +1,58 @@
+name: MyChef public iOS unsigned archive
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-public-archive-08c9c11b
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    if: >-
+      github.repository == 'LowGok/my-chef' &&
+      github.repository_id == '1454481532' &&
+      github.event.repository.private == false &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'ci/native-github-archive-08c9c11b' &&
+      github.event.sender.login == 'LowGok' &&
+      github.event.label.name == 'native-public-archive-08c9c11b' &&
+      github.run_attempt == '1'
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Check out the reviewed archive tooling
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          path: archive-tooling
+      - name: Check out the exact public app source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 08c9c11b2720f913b0a4ecd9a7784680d2b2b5eb
+          persist-credentials: false
+          path: app-source
+      - name: Build and encrypt the unsigned archive
+        id: archive
+        env:
+          REVIEWED_TOOLING_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          /bin/bash archive-tooling/.github/archive-08c9c11b/build-and-seal.sh app-source
+      - name: Upload the sole encrypted output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mychef-unsigned-08c9c11b-${{ github.run_id }}
+          path: ${{ steps.archive.outputs.ciphertext }}
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: false
+          compression-level: 0
