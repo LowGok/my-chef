@@ -47,8 +47,8 @@ func TestPublicNativePolicyFencesNewPlannerSubmissionDuringWithdrawal(t *testing
 		t.Error("withdrawal admitted another provider submission")
 	}
 	select {
-	case <-result:
-		t.Fatal("withdrawal acknowledged before the cancelled connection finished")
+	case err := <-result:
+		t.Fatalf("withdrawal returned before the cancelled connection finished: %v", err)
 	default:
 	}
 	releaseOnce()

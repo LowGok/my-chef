@@ -43,7 +43,7 @@ func TestSandboxProviderFenceHoldsUntilTLSWrite(t *testing.T) {
 	go func() {
 		response, err := submitProviderRequest(client, request)
 		if err == nil {
-			defer response.Body.Close()
+			err = response.Body.Close()
 			if response.StatusCode != http.StatusNoContent {
 				err = fmt.Errorf("unexpected response %d", response.StatusCode)
 			}

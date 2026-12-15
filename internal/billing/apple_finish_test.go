@@ -353,7 +353,7 @@ func TestAppleSandboxFinishWireUsesOnlyTheAuthorizedBodylessPOST(t *testing.T) {
 	go func() {
 		response, err := submitProviderRequest(client, req)
 		if err == nil {
-			response.Body.Close()
+			err = response.Body.Close()
 			if response.StatusCode != http.StatusOK {
 				err = ErrStoreUnavailable
 			}

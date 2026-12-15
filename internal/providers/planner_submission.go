@@ -20,7 +20,7 @@ func (t plannerTransport) submit(req *http.Request) (*http.Response, error) {
 		return nil, errors.New("public planner requires a bounded HTTPS transport")
 	}
 	transport := base.Clone()
-	if transport.Dial != nil || transport.DialTLS != nil || transport.DialTLSContext != nil ||
+	if transport.Dial != nil || transport.DialTLS != nil || transport.DialTLSContext != nil || //nolint:staticcheck // Reject legacy dial hooks outside the tracked connection.
 		len(transport.TLSNextProto) != 0 || transport.TLSClientConfig != nil && transport.TLSClientConfig.InsecureSkipVerify {
 		closePlannerRequest(req)
 		return nil, errors.New("public planner requires a bounded HTTPS transport")
@@ -130,9 +130,9 @@ func (conn *plannerConn) Write(data []byte) (int, error) {
 
 func (conn *plannerConn) stop() {
 	conn.closing.Store(true)
-	_ = conn.Conn.Close()
+	_ = conn.Close()
 	// Closing the socket interrupts any pending write. Wait for it to leave
 	// before releasing the public policy and consent locks.
 	conn.writing.Lock()
-	conn.writing.Unlock()
+	conn.writing.Unlock() //nolint:staticcheck // This barrier waits for the interrupted write to exit.
 }
