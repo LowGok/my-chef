@@ -38,6 +38,9 @@ const (
 	Annual     Interval    = "annual"
 
 	ReservationLifetime = 10 * time.Minute
+
+	// Public attempts require the newer release's original-offer checks.
+	publicCheckoutFamilyPrefix = "public/"
 )
 
 var (
@@ -277,6 +280,7 @@ AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_a
 func (j *Journal) Launch(ctx context.Context, attempt Attempt, now time.Time) error {
 	return transition(ctx, j.db, `UPDATE billing_attempts SET state='launched'
  WHERE id=? AND binding=? AND environment=? AND store=? AND interval=? AND state='reserved' AND expires_ns>?
+ AND family NOT GLOB '`+publicCheckoutFamilyPrefix+`*'
  AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_attempts.incarnation AND d.state!='cancelled')
  AND `+currentGenerationSQL+`=?`,
 		attempt.ID, attempt.Binding, attempt.Environment, attempt.Store, attempt.Interval, timeNS(now), j.generation)
@@ -330,7 +334,8 @@ func (j *Journal) fulfil(ctx context.Context, p VerifiedPeriod, expectedOwner st
 		}
 		var owner, state string
 		var original Interval
-		err := tx.QueryRowContext(ctx, `SELECT incarnation,state,interval FROM billing_attempts WHERE binding=? AND environment=? AND store=?`,
+		err := tx.QueryRowContext(ctx, `SELECT incarnation,state,interval FROM billing_attempts WHERE binding=? AND environment=? AND store=?
+ AND family NOT GLOB '`+publicCheckoutFamilyPrefix+`*'`,
 			p.Binding, p.Environment, p.Store).Scan(&owner, &state, &original)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && (state != "launched" && state != "fulfilled" || state == "launched" && original != p.Interval) {
 			return ErrPurchaseBinding
