@@ -1,10 +1,23 @@
 import { expect, request as playwrightRequest, test } from "@playwright/test";
+import { addDays, monday } from "../src/dates";
 import { registerFixture } from "./support/registration";
 
 test("preferences → generated menu → recipe → refresh preserves the provider result", async ({
   page,
 }) => {
-  await page.clock.setFixedTime(new Date("2026-12-31T12:00:00Z"));
+  const browserNow = new Date();
+  // Keep the two dinners in the same week and the browser within the
+  // server-issued permission deadline, regardless of the run date.
+  if (browserNow.getDay() === 0) browserNow.setDate(browserNow.getDate() - 1);
+  await page.clock.setFixedTime(browserNow);
+  const firstDate = [
+    browserNow.getFullYear(),
+    String(browserNow.getMonth() + 1).padStart(2, "0"),
+    String(browserNow.getDate()).padStart(2, "0"),
+  ].join("-");
+  const weekStart = monday(firstDate);
+  const replacementDate = firstDate === weekStart ? addDays(firstDate, 2) : weekStart;
+  const menuHistory = `/api/v1/menus?from=${weekStart}&to=${addDays(weekStart, 7)}`;
   await registerFixture(page, {
     firstName: "Ada",
     lastName: "Chef",
@@ -25,7 +38,7 @@ test("preferences → generated menu → recipe → refresh preserves the provid
   ).toBeVisible();
   await page.getByRole("button", { name: "Meals", exact: true }).click();
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
-  await page.getByLabel("First meal date").fill("2026-12-31");
+  await page.getByLabel("First meal date").fill(firstDate);
   await page.getByLabel("Number of meals", { exact: true }).fill("2");
   await expect(page.getByLabel("Region", { exact: true })).toHaveCount(0);
   await expect(page.getByLabel("Cooking effort", { exact: true })).toHaveValue(
@@ -34,16 +47,19 @@ test("preferences → generated menu → recipe → refresh preserves the provid
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
   const submitted = page.waitForResponse(
     (r) =>
-      r.url().endsWith("/api/v1/generations") &&
+      r.url().includes("/api/v1/planner-permissions/") &&
+      new URL(r.url()).pathname.endsWith("/allow") &&
       r.request().method() === "POST",
   );
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Allow for this plan", exact: true })
+    .click();
   const response = await submitted;
-  expect(response.request().postDataJSON()).toMatchObject({
+  expect(response.request().postDataJSON().input).toMatchObject({
     region: "Belgium",
     maxMinutes: 60,
   });
-  const operation = await response.json();
+  const { operation } = await response.json();
   await expect(
     page.getByRole("button", { name: "Open Lemon garden pasta", exact: true }),
   ).toHaveCount(2);
@@ -116,8 +132,8 @@ test("preferences → generated menu → recipe → refresh preserves the provid
 
   const originalIDs = menu.recipes.map((recipe: { id: string }) => recipe.id);
   const requestBody = {
-    ...response.request().postDataJSON(),
-    dates: ["2026-12-30"],
+    ...response.request().postDataJSON().input,
+    dates: [replacementDate],
   };
   const refused = await page.request.post("/api/v1/generations", {
     headers: {
@@ -131,12 +147,13 @@ test("preferences → generated menu → recipe → refresh preserves the provid
   expect((await refused.json()).error.code).toBe("menu_exists");
   await page.getByRole("button", { name: "Meals", exact: true }).click();
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
-  await page.getByLabel("First meal date").fill("2026-12-30");
+  await page.getByLabel("First meal date").fill(replacementDate);
   await page.getByLabel("Number of meals", { exact: true }).fill("1");
   let posts = 0;
   page.on("request", (request) => {
     if (
-      request.url().endsWith("/api/v1/generations") &&
+      request.url().includes("/api/v1/planner-permissions/") &&
+      new URL(request.url()).pathname.endsWith("/allow") &&
       request.method() === "POST"
     )
       posts++;
@@ -175,14 +192,14 @@ test("preferences → generated menu → recipe → refresh preserves the provid
   });
   await keep.click();
   await expect(dialog).not.toBeVisible();
-  await expect(page.getByLabel("First meal date")).toHaveValue("2026-12-30");
+  await expect(page.getByLabel("First meal date")).toHaveValue(replacementDate);
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
   await expect(dialog).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
   expect(posts).toBe(0);
   const unchanged = await (
-    await page.request.get("/api/v1/menus?from=2026-12-28&to=2027-01-04")
+    await page.request.get(menuHistory)
   ).json();
   expect(unchanged.recipes.map((recipe: { id: string }) => recipe.id)).toEqual(
     originalIDs,
@@ -191,21 +208,24 @@ test("preferences → generated menu → recipe → refresh preserves the provid
   await proceed.click();
   const replaced = page.waitForResponse(
     (response) =>
-      response.url().endsWith("/api/v1/generations") &&
+      response.url().includes("/api/v1/planner-permissions/") &&
+      new URL(response.url()).pathname.endsWith("/allow") &&
       response.request().method() === "POST",
   );
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Allow for this plan", exact: true })
+    .click();
   const replacementResponse = await replaced;
   expect(replacementResponse.status()).toBe(202);
-  expect(replacementResponse.request().postDataJSON().replaceExisting).toBe(
-    true,
-  );
+  expect(
+    replacementResponse.request().postDataJSON().input.replaceExisting,
+  ).toBe(true);
   await expect(page.locator(".recipe-card")).toHaveCount(1);
   const replacementHistory = await (
-    await page.request.get("/api/v1/menus?from=2026-12-28&to=2027-01-04")
+    await page.request.get(menuHistory)
   ).json();
   expect(replacementHistory.recipes).toHaveLength(1);
-  expect(replacementHistory.recipes[0].date).toBe("2026-12-30");
+  expect(replacementHistory.recipes[0].date).toBe(replacementDate);
   for (const id of originalIDs)
     expect((await page.request.get(`/api/v1/recipes/${id}`)).status()).toBe(
       404,
@@ -223,19 +243,21 @@ test("preferences → generated menu → recipe → refresh preserves the provid
     } else await route.continue();
   });
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
-  await page.getByLabel("First meal date").fill("2026-12-30");
+  await page.getByLabel("First meal date").fill(replacementDate);
   await page.getByLabel("Number of meals", { exact: true }).fill("1");
   await page.getByLabel("Adults", { exact: true }).fill("3");
   await page.getByLabel("Children", { exact: true }).fill("1");
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Allow for this plan", exact: true })
+    .click();
   await expect(
     page.getByText(
       "Your week has changed. Review your menu again to choose whether to replace it.",
       { exact: true },
     ),
   ).toBeVisible();
-  await expect(page.getByLabel("First meal date")).toHaveValue("2026-12-30");
+  await expect(page.getByLabel("First meal date")).toHaveValue(replacementDate);
   await expect(page.getByLabel("Adults", { exact: true })).toHaveValue("3");
   await expect(page.getByLabel("Children", { exact: true })).toHaveValue("1");
   await page.unroute("**/api/v1/menus?*");
@@ -244,25 +266,18 @@ test("preferences → generated menu → recipe → refresh preserves the provid
   await proceed.click();
   // Keep this replacement in flight so the following conflict proof cannot
   // accidentally pass by snapshotting the previous menu before this one saves.
-  await page.route(
-    "**/api/v1/generations",
-    async (route) => {
-      const input = route.request().postDataJSON();
-      await route.continue({
-        postData: JSON.stringify({ ...input, region: "__slow" }),
-      });
-    },
-    { times: 1 },
-  );
   const recovered = page.waitForResponse(
     (response) =>
-      response.url().endsWith("/api/v1/generations") &&
+      response.url().includes("/api/v1/planner-permissions/") &&
+      new URL(response.url()).pathname.endsWith("/allow") &&
       response.request().method() === "POST",
   );
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Allow for this plan", exact: true })
+    .click();
   const recoveredResponse = await recovered;
   expect(recoveredResponse.status()).toBe(202);
-  const recoveredOperation = await recoveredResponse.json();
+  const { operation: recoveredOperation } = await recoveredResponse.json();
   await expect
     .poll(
       async () =>
@@ -283,7 +298,7 @@ test("preferences → generated menu → recipe → refresh preserves the provid
   await expect
     .poll(async () => {
       const history = await (
-        await page.request.get("/api/v1/menus?from=2026-12-28&to=2027-01-04")
+        await page.request.get(menuHistory)
       ).json();
       return history.recipes.map(
         (recipe: { imageStatus: string }) => recipe.imageStatus,
@@ -291,7 +306,7 @@ test("preferences → generated menu → recipe → refresh preserves the provid
     })
     .toEqual(["unavailable"]);
   const beforeConflict = await (
-    await page.request.get("/api/v1/menus?from=2026-12-28&to=2027-01-04")
+    await page.request.get(menuHistory)
   ).json();
   await page.route("**/api/v1/menus?*", async (route) => {
     if (new URL(route.request().url()).searchParams.get("limit") === "1")
@@ -310,44 +325,51 @@ test("preferences → generated menu → recipe → refresh preserves the provid
     errorMessage: null,
   };
   let conflictPosts = 0;
-  await page.route("**/api/v1/generations", async (route) => {
+  await page.route("**/api/v1/planner-permissions/*/allow", async (route) => {
     expect(route.request().method()).toBe("POST");
-    expect(route.request().postDataJSON().replaceExisting).toBeUndefined();
+    expect(
+      route.request().postDataJSON().input.replaceExisting,
+    ).toBeUndefined();
     conflictPosts++;
     await route.fulfill({
       status: 202,
       headers: { "X-MyChef-User": session.user.id },
-      json: conflictOperation,
+      json: { state: "admitted", operation: conflictOperation },
     });
   });
-  await page.route("**/api/v1/generations/90001", (route) =>
+  await page.route(/\/api\/v1\/planner-permissions\/[a-f0-9]{32}$/, (route) =>
     route.fulfill({
       headers: { "X-MyChef-User": session.user.id },
       json: {
-        ...conflictOperation,
-        status: "failed",
-        stage: "failed",
-        errorCode: "menu_exists",
-        errorMessage: "A menu now exists for this week.",
+        state: "interrupted",
+        operation: {
+          ...conflictOperation,
+          status: "failed",
+          stage: "failed",
+          errorCode: "menu_exists",
+          errorMessage: "A menu now exists for this week.",
+        },
       },
     }),
   );
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
-  await page.getByLabel("First meal date").fill("2026-12-30");
+  await page.getByLabel("First meal date").fill(replacementDate);
   await page.getByLabel("Number of meals", { exact: true }).fill("2");
   await page.getByLabel("Adults", { exact: true }).fill("4");
   await page.getByLabel("Children", { exact: true }).fill("2");
   await page.getByLabel("Cooking effort", { exact: true }).selectOption("120");
   await page.getByLabel("Budget", { exact: true }).selectOption("high");
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Allow for this plan", exact: true })
+    .click();
   await expect(
     page.getByText(
       "Your week has changed. Review your menu again to choose whether to replace it.",
       { exact: true },
     ),
   ).toBeVisible();
-  await expect(page.getByLabel("First meal date")).toHaveValue("2026-12-30");
+  await expect(page.getByLabel("First meal date")).toHaveValue(replacementDate);
   await expect(page.getByLabel("Number of meals", { exact: true })).toHaveValue(
     "2",
   );
@@ -364,7 +386,7 @@ test("preferences → generated menu → recipe → refresh preserves the provid
     ),
   ).toBeNull();
   const afterConflict = await (
-    await page.request.get("/api/v1/menus?from=2026-12-28&to=2027-01-04")
+    await page.request.get(menuHistory)
   ).json();
   expect(afterConflict).toEqual(beforeConflict);
   await page.unroute("**/api/v1/menus?*");
@@ -372,7 +394,7 @@ test("preferences → generated menu → recipe → refresh preserves the provid
   await expect(dialog).toBeVisible();
   await proceed.click();
   await expect(
-    page.getByRole("button", { name: "Plan my week", exact: true }),
+    page.getByRole("button", { name: "Allow for this plan", exact: true }),
   ).toBeVisible();
   expect(conflictPosts).toBe(1);
 });

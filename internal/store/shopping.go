@@ -114,6 +114,37 @@ func persistShopping(tx *gorm.DB, owner int64, list domain.ShoppingList) error {
 	}
 	return tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "user_id"}, {Name: "week"}}, DoUpdates: clause.AssignmentColumns([]string{"revision", "body"})}).Create(&shoppingRecord{UserID: owner, Week: list.Week, Revision: list.Revision, Body: string(body)}).Error
 }
+
+// A public browser session can change between HTTP authorization and a
+// Shopping write. Check the owner and current revision in this transaction.
+func shoppingActorAuthority(tx *gorm.DB, owner int64, actors ...PersonalActor) error {
+	public, bound := tx.Statement.Context.Value(publicNativeIdentityAuthorityKey{}).(publicNativeIdentityAuthority)
+	if !bound {
+		return nativeActorAuthority(tx, owner, actors...)
+	}
+	if len(actors) != 1 || actors[0].UserID != owner || owner <= 0 || actors[0].SessionHash == "" {
+		return ErrAccountAccess
+	}
+	actor := actors[0]
+	if actor.Native {
+		return nativeActorAuthority(tx, owner, actor)
+	}
+	if public.until != 0 {
+		return ErrAccountAccess
+	}
+	var count int64
+	if err := tx.Model(&Session{}).Where("hash=? AND user_id=? AND expires_unix>unixepoch() AND public_browser_revision=?",
+		actor.SessionHash, owner, public.revision).
+		Where("EXISTS (SELECT 1 FROM public_native_identity_policy p WHERE p.id=1 AND p.active=1 AND p.revision=?)", public.revision).
+		Count(&count).Error; err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrAccountAccess
+	}
+	return nil
+}
+
 func (s *Store) Shopping(ctx context.Context, owner int64, week string, actors ...PersonalActor) (domain.ShoppingList, error) {
 	end, err := shoppingWeek(week)
 	if err != nil {
@@ -121,7 +152,10 @@ func (s *Store) Shopping(ctx context.Context, owner int64, week string, actors .
 	}
 	var result domain.ShoppingList
 	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := nativeActorAuthority(tx, owner, actors...); err != nil {
+		if err := publicReviewerAuthority(tx, owner); err != nil {
+			return err
+		}
+		if err := shoppingActorAuthority(tx, owner, actors...); err != nil {
 			return err
 		}
 		old, err := loadShopping(tx, owner, week)
@@ -154,7 +188,10 @@ func (s *Store) SaveShopping(ctx context.Context, owner int64, week string, inpu
 	}
 	var result domain.ShoppingList
 	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := nativeActorAuthority(tx, owner, actors...); err != nil {
+		if err := publicReviewerAuthority(tx, owner); err != nil {
+			return err
+		}
+		if err := shoppingActorAuthority(tx, owner, actors...); err != nil {
 			return err
 		}
 		old, err := loadShopping(tx, owner, week)

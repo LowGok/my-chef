@@ -24,12 +24,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  analytics-race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check analytics persistence with the race detector
+        run: go test -race -timeout 20m ./internal/analyticsdataset
+
   checks:
+    if: ${{ always() }}
+    needs: [analytics-race]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CGO_ENABLED: '0'
     steps:
+      - name: Require analytics race checks
+        env:
+          ANALYTICS_RACE_RESULT: ${{ needs.analytics-race.result }}
+        run: test "$ANALYTICS_RACE_RESULT" = success
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -54,7 +77,21 @@ jobs:
       - name: Check concurrent persistence and workers with the race detector
         env:
           CGO_ENABLED: '1'
-        run: go test -race -timeout 20m ./...
+        shell: bash
+        run: |
+          package_list=$(go list -race ./...)
+          analytics_package=$(go list -race ./internal/analyticsdataset)
+          packages=()
+          found_analytics=false
+          while IFS= read -r package; do
+            if [[ "$package" == "$analytics_package" ]]; then
+              found_analytics=true
+            else
+              packages+=("$package")
+            fi
+          done <<< "$package_list"
+          [[ "$found_analytics" == true && ${#packages[@]} -gt 0 ]]
+          go test -race -timeout 20m "${packages[@]}"
       - name: Rehearse read-only PostgreSQL import
         run: python3 scripts/test_postgres_import.py
       - name: Install browser and build candidate binaries

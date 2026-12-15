@@ -566,16 +566,16 @@ func TestRestoreExpiresAccountWorkAndKeepsCurrentControls(t *testing.T) {
 	}
 	future := time.Now().Add(time.Hour)
 	queries := []string{
-		"INSERT INTO signup_proofs VALUES('expired-proof','old-hash','old-tag',2,NULL,'expired-signup-draft-canary')",
+		"INSERT INTO signup_proofs(id,hash,address_tag,expires,consumed,draft) VALUES('expired-proof','old-hash','old-tag',2,NULL,'expired-signup-draft-canary')",
 		"INSERT INTO email_verification_proofs VALUES('expired-verify'," + fmt.Sprint(contact.ID) + ",'expired-vhash','tag',2,NULL)",
 		"INSERT INTO pending_email_changes(id,user_id,original_email,original_key,proposed_email,proposed_key,expires) VALUES('expired-change'," + fmt.Sprint(contact.ID) + ",'expired-change-restore-canary@example.test','expired-change-restore-canary@example.test','expired-proposed@example.test','expired-proposed@example.test',2)",
-		"INSERT INTO recovery_jobs VALUES(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',2,'expired-recovery-draft-canary')",
-		"INSERT INTO recovery_proofs VALUES('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1," + fmt.Sprint(contact.ID) + ",'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,1,2,NULL)",
-		fmt.Sprintf("INSERT INTO signup_proofs VALUES('live-proof','live-hash','live-tag',%d,NULL,'live-signup-control')", future.Unix()),
+		"INSERT INTO recovery_jobs(accepted_order,address_tag,expires_ns,draft) VALUES(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',2,'expired-recovery-draft-canary')",
+		"INSERT INTO recovery_proofs(hash,accepted_order,user_id,address_tag,eligibility_order,issued_ns,expires_ns,consumed_ns) VALUES('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1," + fmt.Sprint(contact.ID) + ",'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,1,2,NULL)",
+		fmt.Sprintf("INSERT INTO signup_proofs(id,hash,address_tag,expires,consumed,draft) VALUES('live-proof','live-hash','live-tag',%d,NULL,'live-signup-control')", future.Unix()),
 		fmt.Sprintf("INSERT INTO email_verification_proofs VALUES('live-verify',%d,'live-vhash','live-tag',%d,NULL)", full.ID, future.Unix()),
 		fmt.Sprintf("INSERT INTO pending_email_changes(id,user_id,original_email,original_key,proposed_email,proposed_key,expires) VALUES('live-change',%d,'live-account@example.test','live-account@example.test','live-next@example.test','live-next@example.test',%d)", full.ID, future.Unix()),
-		fmt.Sprintf("INSERT INTO recovery_jobs VALUES(2,'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',%d,'live-recovery-control')", future.UnixNano()),
-		fmt.Sprintf("INSERT INTO recovery_proofs VALUES('dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',2,%d,'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',0,%d,%d,NULL)", full.ID, stamp*int64(time.Second), future.UnixNano()),
+		fmt.Sprintf("INSERT INTO recovery_jobs(accepted_order,address_tag,expires_ns,draft) VALUES(2,'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',%d,'live-recovery-control')", future.UnixNano()),
+		fmt.Sprintf("INSERT INTO recovery_proofs(hash,accepted_order,user_id,address_tag,eligibility_order,issued_ns,expires_ns,consumed_ns) VALUES('dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',2,%d,'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',0,%d,%d,NULL)", full.ID, stamp*int64(time.Second), future.UnixNano()),
 	}
 	for _, q := range queries {
 		if err := n.Store.DB.Exec(q).Error; err != nil {
