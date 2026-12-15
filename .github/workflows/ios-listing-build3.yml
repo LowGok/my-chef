@@ -18,14 +18,15 @@ jobs:
       github.repository_id == '1454481532' &&
       github.event.repository.private == false &&
       github.event.pull_request.draft == true &&
+      github.event.pull_request.number == 58 &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'ci/ios-listing-build3' &&
       github.event.sender.login == 'LowGok' &&
-      github.event.label.name == 'native-listing-build3-capture-r2' &&
+      github.event.label.name == 'native-listing-build3-capture-intel-r3' &&
       github.run_attempt == '1'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 22
     steps:
       - name: Check out the reviewed capture tooling

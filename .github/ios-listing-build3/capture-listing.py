@@ -65,7 +65,8 @@ def run_identity():
     number = int(pull["number"])
     refs = dict(toolingHead=pull["head"]["sha"], baseHead=pull["base"]["sha"], mergeSha=os.environ["GITHUB_SHA"])
     run = os.environ["GITHUB_RUN_ID"]
-    if not (event["action"] == "labeled" and event["label"]["name"] == "native-listing-build3-capture-r2"
+    if not (number == 58 and event["action"] == "labeled"
+            and event["label"]["name"] == "native-listing-build3-capture-intel-r3"
             and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == f"refs/pull/{number}/merge"
             and re.fullmatch(r"[1-9][0-9]*", run)
@@ -195,6 +196,11 @@ def device_capture(controls, root, app, family, output):
 
 def main():
     os.umask(0o077)
+    if sys.argv[1:] == ["--check-runtime"]:
+        devices = json.loads(subprocess.check_output(
+            ["xcrun", "simctl", "list", "devices", "available", "-j"], timeout=45))["devices"]
+        print(json.dumps({family: select(family, devices)[0] for family in DEVICES}, sort_keys=True))
+        return
     provenance = run_identity()
     root, app, output, manifest_path = (Path(arg).resolve() for arg in sys.argv[1:])
     sys.path.insert(0, str(root / "scripts"))
@@ -219,7 +225,7 @@ def main():
     captures = [shot for family in DEVICES for shot in device_capture(controls, root, app, family, output)]
     receipt = dict(source=SOURCE, build="1.0.0 (3)", package="dev.mychef.app", capture="unsigned simulator fixture",
                    appBinarySha256=sha((app / "App").read_bytes()), assetManifestSha256=sha(manifest_path.read_bytes()),
-                   github=provenance, images=captures)
+                   github=provenance, runnerArchitecture=os.uname().machine, images=captures)
     (output / "capture-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
