@@ -41,18 +41,38 @@ jobs:
       - name: Check analytics persistence with the race detector
         run: go test -race -timeout 20m ./internal/analyticsdataset
 
+  store-race:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check the store package with the race detector
+        run: go test -race -timeout 20m ./internal/store
+
   checks:
     if: ${{ always() }}
-    needs: [analytics-race]
+    needs: [analytics-race, store-race]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CGO_ENABLED: '0'
     steps:
-      - name: Require analytics race checks
+      - name: Require isolated race checks
         env:
           ANALYTICS_RACE_RESULT: ${{ needs.analytics-race.result }}
-        run: test "$ANALYTICS_RACE_RESULT" = success
+          STORE_RACE_RESULT: ${{ needs.store-race.result }}
+        run: |
+          test "$ANALYTICS_RACE_RESULT" = success
+          test "$STORE_RACE_RESULT" = success
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -81,16 +101,18 @@ jobs:
         run: |
           package_list=$(go list -race ./...)
           analytics_package=$(go list -race ./internal/analyticsdataset)
+          store_package=$(go list -race ./internal/store)
           packages=()
           found_analytics=false
+          found_store=false
           while IFS= read -r package; do
-            if [[ "$package" == "$analytics_package" ]]; then
-              found_analytics=true
-            else
-              packages+=("$package")
-            fi
+            case "$package" in
+              "$analytics_package") found_analytics=true ;;
+              "$store_package") found_store=true ;;
+              *) packages+=("$package") ;;
+            esac
           done <<< "$package_list"
-          [[ "$found_analytics" == true && ${#packages[@]} -gt 0 ]]
+          [[ "$found_analytics" == true && "$found_store" == true && ${#packages[@]} -gt 0 ]]
           go test -race -timeout 20m "${packages[@]}"
       - name: Rehearse read-only PostgreSQL import
         run: python3 scripts/test_postgres_import.py
