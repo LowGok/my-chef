@@ -23,7 +23,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'ci/native-github-archive-08c9c11b' &&
       github.event.sender.login == 'LowGok' &&
-      github.event.label.name == 'native-public-archive-08c9c11b-r3' &&
+      github.event.label.name == 'native-public-archive-08c9c11b-r4' &&
       github.run_attempt == '1'
     runs-on: macos-26
     timeout-minutes: 15
