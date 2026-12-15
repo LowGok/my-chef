@@ -66,7 +66,7 @@ def run_identity():
     refs = dict(toolingHead=pull["head"]["sha"], baseHead=pull["base"]["sha"], mergeSha=os.environ["GITHUB_SHA"])
     run = os.environ["GITHUB_RUN_ID"]
     if not (number == 58 and event["action"] == "labeled"
-            and event["label"]["name"] == "native-listing-build3-capture-intel-r3"
+            and event["label"]["name"] == "native-listing-build3-capture-intel-r4"
             and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == f"refs/pull/{number}/merge"
             and re.fullmatch(r"[1-9][0-9]*", run)
@@ -88,6 +88,20 @@ def select(family, inventories):
         if match:
             return name, match[0]["deviceTypeIdentifier"]
     raise RuntimeError(f"No approved {family} simulator on the pinned runtime.")
+
+
+def check_runtime():
+    command = ["xcrun", "simctl", "list", "devices", "available", "-j"]
+    try:
+        raw = subprocess.check_output(command, timeout=90)
+    except subprocess.TimeoutExpired:
+        print("CoreSimulator device inventory timed out; retrying the read-only check once.", file=sys.stderr)
+        try:
+            raw = subprocess.check_output(command, timeout=90)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("CoreSimulator device inventory timed out twice on the pinned runner.") from None
+    devices = json.loads(raw)["devices"]
+    return {family: select(family, devices)[0] for family in DEVICES}
 
 
 def png_size(path):
@@ -197,9 +211,7 @@ def device_capture(controls, root, app, family, output):
 def main():
     os.umask(0o077)
     if sys.argv[1:] == ["--check-runtime"]:
-        devices = json.loads(subprocess.check_output(
-            ["xcrun", "simctl", "list", "devices", "available", "-j"], timeout=45))["devices"]
-        print(json.dumps({family: select(family, devices)[0] for family in DEVICES}, sort_keys=True))
+        print(json.dumps(check_runtime(), sort_keys=True))
         return
     provenance = run_identity()
     root, app, output, manifest_path = (Path(arg).resolve() for arg in sys.argv[1:])
