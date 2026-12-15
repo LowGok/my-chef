@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -155,4 +156,95 @@ func TestQuotaAndRedirectAreNotRetried(t *testing.T) {
 			}
 		})
 	}
+}
+
+type plannerPayloadTransport func(*http.Request) (*http.Response, error)
+
+func (f plannerPayloadTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestPlannerProviderPayloadText(t *testing.T) {
+	input := providerRequest()
+	input.OperationID = "8497123"
+	input.ReplaceExisting = true
+	input.FavoriteRevisions = map[string]string{"2026-12-31": "private-revision"}
+	input.Favorites = []domain.PlannedFavorite{{Date: "2026-12-31", Recipe: domain.Recipe{Title: "local favorite"}}}
+	input.Preferences.Allergens = []string{"sesame"}
+	input.Preferences.Diet = []string{"vegetarian"}
+	want := `{"dates":["2026-12-31"],"adults":2,"children":0,"maxMinutes":30,"budget":"low","region":"Belgium","creativity":5,"preferences":{"diet":["vegetarian"],"allergens":["sesame"],"dislikes":[],"technique":[],"effort":"Quick weekday meals"},"currentDate":"2026-10-27"}`
+	traceRoot := t.TempDir()
+	calls := 0
+	remote, err := NewRemote(Credentials{APIKey: "fixture", RecipeModel: "recipes", ImageModel: "images"}, RemoteOptions{
+		Endpoint: "https://provider.fixture.invalid",
+		TraceDir: traceRoot,
+		Client: &http.Client{Transport: plannerPayloadTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			prompt := plannerPromptWithoutStorage(t, r)
+			var got, expected any
+			if err := json.Unmarshal([]byte(prompt), &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(want), &expected); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, expected) {
+				t.Error("Gemini text prompt differs from the planner field allowlist")
+			}
+			return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.Generate(t.Context(), input); err == nil || calls != 1 {
+		t.Fatalf("intercepted generation returned %v after %d calls", err, calls)
+	}
+	traces, err := os.ReadDir(traceRoot)
+	if err != nil || len(traces) != 1 || !strings.HasPrefix(traces[0].Name(), "generation-"+input.OperationID+"-") {
+		t.Fatal("local operation identity was not retained for trace cleanup")
+	}
+}
+
+func TestPlannerProviderPayloadImage(t *testing.T) {
+	calls := 0
+	remote, err := NewRemote(Credentials{
+		APIKey: "fixture", RecipeModel: "recipes", ImageModel: "images",
+		CloudName: "fixture", CloudKey: "fixture", CloudSecret: "fixture",
+	}, RemoteOptions{
+		Endpoint: "https://provider.fixture.invalid",
+		Client: &http.Client{Transport: plannerPayloadTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if got := plannerPromptWithoutStorage(t, r); got != "Create one realistic food photograph of a plated serving of Soup. Ingredients: carrot, Natural light, no text or lettering." {
+				t.Error("Gemini image prompt differs from the recipe field allowlist")
+			}
+			return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipe := domain.RecipeContent{Title: "Soup", Ingredients: []domain.IngredientContent{{Name: "carrot"}}, AllergenNote: "private proof"}
+	if _, err := remote.Image(t.Context(), recipe); err == nil || calls != 1 {
+		t.Fatalf("intercepted image returned %v after %d calls", err, calls)
+	}
+}
+
+func plannerPromptWithoutStorage(t *testing.T, r *http.Request) string {
+	t.Helper()
+	var body struct {
+		Store    *bool `json:"store"`
+		Contents []struct {
+			Parts []struct {
+				Text string `json:"text"`
+			} `json:"parts"`
+		} `json:"contents"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Store == nil || *body.Store || len(body.Contents) != 1 || len(body.Contents[0].Parts) != 1 {
+		t.Fatal("Gemini request must have one prompt and explicit store:false")
+	}
+	return body.Contents[0].Parts[0].Text
 }

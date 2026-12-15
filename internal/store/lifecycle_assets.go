@@ -42,6 +42,16 @@ func (j *LifecycleJournal) ReserveRecipeImage(ctx context.Context, user, recipe 
 	return work, err
 }
 func (j *LifecycleJournal) BeginImageUpload(ctx context.Context, id, target string) error {
+	return j.beginImageUpload(ctx, id, target, time.Time{})
+}
+
+// The independently durable journal can recover a planner upload even if the
+// process stops before publication. The lease exceeds the image worker timeout.
+func (j *LifecycleJournal) BeginPlannerImageUpload(ctx context.Context, id, target string) error {
+	return j.beginImageUpload(ctx, id, target, time.Now().Add(2*time.Minute))
+}
+
+func (j *LifecycleJournal) beginImageUpload(ctx context.Context, id, target string, cleanupAfter time.Time) error {
 	if err := j.CheckAvailable(ctx); err != nil {
 		return err
 	}
@@ -60,7 +70,11 @@ func (j *LifecycleJournal) BeginImageUpload(ctx context.Context, id, target stri
 		if deleted != 0 {
 			return ErrAccountAccess
 		}
-		return tx.Model(&work).Updates(map[string]any{"started_ns": time.Now().UnixNano(), "state": "uploading"}).Error
+		updates := map[string]any{"started_ns": time.Now().UnixNano(), "state": "uploading"}
+		if !cleanupAfter.IsZero() {
+			updates["code"], updates["next_ns"] = "planner_upload_pending", cleanupAfter.UnixNano()
+		}
+		return tx.Model(&work).Updates(updates).Error
 	})
 }
 func (j *LifecycleJournal) FinishImageUpload(ctx context.Context, id string, confirmed bool) error {
@@ -76,6 +90,43 @@ func (j *LifecycleJournal) FinishImageUpload(ctx context.Context, id string, con
 		state, code = "live", "upload_confirmed"
 	}
 	return j.store.DB.WithContext(ctx).Model(&work).Updates(map[string]any{"state": state, "code": code, "finished": true, "confirmed": confirmed && work.StartedNS != 0, "next_ns": int64(0), "cleanup_ns": int64(0), "attempts": 0}).Error
+}
+
+// CheckPlannerImageUpload verifies that the approved target was reserved and
+// entered the upload stage in the independent journal before app publication.
+func (j *LifecycleJournal) CheckPlannerImageUpload(ctx context.Context, id, target string) error {
+	var match int64
+	err := j.store.DB.WithContext(ctx).Model(&LifecycleWork{}).
+		Where("id=? AND kind='image' AND target=? AND state='uploading' AND code='planner_upload_pending' AND started_ns>0 AND finished=0", id, target).
+		Count(&match).Error
+	if err != nil || match != 1 {
+		return ErrLifecycleJournal
+	}
+	return nil
+}
+
+// AbandonPlannerImageUpload schedules cleanup for an unpublished reservation.
+// Cleanup checks the app's complete reference inventory before any deletion.
+func (j *LifecycleJournal) AbandonPlannerImageUpload(ctx context.Context, id string, confirmed bool) error {
+	return j.store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var work LifecycleWork
+		if err := tx.Where("id=? AND kind='image'", id).Take(&work).Error; err != nil {
+			return ErrLifecycleJournal
+		}
+		if work.StartedNS == 0 {
+			return tx.Delete(&work).Error
+		}
+		if !plannerUploadNeedsCleanup(work.Code) {
+			return ErrLifecycleConflict
+		}
+		updates := map[string]any{"state": "deleting", "finished": true}
+		if confirmed {
+			updates["code"], updates["confirmed"], updates["next_ns"] = "planner_upload_abandoned", true, 0
+		}
+		// With no confirmed upload outcome, retain the provider lease or
+		// backoff. A missing object could still appear once the upload settles.
+		return tx.Model(&work).Updates(updates).Error
+	})
 }
 
 var traceDirectoryName = regexp.MustCompile(`^generation-([0-9]+)-[0-9]+$`)

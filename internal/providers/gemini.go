@@ -26,6 +26,7 @@ import (
 )
 
 type RemoteOptions struct {
+	RequirePlannerDispatch     bool
 	CloudinaryDeleteEndpoint   string
 	CloudinaryDownloadEndpoint string
 	Endpoint                   string
@@ -133,7 +134,12 @@ func schema(t reflect.Type) map[string]any {
 	panic("unsupported provider schema type")
 }
 func (p *Remote) Generate(ctx context.Context, input domain.GenerationRequest) ([]domain.RecipeContent, error) {
-	payload, _ := json.Marshal(input)
+	// The provider receives only the fields needed to generate new recipes.
+	// Operation identity, replacement intent and saved content stay in MyChef.
+	payload, err := json.Marshal(input.PlannerFields())
+	if err != nil {
+		return nil, Failure("provider_invalid")
+	}
 	recipeSchema := schema(reflect.TypeFor[domain.RecipeContent]())
 	outputSchema := map[string]any{"type": "object", "properties": map[string]any{"recipes": map[string]any{"type": "array", "minItems": len(input.Dates), "maxItems": len(input.Dates), "items": recipeSchema}}, "required": []string{"recipes"}, "additionalProperties": false}
 	body := map[string]any{"store": false, "systemInstruction": map[string]any{"parts": []any{map[string]string{"text": systemPrompt}}}, "contents": []any{map[string]any{"role": "user", "parts": []any{map[string]string{"text": string(payload)}}}}, "generationConfig": map[string]any{"responseMimeType": "application/json", "responseJsonSchema": outputSchema, "maxOutputTokens": 16384, "temperature": float64(input.Creativity+1) / 10}}
@@ -141,7 +147,7 @@ func (p *Remote) Generate(ctx context.Context, input domain.GenerationRequest) (
 	if err != nil {
 		return nil, Failure("provider_unavailable")
 	}
-	data, status, err := p.call(ctx, p.credentials.RecipeModel, body, 2<<20)
+	data, status, err := p.call(ctx, PlannerTextDispatch, p.credentials.RecipeModel, body, 2<<20)
 	if trace != "" {
 		p.finishTrace(ctx, trace, data, status, err)
 	}
@@ -193,7 +199,7 @@ func (p *Remote) Generate(ctx context.Context, input domain.GenerationRequest) (
 	}
 	return recipes, nil
 }
-func (p *Remote) call(ctx context.Context, model string, body any, limit int64) ([]byte, int, error) {
+func (p *Remote) call(ctx context.Context, stage PlannerDispatchStage, model string, body any, limit int64) ([]byte, int, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, 0, Failure("provider_invalid")
@@ -204,7 +210,7 @@ func (p *Remote) call(ctx context.Context, model string, body any, limit int64) 
 	}
 	request.Header.Set("x-goog-api-key", p.credentials.APIKey)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := p.options.Client.Do(request)
+	response, err := p.plannerDo(stage, request)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, 0, Failure("provider_timeout")
@@ -237,7 +243,7 @@ func (p *Remote) Image(ctx context.Context, recipe domain.RecipeContent) (ImageR
 	}
 	prompt += "Natural light, no text or lettering."
 	body := map[string]any{"store": false, "contents": []any{map[string]any{"role": "user", "parts": []any{map[string]string{"text": prompt}}}}, "generationConfig": map[string]any{"responseModalities": []string{"TEXT", "IMAGE"}}}
-	data, _, err := p.call(ctx, p.credentials.ImageModel, body, 12<<20)
+	data, _, err := p.call(ctx, PlannerImageDispatch, p.credentials.ImageModel, body, 12<<20)
 	if err != nil {
 		return ImageResult{}, err
 	}
@@ -304,7 +310,7 @@ func (p *Remote) upload(ctx context.Context, image []byte, mimeType string) (Ima
 	if err = StartReservedUpload(ctx); err != nil {
 		return ImageResult{}, Failure("provider_unavailable")
 	}
-	response, err := p.options.Client.Do(request)
+	response, err := p.plannerDo(PlannerUploadDispatch, request)
 	if err != nil {
 		return ImageResult{}, Failure("provider_unavailable")
 	}

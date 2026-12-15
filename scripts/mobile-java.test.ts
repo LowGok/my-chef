@@ -88,6 +88,28 @@ public class NativeContract {
   }
 }, 30_000);
 
+test("the native Shopping recovery move preserves both accounts across crashes", async () => {
+  const output = await mkdtemp(join(tmpdir(), "mychef-shopping-recovery-"));
+  const custody = resolve(
+    import.meta.dir,
+    "../mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/ShoppingRecovery.java",
+  );
+  const fixture = resolve(import.meta.dir, "native-android/ShoppingRecoveryContract.java");
+  try {
+    const compile = Bun.spawnSync([
+      "javac", "--release", "17", "-d", output, custody, fixture,
+    ]);
+    expect(compile.exitCode, compile.stderr.toString()).toBe(0);
+    const verify = Bun.spawnSync([
+      "java", "-cp", output, "com.gkldevelopment.mychef.preview.ShoppingRecoveryContract",
+    ]);
+    expect(verify.exitCode, verify.stderr.toString()).toBe(0);
+    expect(verify.stdout.toString()).toContain("Shopping transfer preserves separate accounts");
+  } finally {
+    await rm(output, { recursive: true, force: true });
+  }
+}, 30_000);
+
 test("native probe maps visible CSS controls into the focused WebView screen", async () => {
   const output = await mkdtemp(join(tmpdir(), "mychef-native-touch-"));
   try {
@@ -132,3 +154,20 @@ public class TouchPointContract {
     await rm(output, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("same-package FCM enrollment retires a prior token across update and rollback", async () => {
+  const output = await mkdtemp(join(tmpdir(), "mychef-fcm-lane-"));
+  const source = resolve(import.meta.dir,
+    "../mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/ReminderTokenTransition.java");
+  const fixture = resolve(import.meta.dir, "native-android/ReminderTokenTransitionContract.java");
+  try {
+    const queue = resolve(source, "../ReminderProviderWork.java");
+    const compile = Bun.spawnSync(["javac", "--release", "17", "-d", output, source, queue, fixture]);
+    expect(compile.exitCode, compile.stderr.toString()).toBe(0);
+    const run = Bun.spawnSync(["java", "-cp", output, "com.gkldevelopment.mychef.preview.ReminderTokenTransitionContract"]);
+    expect(run.exitCode, run.stderr.toString()).toBe(0);
+    expect(run.stdout.toString()).toContain("FCM transition and rollback checks passed");
+  } finally {
+    await rm(output, { recursive: true, force: true });
+  }
+});

@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/LowGok/my-chef/internal/billing"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -138,6 +140,10 @@ func validateLifecycleJournal(ctx context.Context, external *Store, binding stri
 // CheckLifecycleMigrationPair is read-only and accepts known lifecycle layouts
 // before the primary schema is upgraded. The operator holds both file locks.
 func (s *Store) CheckLifecycleMigrationPair(ctx context.Context, path string) error {
+	return s.checkLifecycleMigrationPair(ctx, path, false)
+}
+
+func (s *Store) checkLifecycleMigrationPair(ctx context.Context, path string, migratingBilling bool) error {
 	version, err := s.migrationStartVersion(ctx)
 	if err != nil {
 		return err
@@ -180,6 +186,12 @@ func (s *Store) CheckLifecycleMigrationPair(ctx context.Context, path string) er
 		return err
 	}
 	defer func() { _ = journal.Close() }()
+	if !migratingBilling {
+		hasBilling, err := hasBillingStorage(ctx, journal.SQL)
+		if err != nil || hasBilling && billing.CheckRuntimeStorage(ctx, journal.SQL) != nil {
+			return ErrLifecycleJournal
+		}
+	}
 	// A matching binding is insufficient when the journal predates deletion
 	// proofs present in the authoritative primary.
 	rows, err := s.SQL.QueryContext(ctx, "SELECT operation,incarnation FROM lifecycle_operations")
@@ -199,6 +211,81 @@ WHERE operation=? AND incarnation=? AND state IN ('prepared','committed'))`, ope
 		}
 	}
 	return rows.Err()
+}
+
+// MigratePremiumJournal holds the same pair locks as ordinary app upgrades.
+// The primary remains read-only. Only the matching journal schema can change.
+func MigratePremiumJournal(ctx context.Context, primary, path string) error {
+	primary, primaryInfo, err := premiumMigrationFile(primary)
+	if err != nil {
+		return err
+	}
+	path, journalInfo, err := premiumMigrationFile(path)
+	if err != nil || os.SameFile(primaryInfo, journalInfo) {
+		return ErrLifecycleJournal
+	}
+	unlockApp, err := LockApplication(primary)
+	if err != nil {
+		return err
+	}
+	defer unlockApp()
+	unlockJournal, err := LockApplication(path)
+	if err != nil {
+		return err
+	}
+	defer unlockJournal()
+
+	_, currentPrimary, err := premiumMigrationFile(primary)
+	if err != nil || !os.SameFile(primaryInfo, currentPrimary) {
+		return ErrLifecycleJournal
+	}
+	_, currentJournal, err := premiumMigrationFile(path)
+	if err != nil || !os.SameFile(journalInfo, currentJournal) {
+		return ErrLifecycleJournal
+	}
+	source, err := OpenReadOnly(primary)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = source.Close() }()
+	if err := source.checkLifecycleMigrationPair(ctx, path, true); err != nil {
+		return err
+	}
+	journal, err := source.lifecycleJournal(ctx, path, false, false, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = journal.Close() }()
+	if !os.SameFile(journalInfo, journal.identity) {
+		return ErrLifecycleJournal
+	}
+	if err := billing.Migrate(ctx, journal.store.SQL); err != nil {
+		return ErrLifecycleJournal
+	}
+	return nil
+}
+
+// Database and lock names must stay paired. A second name for the same
+// database can otherwise use different lock and SQLite sidecar files.
+func premiumMigrationFile(path string) (string, os.FileInfo, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", nil, ErrLifecycleJournal
+	}
+	directory, err := filepath.EvalSymlinks(filepath.Dir(absolute))
+	if err != nil {
+		return "", nil, ErrLifecycleJournal
+	}
+	canonical := filepath.Join(directory, filepath.Base(absolute))
+	info, err := os.Lstat(canonical)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", nil, ErrLifecycleJournal
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 {
+		return "", nil, ErrLifecycleJournal
+	}
+	return canonical, info, nil
 }
 
 func (s *Store) openLifecycleProbe(ctx context.Context, path string, info os.FileInfo, binding string, allowLegacy bool) (*Store, error) {
@@ -350,6 +437,18 @@ func (j *LifecycleJournal) CheckAvailable(ctx context.Context) error {
 	}
 	return nil
 }
+
+// StartPremiumRuntime binds configured subscribers to this application's
+// protected journal. The startup caller owns the primary and journal locks.
+func (j *LifecycleJournal) StartPremiumRuntime(ctx context.Context, primary *Store) (*billing.Journal, error) {
+	if j == nil || primary == nil || j.app != primary {
+		return nil, ErrLifecycleJournal
+	}
+	if err := j.CheckReady(ctx); err != nil {
+		return nil, err
+	}
+	return billing.StartRuntime(ctx, j.store.SQL)
+}
 func (j *LifecycleJournal) Close() error {
 	j.app.newsletterJournal.CompareAndSwap(j, nil)
 	j.workMu.Lock()
@@ -441,14 +540,44 @@ func (j *LifecycleJournal) finishDeletion(ctx context.Context, operation, state 
 	if state == "committed" && !proof || state == "cancelled" && proof {
 		return ErrLifecycleUncertain
 	}
-	result := j.store.DB.WithContext(ctx).Model(&lifecycleDeletion{}).Where("operation = ? AND state = 'prepared'", operation).Update("state", state)
-	if result.Error != nil {
+	tx, err := j.store.SQL.BeginTx(ctx, nil)
+	if err != nil {
 		return ErrLifecycleJournal
 	}
-	if result.RowsAffected != 1 {
+	defer func() { _ = tx.Rollback() }()
+	if state == "committed" {
+		hasBilling, err := hasBillingStorage(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if hasBilling {
+			if err := billing.PurgeForDeletion(ctx, tx, operation, row.Incarnation); err != nil {
+				return ErrLifecycleJournal
+			}
+		}
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE lifecycle_deletions SET state=? WHERE operation=? AND state='prepared'", state, operation)
+	if err != nil {
+		return ErrLifecycleJournal
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return ErrLifecycleConflict
 	}
+	if err := tx.Commit(); err != nil {
+		return ErrLifecycleJournal
+	}
 	return nil
+}
+
+// Partial billing storage still requires explicit recovery or migration.
+func hasBillingStorage(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (bool, error) {
+	var present bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) GLOB 'billing_*')").Scan(&present); err != nil {
+		return false, ErrLifecycleJournal
+	}
+	return present, nil
 }
 func (j *LifecycleJournal) CommitDeletion(ctx context.Context, operation string) error {
 	return j.finishDeletion(ctx, operation, "committed")

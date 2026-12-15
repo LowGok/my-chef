@@ -1,3 +1,5 @@
+import { AppPrivacyLink } from "./AppPrivacyLink";
+import { nativeIdentityLane, openNativeAppBrowserFallback, publicNativeAdmission } from "./native-app-identity";
 import {
   SignupAnalytics,
   AnalyticsPreferences,
@@ -44,6 +46,8 @@ export function Welcome({
   onSession: (value: Session) => void;
   onForgotPassword: () => void;
 }) {
+  const publicNative = nativeIdentityLane() === "public-app";
+  const ordinaryPublic = publicNative && publicNativeAdmission().mode === "open";
   const [analyticsChoice, setAnalyticsChoice] = useState<SignupAnalyticsChoice>(
     { analyticsEnabled: false, analyticsNoticeVersion: "" },
   );
@@ -86,34 +90,37 @@ export function Welcome({
         <div className="auth-card">
           <Brand />
           <p className="auth-tagline">Saved recipes and shopping lists</p>
+          <AppPrivacyLink />
           <h2>{register ? "Let’s get started." : "Welcome back."}</h2>
-          <div className="auth-tabs">
-            <button
-              className={!register ? "active" : ""}
-              aria-pressed={!register}
-              disabled={busy}
-              onClick={() => {
-                setRegister(false);
-                setRequested(false);
-                setError("");
-              }}
-            >
-              Sign in
-            </button>
-            <button
-              className={register ? "active" : ""}
-              aria-label="Create an account"
-              aria-pressed={register}
-              disabled={busy}
-              onClick={() => {
-                setRegister(true);
-                setRequested(false);
-                setError("");
-              }}
-            >
-              Sign up
-            </button>
-          </div>
+          {!publicNative && (
+            <div className="auth-tabs">
+              <button
+                className={!register ? "active" : ""}
+                aria-pressed={!register}
+                disabled={busy}
+                onClick={() => {
+                  setRegister(false);
+                  setRequested(false);
+                  setError("");
+                }}
+              >
+                Sign in
+              </button>
+              <button
+                className={register ? "active" : ""}
+                aria-label="Create an account"
+                aria-pressed={register}
+                disabled={busy}
+                onClick={() => {
+                  setRegister(true);
+                  setRequested(false);
+                  setError("");
+                }}
+              >
+                Sign up
+              </button>
+            </div>
+          )}
           {error && <Alert>{error}</Alert>}
           {register && requested ? (
             <div role="status">
@@ -197,7 +204,14 @@ export function Welcome({
               </button>
             </form>
           )}
-          {!register && (
+          {ordinaryPublic && (
+            <button type="button" onClick={() => void openNativeAppBrowserFallback().catch(() => {
+              setError("Open mychef.dev/app/ in your browser to create an account or reset your password.");
+            })}>
+              Create an account or reset your password
+            </button>
+          )}
+          {!register && !publicNative && (
             <RecoveryLink
               href={recoveryRequestURL}
               onNavigate={onForgotPassword}
@@ -376,6 +390,7 @@ export function ProfileForm({
             active={active && detailsOpen}
             scope={`${user.id}/${user.accountInstance ?? ""}`}
           />
+          <AppPrivacyLink />
           <AccountLifecycle
             active={active && detailsOpen}
             onDeleted={onDeleted}
@@ -437,8 +452,7 @@ export function ProfileForm({
             </select>
           </Field>
           <p className="advisory">
-            Always review ingredients and product labels before cooking. AI
-            suggestions cannot guarantee allergy safety.
+            Review ingredients and product labels for allergens before cooking.
           </p>
           <button
             type="submit"
@@ -449,7 +463,9 @@ export function ProfileForm({
             {busy ? "Saving…" : "Save preferences"}
           </button>
         </details>
-        <PlanningReminders key={user.accountInstance} />
+        {(nativeIdentityLane() !== "public-app" || publicNativeAdmission().mode === "open") && (
+          <PlanningReminders key={user.accountInstance} />
+        )}
         {favorites}
         {personalRecipes}
       </section>

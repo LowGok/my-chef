@@ -30,6 +30,17 @@ type AccountCleanupStatus struct {
 	Attempts  int    `json:"attempts"`
 }
 
+const cleanupWorkScope = "(d.operation IS NOT NULL OR w.purpose='personal' OR w.code IN ('planner_upload_pending','planner_upload_abandoned') OR w.kind='image' AND w.state='deleting' AND w.code='planner_cleanup_retry')"
+
+func plannerUploadNeedsCleanup(code string) bool {
+	switch code {
+	case "planner_upload_pending", "planner_upload_abandoned", "planner_cleanup_retry":
+		return true
+	default:
+		return false
+	}
+}
+
 var cloudinaryBindingPattern = regexp.MustCompile(`^cloudinary/[A-Za-z0-9_-]+$`)
 
 func assetURLBinding(value *string) string {
@@ -144,7 +155,7 @@ func (j *LifecycleJournal) CleanupStep(ctx context.Context, cleaner AccountAsset
 	j.cleanupMu.Lock()
 	defer j.cleanupMu.Unlock()
 	var work LifecycleWork
-	err := j.store.DB.WithContext(ctx).Table("lifecycle_work AS w").Select("w.*").Joins("LEFT JOIN lifecycle_deletions d ON d.incarnation=w.incarnation AND d.state='committed'").Where("w.next_ns<=? AND (d.operation IS NOT NULL OR w.purpose='personal')", now.UnixNano()).Order("w.next_ns,w.id").Take(&work).Error
+	err := j.store.DB.WithContext(ctx).Table("lifecycle_work AS w").Select("w.*").Joins("LEFT JOIN lifecycle_deletions d ON d.incarnation=w.incarnation AND d.state='committed'").Where("w.next_ns<=? AND "+cleanupWorkScope, now.UnixNano()).Order("w.next_ns,w.id").Take(&work).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, nil
 	}
@@ -208,7 +219,9 @@ func (j *LifecycleJournal) CleanupStep(ctx context.Context, cleaner AccountAsset
 			if work.Confirmed && work.Finished {
 				return true, j.CompleteWork(ctx, work.ID)
 			}
-			return review("upload_outcome_unconfirmed")
+			if !plannerUploadNeedsCleanup(work.Code) {
+				return review("upload_outcome_unconfirmed")
+			}
 		}
 		if result.Permanent {
 			return true, j.cleanupUpdate(ctx, work, "review", "provider_rejected", math.MaxInt64, true, now)
@@ -217,14 +230,18 @@ func (j *LifecycleJournal) CleanupStep(ctx context.Context, cleaner AccountAsset
 	if work.Attempts+1 >= 16 || (work.CleanupNS != 0 && !now.Add(cleanupDelay(work.Attempts)).Before(time.Unix(0, work.CleanupNS).Add(23*time.Hour))) {
 		return true, j.cleanupUpdate(ctx, work, "review", "cleanup_exhausted", math.MaxInt64, true, now)
 	}
-	return true, j.cleanupUpdate(ctx, work, "deleting", "cleanup_retry", now.Add(cleanupDelay(work.Attempts)).UnixNano(), true, now)
+	code := "cleanup_retry"
+	if plannerUploadNeedsCleanup(work.Code) {
+		code = "planner_cleanup_retry"
+	}
+	return true, j.cleanupUpdate(ctx, work, "deleting", code, now.Add(cleanupDelay(work.Attempts)).UnixNano(), true, now)
 }
 func (j *LifecycleJournal) CleanupStatus(ctx context.Context, limit int, after string) ([]AccountCleanupStatus, error) {
 	if limit < 1 || limit > 100 || (after != "" && !opaqueLifecycleID(after)) {
 		return nil, ErrLifecycleConflict
 	}
 	var result []AccountCleanupStatus
-	err := j.store.DB.WithContext(ctx).Table("lifecycle_work AS w").Joins("LEFT JOIN lifecycle_deletions d ON d.incarnation=w.incarnation AND d.state='committed'").Select("w.id AS reference,w.kind,w.state,w.code,w.attempts").Where("w.id>? AND (d.operation IS NOT NULL OR w.purpose='personal')", after).Order("w.id").Limit(limit).Scan(&result).Error
+	err := j.store.DB.WithContext(ctx).Table("lifecycle_work AS w").Joins("LEFT JOIN lifecycle_deletions d ON d.incarnation=w.incarnation AND d.state='committed'").Select("w.id AS reference,w.kind,w.state,w.code,w.attempts").Where("w.id>? AND "+cleanupWorkScope, after).Order("w.id").Limit(limit).Scan(&result).Error
 	if err != nil {
 		return nil, ErrLifecycleJournal
 	}
