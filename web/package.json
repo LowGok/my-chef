@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "scripts": {
     "dev": "bun --bun vite --host 127.0.0.1",
     "build": "bun --bun ./node_modules/typescript/bin/tsc --noEmit && bun --bun vite build --base=/app/ --outDir dist/app && bun ../scripts/build-entry.ts",
