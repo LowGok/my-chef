@@ -1,0 +1,105 @@
+{
+  "version": 2,
+  "identityLane": "public-app",
+  "environment": "production",
+  "sourceCommit": "08c9c11b2720f913b0a4ecd9a7784680d2b2b5eb",
+  "config": {
+    "appId": "dev.mychef.app",
+    "appName": "MyChef",
+    "webDir": ".generated/embedded",
+    "loggingBehavior": "none",
+    "server": {
+      "hostname": "localhost",
+      "androidScheme": "https",
+      "iosScheme": "capacitor",
+      "allowNavigation": []
+    },
+    "android": {
+      "allowMixedContent": false,
+      "webContentsDebuggingEnabled": false,
+      "zoomEnabled": true
+    },
+    "ios": {
+      "webContentsDebuggingEnabled": false
+    },
+    "plugins": {
+      "MyChefNative": {
+        "apiOrigin": "https://mychef.dev",
+        "identityLane": "public-app"
+      }
+    }
+  },
+  "assets": [
+    {
+      "path": "app/assets/index-Dp5Qp6fk.js",
+      "sha256": "fde73995cc39e4ed50e898b38e58236389d7344e54ca8f810a9daf21a369b792",
+      "bytes": 454212
+    },
+    {
+      "path": "app/assets/index-zMFQv5RG.css",
+      "sha256": "698554dc5d96214ab79f2d4c99ed57fe2c546ec766e1d25297d4a86421138d64",
+      "bytes": 48813
+    },
+    {
+      "path": "app/assets/montserrat-latin-400-normal-BLhwKU8k.woff2",
+      "sha256": "e66bcd2761ab6924b25ce70dafe10e57a39193c4fea1516730bd9cb5240af6c8",
+      "bytes": 18780
+    },
+    {
+      "path": "app/assets/montserrat-latin-400-normal-xItZbAXg.woff",
+      "sha256": "6a7d6a30d2b8cdc9dd4092918ad2d9a45006f19987300b6a1c1f7a2bde5b0ea3",
+      "bytes": 20648
+    },
+    {
+      "path": "app/assets/montserrat-latin-500-normal-Dok2oTci.woff",
+      "sha256": "7ad98b2ca2dc427864d01fb65105285a5f8228032e936d6f3316e6563a904237",
+      "bytes": 20608
+    },
+    {
+      "path": "app/assets/montserrat-latin-500-normal-DRFEGfly.woff2",
+      "sha256": "2b53300fb9471520df2f4905847fb7a209879b2029ae893c05c6ee346b1320cd",
+      "bytes": 18748
+    },
+    {
+      "path": "app/assets/montserrat-latin-600-normal-CdhFl4lI.woff",
+      "sha256": "97ec588256114183969b5f3d3a53ce26d9beb1f04c8373c866f318afc85638c0",
+      "bytes": 20548
+    },
+    {
+      "path": "app/assets/montserrat-latin-600-normal-UVxSCcoG.woff2",
+      "sha256": "d857325c360f7128b347ca924c1974967aaa886ba47dad22e4042d6c38b26a83",
+      "bytes": 18688
+    },
+    {
+      "path": "app/assets/montserrat-latin-700-normal-BdjcYUrC.woff2",
+      "sha256": "f9d9e65b15372cebcafc3acd1e664a564c5c4b23278de4d5760de9a13c530371",
+      "bytes": 18824
+    },
+    {
+      "path": "app/assets/montserrat-latin-700-normal-BWkrl476.woff",
+      "sha256": "ff51c769e51acaa5ffbb8091441ff4e365e41ff21f7e4c05d1cd5650514d6fd3",
+      "bytes": 20672
+    },
+    {
+      "path": "app/assets/mychef-logo-Cai03QNg.png",
+      "sha256": "5a95addeea2a793cdd4ba5175034f60d243b643efcf68c46fdbc4636939b748d",
+      "bytes": 23977
+    },
+    {
+      "path": "app/index.html",
+      "sha256": "f2da08ddd79a2ff89c577eafccc21ab99287cb09bc8dcbda1537fe758be61fe2",
+      "bytes": 1350
+    },
+    {
+      "path": "app/Montserrat-LICENSE.txt",
+      "sha256": "f429f739351287574c0c3175a9222bb3e49c7cad3f568a04f2c08d74c107724e",
+      "bytes": 4509
+    },
+    {
+      "path": "index.html",
+      "sha256": "f2da08ddd79a2ff89c577eafccc21ab99287cb09bc8dcbda1537fe758be61fe2",
+      "bytes": 1350
+    }
+  ],
+  "bundleSha256": "5a35cf0c493eda9bc9f782cccaa63eb784adc7c5bb2e473cfcc9a3db0775c5ab"
+}
