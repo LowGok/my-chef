@@ -66,7 +66,7 @@ def run_identity():
     refs = dict(toolingHead=pull["head"]["sha"], baseHead=pull["base"]["sha"], mergeSha=os.environ["GITHUB_SHA"])
     run = os.environ["GITHUB_RUN_ID"]
     if not (number == 58 and event["action"] == "labeled"
-            and event["label"]["name"] == "native-listing-build3-arm-r7"
+            and event["label"]["name"] == "native-listing-build3-arm-r8"
             and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == f"refs/pull/{number}/merge"
             and re.fullmatch(r"[1-9][0-9]*", run)
@@ -201,7 +201,7 @@ def device_capture(controls, root, app, family, output):
 
         print(f"{family}: installing the verified simulator app.", flush=True)
         sim("install", udid, str(app), timeout=150)
-        container = Path(sim("get_app_container", udid, controls.APP, "data", timeout=30)).resolve(strict=True)
+        container = Path(sim("get_app_container", udid, controls.APP, "data", timeout=150)).resolve(strict=True)
         data = (container / "tmp").resolve(strict=True)
         if not data.is_dir() or data.parent != container:
             raise RuntimeError("Unexpected disposable data container.")
@@ -214,15 +214,34 @@ def device_capture(controls, root, app, family, output):
         fence = data / "mychef-listing-network-verified"
         controls.wait_for(lambda: fence.is_file() and fence.read_text() == "loopback-only",
                           f"{family} simulator native network policy", seconds=30)
+        status = data / "mychef-listing-ui-status"
+
+        def wait_stage(ready, description, seconds):
+            try:
+                controls.wait_for(ready, description, seconds=seconds)
+            except RuntimeError:
+                admitted = {"session", "login", "refresh", "profile", "menus"}
+                evidence = sorted({(method, route, code // 100) for method, route, code in events
+                                   if route in admitted and method in ("GET", "POST") and 100 <= code <= 599})
+                try:
+                    with status.open("rb") as stream:
+                        ui_state = stream.read(80).decode("ascii")
+                except (OSError, UnicodeError):
+                    ui_state = "unavailable"
+                if ui_state not in {"signed-out", "navigation-missing", "week-pending", "meal-pending",
+                                    "shopping-pending", "ready"}:
+                    ui_state = "unavailable"
+                print(json.dumps({"fixtureRouteStatusClasses": evidence, "listingUiState": ui_state}), flush=True)
+                raise
+
+        wait_stage(lambda: ("POST", "login", 200) in events, f"{family} verified local HTTPS sign-in", seconds=120)
         shots = []
         for screen in ("meals", "shopping"):
             if screen == "shopping":
                 (data / "mychef-capture-shopping").touch()
             ready = data / f"mychef-{screen}-ready"
-            controls.wait_for(lambda: ready.is_file() and ready.read_text() == "ready",
-                              f"{family} {screen} listing content", seconds=80)
-            if ("POST", "login", 200) not in events:
-                raise RuntimeError("Simulator did not sign in through the isolated backend.")
+            wait_stage(lambda: ready.is_file() and ready.read_text() == "ready",
+                       f"{family} {screen} listing content", seconds=125)
             name = family + "-" + screen + ".png"
             image = output / name
             sim("io", udid, "screenshot", str(image), timeout=20)

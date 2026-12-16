@@ -88,12 +88,14 @@ def instrument(raw, hook):
     text = replace_once(text, 'ProcessInfo.processInfo.arguments.contains("--mychef-reminder-fixture")',
                         '(ProcessInfo.processInfo.arguments.contains("--mychef-reminder-fixture") || '
                         'ListingCaptureNetwork.active)')
+    anchor = "        NativeRuntime.shared.receiveReminder(reference)"
+    text = replace_once(text, anchor, "        if !ListingCaptureNetwork.active { NativeRuntime.shared.receiveReminder(reference) }")
     anchor = "            runReminderFixture()"
     text = replace_once(text, anchor, "            guard !ListingCaptureNetwork.active || verifyListingNetworkFence() else { return }\n" + anchor)
     anchor = "                    self.checkReminderFixtureUI(weekAndMeal, in: file.deletingLastPathComponent(), attempts: 40)"
     text = replace_once(text, anchor,
                         '                    if ListingCaptureNetwork.active {\n'
-                        '                        self.checkListingFixtureUI(weekAndMeal, in: file.deletingLastPathComponent(), attempts: 65)\n'
+                        '                        self.checkListingFixtureUI(weekAndMeal, in: file.deletingLastPathComponent(), attempts: 240)\n'
                         '                    } else {\n' + "    " + anchor + "\n                    }")
     return replace_once(text, "    deinit { nativePlugin.shutdown() }",
                         hook + "\n    deinit { nativePlugin.shutdown() }")

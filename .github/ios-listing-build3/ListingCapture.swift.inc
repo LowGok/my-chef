@@ -6,24 +6,39 @@
         webView?.evaluateJavaScript("""
             (() => {
               const [week, meal] = \(expected);
-              const tab = [...document.querySelectorAll('nav button')].find(
-                button => button.textContent.trim() === 'Shopping list');
-              if (!tab || document.querySelector('#sign-in-email')) return false;
+              if (document.querySelector('#sign-in-email')) return 'signed-out';
+              const buttons = [...document.querySelectorAll('nav button')];
+              const meals = buttons.find(button => button.textContent.trim() === 'Meals');
+              const tab = buttons.find(button => button.textContent.trim() === 'Shopping list');
+              if (!meals || !tab) return 'navigation-missing';
+              const selectedWeek = new URLSearchParams(location.search).get('week');
               if (\(shopping)) {
                 if (tab.getAttribute('aria-current') !== 'page') {
                   tab.click();
-                  return false;
+                  return 'shopping-pending';
                 }
-                return [...document.querySelectorAll('h2')].some(
+                const ready = selectedWeek === week && [...document.querySelectorAll('h2')].some(
                   heading => heading.textContent.trim() === 'Shopping list.') &&
                   document.body.innerText.includes('Cherry tomatoes') &&
                   document.body.innerText.includes('Rolled oats');
+                return ready ? 'ready' : 'shopping-pending';
               }
-              return new URLSearchParams(location.search).get('week') === week &&
-                [...document.querySelectorAll('.recipe-card h3')].some(title => title.textContent === meal);
+              if (selectedWeek !== week || meals.getAttribute('aria-current') !== 'page') {
+                const state = document.documentElement.dataset;
+                if (!state.mychefListingMealsOpened) {
+                  state.mychefListingMealsOpened = 'true';
+                  meals.click();
+                }
+                return 'week-pending';
+              }
+              const ready = [...document.querySelectorAll('.recipe-card h3')].some(title => title.textContent === meal);
+              return ready ? 'ready' : 'meal-pending';
             })();
             """) { result, _ in
-            if result as? Bool == true {
+            if let state = result as? String {
+                try? Data(state.utf8).write(to: directory.appendingPathComponent("mychef-listing-ui-status"), options: .atomic)
+            }
+            if result as? String == "ready" {
                 let name = shopping ? "mychef-shopping-ready" : "mychef-meals-ready"
                 try? Data("ready".utf8).write(to: directory.appendingPathComponent(name), options: .atomic)
                 if shopping { return }
