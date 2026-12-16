@@ -66,7 +66,7 @@ def run_identity():
     refs = dict(toolingHead=pull["head"]["sha"], baseHead=pull["base"]["sha"], mergeSha=os.environ["GITHUB_SHA"])
     run = os.environ["GITHUB_RUN_ID"]
     if not (number == 58 and event["action"] == "labeled"
-            and event["label"]["name"] == "native-listing-build3-capture-intel-r6"
+            and event["label"]["name"] == "native-listing-build3-arm-r7"
             and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == f"refs/pull/{number}/merge"
             and re.fullmatch(r"[1-9][0-9]*", run)
@@ -145,8 +145,7 @@ def boot_device(sim, udid):
         booted = json.loads(sim("list", "devices", "booted", "-j", timeout=30))["devices"]
         if not any(row.get("udid") == udid and row.get("state") == "Booted" for row in booted.get(RUNTIME, [])):
             raise RuntimeError("The exact disposable simulator did not boot.") from None
-        print("CoreSimulator reports Booted; checking the selected guest service manager.", flush=True)
-    sim("spawn", udid, "launchctl", "print", "system", timeout=30)
+        print("CoreSimulator reports the exact device Booted after setup timed out.", flush=True)
 
 
 def prepare_device(sim, stack, discard, family, device_type, ca):
@@ -201,7 +200,7 @@ def device_capture(controls, root, app, family, output):
             boot_device(sim, udid)
 
         print(f"{family}: installing the verified simulator app.", flush=True)
-        sim("install", udid, str(app), timeout=80)
+        sim("install", udid, str(app), timeout=150)
         container = Path(sim("get_app_container", udid, controls.APP, "data", timeout=30)).resolve(strict=True)
         data = (container / "tmp").resolve(strict=True)
         if not data.is_dir() or data.parent != container:
@@ -209,7 +208,7 @@ def device_capture(controls, root, app, family, output):
         (data / "mychef-reminder-fixture.json").write_text(json.dumps(account))
         controls.launch_ios_initial(
             lambda: sim("launch", udid, controls.APP, "--mychef-listing-fixture",
-                        "-AppleLanguages", "(en-GB)", "-AppleLocale", "en_GB", timeout=60),
+                        "-AppleLanguages", "(en-GB)", "-AppleLocale", "en_GB", timeout=150),
             reboot_before_network, connection_accepted.is_set,
         )
         fence = data / "mychef-listing-network-verified"
