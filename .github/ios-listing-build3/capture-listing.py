@@ -66,7 +66,7 @@ def run_identity():
     refs = dict(toolingHead=pull["head"]["sha"], baseHead=pull["base"]["sha"], mergeSha=os.environ["GITHUB_SHA"])
     run = os.environ["GITHUB_RUN_ID"]
     if not (number == 58 and event["action"] == "labeled"
-            and event["label"]["name"] == "native-listing-build3-capture-intel-r5"
+            and event["label"]["name"] == "native-listing-build3-capture-intel-r6"
             and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == f"refs/pull/{number}/merge"
             and re.fullmatch(r"[1-9][0-9]*", run)
@@ -90,7 +90,7 @@ def select(family, inventories):
     raise RuntimeError(f"No approved {family} simulator on the pinned runtime.")
 
 
-def check_runtime():
+def check_runtime(family):
     command = ["xcrun", "simctl", "list", "devices", "available", "-j"]
     try:
         raw = subprocess.check_output(command, timeout=90)
@@ -101,7 +101,7 @@ def check_runtime():
         except subprocess.TimeoutExpired:
             raise SystemExit("CoreSimulator device inventory timed out twice on the pinned runner.") from None
     devices = json.loads(raw)["devices"]
-    return {family: select(family, devices)[0] for family in DEVICES}
+    return {family: select(family, devices)[0]}
 
 
 def png_size(path):
@@ -137,6 +137,42 @@ def seed(controls, state):
     return dict(account, mealTitle=title)
 
 
+def boot_device(sim, udid):
+    sim("boot", udid, timeout=90)
+    try:
+        sim("bootstatus", udid, timeout=240)
+    except subprocess.TimeoutExpired:
+        booted = json.loads(sim("list", "devices", "booted", "-j", timeout=30))["devices"]
+        if not any(row.get("udid") == udid and row.get("state") == "Booted" for row in booted.get(RUNTIME, [])):
+            raise RuntimeError("The exact disposable simulator did not boot.") from None
+        print("CoreSimulator reports Booted; checking the selected guest service manager.", flush=True)
+    sim("spawn", udid, "launchctl", "print", "system", timeout=30)
+
+
+def prepare_device(sim, stack, discard, family, device_type, ca):
+    for attempt in (1, 2):
+        with ExitStack() as pending:
+            udid = sim("create", "MyChef listing " + family, device_type, RUNTIME, timeout=90)
+            if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", udid):
+                raise RuntimeError("Unexpected disposable simulator identifier.")
+            pending.callback(discard, udid)
+            print(f"{family}: booting disposable simulator, attempt {attempt}.", flush=True)
+            boot_device(sim, udid)
+            print(f"{family}: importing the isolated TLS root.", flush=True)
+            try:
+                sim("keychain", udid, "add-root-cert", ca, timeout=150)
+            except subprocess.TimeoutExpired:
+                if attempt == 2:
+                    raise RuntimeError("The fresh simulator TLS root import timed out.") from None
+                print(f"{family}: retiring the first simulator before one fresh-device recovery.", flush=True)
+                sim("shutdown", udid, timeout=60)
+                sim("delete", udid, timeout=60)
+                pending.pop_all()
+                continue
+            stack.callback(pending.pop_all().close)
+            return udid
+
+
 def device_capture(controls, root, app, family, output):
     tool = Path(controls.command("xcrun", "--find", "simctl")).resolve(strict=True)
     if not tool.is_relative_to(Path(controls.ENV["DEVELOPER_DIR"]).resolve()):
@@ -150,11 +186,7 @@ def device_capture(controls, root, app, family, output):
         state = Path(directory).resolve()
         ca, events, _, connection_accepted = controls.fixture(state, stack)
         account = seed(controls, state)
-        udid = sim("create", "MyChef listing " + family, device_type, RUNTIME, timeout=90)
-        if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", udid):
-            raise RuntimeError("Unexpected disposable simulator identifier.")
-
-        def cleanup():
+        def discard(udid):
             for operation in ("shutdown", "delete"):
                 try:
                     subprocess.run([str(tool), operation, udid], env=controls.ENV, check=False,
@@ -162,17 +194,13 @@ def device_capture(controls, root, app, family, output):
                 except subprocess.TimeoutExpired:
                     print("Disposable simulator cleanup timed out: " + operation, flush=True)
 
-        def boot():
-            sim("boot", udid, timeout=60)
-            sim("bootstatus", udid, timeout=240)
+        udid = prepare_device(sim, stack, discard, family, device_type, ca)
 
         def reboot_before_network():
             sim("shutdown", udid, timeout=60)
-            boot()
+            boot_device(sim, udid)
 
-        stack.callback(cleanup)
-        boot()
-        sim("keychain", udid, "add-root-cert", ca, timeout=30)
+        print(f"{family}: installing the verified simulator app.", flush=True)
         sim("install", udid, str(app), timeout=80)
         container = Path(sim("get_app_container", udid, controls.APP, "data", timeout=30)).resolve(strict=True)
         data = (container / "tmp").resolve(strict=True)
@@ -210,8 +238,11 @@ def device_capture(controls, root, app, family, output):
 
 def main():
     os.umask(0o077)
+    family = os.environ.get("LISTING_FAMILY")
+    if family not in DEVICES:
+        raise SystemExit("Expected exactly one reviewed simulator family.")
     if sys.argv[1:] == ["--check-runtime"]:
-        print(json.dumps(check_runtime(), sort_keys=True))
+        print(json.dumps(check_runtime(family), sort_keys=True))
         return
     provenance = run_identity()
     root, app, output, manifest_path = (Path(arg).resolve() for arg in sys.argv[1:])
@@ -234,10 +265,10 @@ def main():
             raise SystemExit("App visual asset differs from the accepted Build 3 bundle.")
     verify_web_boundary(app)
     output.mkdir(mode=0o700)
-    captures = [shot for family in DEVICES for shot in device_capture(controls, root, app, family, output)]
+    captures = device_capture(controls, root, app, family, output)
     receipt = dict(source=SOURCE, build="1.0.0 (3)", package="dev.mychef.app", capture="unsigned simulator fixture",
                    appBinarySha256=sha((app / "App").read_bytes()), assetManifestSha256=sha(manifest_path.read_bytes()),
-                   github=provenance, runnerArchitecture=os.uname().machine, images=captures)
+                   github=provenance, family=family, runnerArchitecture=os.uname().machine, images=captures)
     (output / "capture-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
