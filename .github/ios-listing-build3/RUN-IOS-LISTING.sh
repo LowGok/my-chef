@@ -50,5 +50,5 @@ PY
   CODE_SIGN_ENTITLEMENTS=App/AppIdentity.entitlements ASSETCATALOG_COMPILER_APPICON_NAME=AppIconPublic \
   "MYCHEF_SIMULATOR_LDFLAGS=-Wl,-sectcreate,__TEXT,__entitlements,$build/simulator-entitlements.plist" build)
 app="$build/derived/Build/Products/Release-iphonesimulator/App.app"
-xcrun lipo -verify_arch x86_64 "$app/App"
+xcrun lipo "$app/App" -verify_arch x86_64
 python3 -B "$packet/capture-listing.py" "$root" "$app" "$output" "$packet/production-bundle-manifest.json"
