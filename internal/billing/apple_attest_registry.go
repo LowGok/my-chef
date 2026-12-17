@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -20,14 +21,72 @@ CREATE TABLE IF NOT EXISTS billing_apple_enrollments(
  PRIMARY KEY(incarnation,family,environment)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS billing_apple_enrollments_expiry ON billing_apple_enrollments(expires_ns);
+` + appleAttestedKeysSchema
+
+const appleAttestedKeysSchema = `
 CREATE TABLE IF NOT EXISTS billing_apple_attested_keys(
  incarnation TEXT NOT NULL, family TEXT NOT NULL, environment TEXT NOT NULL,
  scope BLOB NOT NULL CHECK(length(scope)=32), key_id BLOB NOT NULL UNIQUE CHECK(length(key_id)=32),
  point BLOB NOT NULL CHECK(length(point)=65),
  counter INTEGER NOT NULL CHECK(counter BETWEEN 0 AND 4294967295),
- PRIMARY KEY(incarnation,family,environment)
+ PRIMARY KEY(incarnation,family,environment,scope)
 ) STRICT;
 `
+
+const (
+	legacyAppleKeyPrimary = "incarnation,family,environment"
+	scopedAppleKeyPrimary = "incarnation,family,environment,scope"
+)
+
+// appleAttestedKeysPrimary accepts only the two definitions issued by this
+// journal. SQLite stores CREATE TABLE without IF NOT EXISTS. Refuse extra
+// schema objects referring to the keys so a rebuild cannot rewrite or drop
+// unknown triggers, indexes, views or foreign keys.
+func appleAttestedKeysPrimary(ctx context.Context, db reader) (string, error) {
+	var definition string
+	var related bool
+	err := db.QueryRowContext(ctx, `SELECT sql, EXISTS(
+ SELECT 1 FROM sqlite_schema WHERE name<>'billing_apple_attested_keys' AND sql IS NOT NULL
+ AND (lower(tbl_name)='billing_apple_attested_keys' OR instr(lower(sql),'billing_apple_attested_keys')>0)
+)
+FROM sqlite_schema WHERE type='table' AND name='billing_apple_attested_keys'`).Scan(&definition, &related)
+	if err != nil {
+		return "", err
+	}
+	if related {
+		return "", ErrStoreUnavailable
+	}
+	expected := strings.Replace(appleAttestedKeysSchema, "CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ", 1)
+	expected = strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(expected), ";")), " ")
+	switch strings.Join(strings.Fields(definition), " ") {
+	case expected:
+		return scopedAppleKeyPrimary, nil
+	case strings.Replace(expected, "PRIMARY KEY("+scopedAppleKeyPrimary+")", "PRIMARY KEY("+legacyAppleKeyPrimary+")", 1):
+		return legacyAppleKeyPrimary, nil
+	default:
+		return "", ErrStoreUnavailable
+	}
+}
+
+func migrateAppleAttestedKeys(ctx context.Context, tx *sql.Tx) error {
+	primary, err := appleAttestedKeysPrimary(ctx, tx)
+	if err != nil {
+		return err
+	}
+	switch primary {
+	case scopedAppleKeyPrimary:
+		return nil
+	case legacyAppleKeyPrimary:
+		_, err = tx.ExecContext(ctx, `ALTER TABLE billing_apple_attested_keys
+ RENAME TO billing_apple_attested_keys_previous;`+appleAttestedKeysSchema+`
+INSERT INTO billing_apple_attested_keys(incarnation,family,environment,scope,key_id,point,counter)
+ SELECT incarnation,family,environment,scope,key_id,point,counter FROM billing_apple_attested_keys_previous;
+DROP TABLE billing_apple_attested_keys_previous;`)
+		return err
+	default:
+		return ErrStoreUnavailable
+	}
+}
 
 // AppleCancellationRegistry binds a verified iOS key to one native session
 // family. The approved app, trust roots and build policy are server inputs.
@@ -50,6 +109,11 @@ func (r AppleCancellationRegistry) scope(owner, family string) ([32]byte, error)
 }
 
 func (r AppleCancellationRegistry) BeginEnrollment(ctx context.Context, owner, family string, now time.Time) ([32]byte, error) {
+	return r.beginEnrollment(ctx, owner, family, [sha256.Size]byte{}, now, nil)
+}
+
+func (r AppleCancellationRegistry) beginEnrollment(ctx context.Context, owner, family string, binding [sha256.Size]byte,
+	now time.Time, allow func(context.Context, *sql.Tx) error) ([sha256.Size]byte, error) {
 	scope, err := r.scope(owner, family)
 	if err != nil || now.IsZero() {
 		return [32]byte{}, ErrPurchaseBinding
@@ -58,10 +122,15 @@ func (r AppleCancellationRegistry) BeginEnrollment(ctx context.Context, owner, f
 	if _, err := rand.Read(challenge[:]); err != nil {
 		return [32]byte{}, err
 	}
-	digest := sha256.Sum256(challenge[:])
+	digest := appleEnrollmentDigest(challenge, binding)
 	err = transaction(ctx, r.Journal.db, func(tx *sql.Tx) error {
 		if err := r.Journal.requireRuntime(ctx, tx); err != nil {
 			return err
+		}
+		if allow != nil {
+			if err := allow(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM billing_apple_enrollments WHERE expires_ns<=?`, timeNS(now)); err != nil {
 			return err
@@ -69,11 +138,11 @@ func (r AppleCancellationRegistry) BeginEnrollment(ctx context.Context, owner, f
 		result, err := tx.ExecContext(ctx, `INSERT INTO billing_apple_enrollments
  (incarnation,family,environment,scope,digest,issued_ns,expires_ns,generation)
  SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=? AND d.state!='cancelled')
- AND NOT EXISTS(SELECT 1 FROM billing_apple_attested_keys k WHERE k.incarnation=? AND k.family=? AND k.environment=?)
+ AND NOT EXISTS(SELECT 1 FROM billing_apple_attested_keys k WHERE k.incarnation=? AND k.family=? AND k.environment=? AND k.scope=?)
  ON CONFLICT(incarnation,family,environment) DO UPDATE SET scope=excluded.scope,digest=excluded.digest,
  issued_ns=excluded.issued_ns,expires_ns=excluded.expires_ns,generation=excluded.generation`,
 			owner, family, r.Environment, scope[:], digest[:], timeNS(now),
-			timeNS(now.Add(appleEnrollmentLifetime)), r.Journal.generation, owner, owner, family, r.Environment)
+			timeNS(now.Add(appleEnrollmentLifetime)), r.Journal.generation, owner, owner, family, r.Environment, scope[:])
 		if err != nil {
 			return err
 		}
@@ -89,6 +158,18 @@ func (r AppleCancellationRegistry) BeginEnrollment(ctx context.Context, owner, f
 	return challenge, nil
 }
 
+// Public enrollment pins the challenge to its release and original bearer
+// while keeping legacy challenge encoding and installed key scope stable.
+func appleEnrollmentDigest(challenge, binding [sha256.Size]byte) [sha256.Size]byte {
+	if binding == ([sha256.Size]byte{}) {
+		return sha256.Sum256(challenge[:])
+	}
+	var material [2 * sha256.Size]byte
+	copy(material[:sha256.Size], challenge[:])
+	copy(material[sha256.Size:], binding[:])
+	return sha256.Sum256(material[:])
+}
+
 const appleEnrollmentWhere = ` WHERE incarnation=? AND family=? AND environment=? AND scope=? AND digest=?
  AND issued_ns<=? AND expires_ns>? AND generation=? AND ` + currentGenerationSQL + `=?
  AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_apple_enrollments.incarnation AND d.state!='cancelled')`
@@ -98,6 +179,11 @@ const appleEnrollmentWhere = ` WHERE incarnation=? AND family=? AND environment=
 // The caller must recheck the live verified native session around the write.
 func (r AppleCancellationRegistry) Enroll(ctx context.Context, owner, family string, challenge, id [32]byte,
 	proof []byte, withLiveSession func(func() error) error, clock func() time.Time) error {
+	return r.enroll(ctx, owner, family, [sha256.Size]byte{}, challenge, id, proof, withLiveSession, clock, nil)
+}
+
+func (r AppleCancellationRegistry) enroll(ctx context.Context, owner, family string, binding, challenge, id [sha256.Size]byte,
+	proof []byte, withLiveSession func(func() error) error, clock func() time.Time, allow func(context.Context, *sql.Tx) error) error {
 	scope, err := r.scope(owner, family)
 	if err != nil || challenge == [32]byte{} || withLiveSession == nil {
 		return ErrPurchaseBinding
@@ -105,7 +191,7 @@ func (r AppleCancellationRegistry) Enroll(ctx context.Context, owner, family str
 	if clock == nil {
 		clock = time.Now
 	}
-	digest := sha256.Sum256(challenge[:])
+	digest := appleEnrollmentDigest(challenge, binding)
 	args := func(at time.Time) []any {
 		return []any{owner, family, r.Environment, scope[:], digest[:], timeNS(at), timeNS(at),
 			r.Journal.generation, r.Journal.generation}
@@ -129,6 +215,11 @@ func (r AppleCancellationRegistry) Enroll(ctx context.Context, owner, family str
 	}
 	return withLiveSession(func() error {
 		return transaction(ctx, r.Journal.db, func(tx *sql.Tx) error {
+			if allow != nil {
+				if err := allow(ctx, tx); err != nil {
+					return err
+				}
+			}
 			result, err := tx.ExecContext(ctx, `DELETE FROM billing_apple_enrollments`+appleEnrollmentWhere, args(clock())...)
 			if err != nil {
 				return err
@@ -158,12 +249,19 @@ func (r AppleCancellationRegistry) Enroll(ctx context.Context, owner, family str
 // EnrolledInstance returns the server's key identity for the original
 // installation. The launch handler must not accept this value from a request.
 func (r AppleCancellationRegistry) EnrolledInstance(ctx context.Context, owner, family string) ([32]byte, error) {
+	if r.Journal == nil {
+		return [32]byte{}, ErrPurchaseBinding
+	}
+	return r.enrolledInstance(ctx, r.Journal.db, owner, family)
+}
+
+func (r AppleCancellationRegistry) enrolledInstance(ctx context.Context, db reader, owner, family string) ([32]byte, error) {
 	scope, err := r.scope(owner, family)
 	if err != nil {
 		return [32]byte{}, err
 	}
 	var saved []byte
-	err = r.Journal.db.QueryRowContext(ctx, `SELECT key_id FROM billing_apple_attested_keys
+	err = db.QueryRowContext(ctx, `SELECT key_id FROM billing_apple_attested_keys
  WHERE incarnation=? AND family=? AND environment=? AND scope=? AND `+currentGenerationSQL+`=?
  AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_apple_attested_keys.incarnation AND d.state!='cancelled')`,
 		owner, family, r.Environment, scope[:], r.Journal.generation).Scan(&saved)

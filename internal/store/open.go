@@ -18,6 +18,9 @@ import (
 type Store struct {
 	Analytics                 *analytics.Service
 	AccountWork               sync.RWMutex
+	NativeIdentityWork        sync.RWMutex
+	PublicNativeIdentityWork  sync.RWMutex
+	publicProvider            publicProviderGate
 	newsletterIdentity        atomic.Pointer[NewsletterIdentityKey]
 	newsletterJournalRequired atomic.Bool
 	newsletterJournal         atomic.Pointer[LifecycleJournal]

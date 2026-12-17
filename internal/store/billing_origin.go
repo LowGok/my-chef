@@ -11,12 +11,13 @@ import (
 	"strconv"
 	"syscall"
 
-	"gorm.io/gorm"
+	"github.com/LowGok/my-chef/internal/billing"
 )
 
 type deletionOrigin struct {
 	device, inode, pathScope string
 	baseline                 []byte
+	checkpoint               os.FileInfo
 }
 
 func (s *Store) originalFile(current os.FileInfo) (string, string, error) {
@@ -50,12 +51,19 @@ func (j *LifecycleJournal) CheckServing(ctx context.Context) error {
 	return j.unresolvedDeletion(ctx)
 }
 
-// checkpointDeletionOrigin owns the application's only SQLite connection and
-// the caller holds AccountWork. The digest is a diagnostic baseline, never an
-// authorization to clear a prepared intent after a process restart.
-func (j *LifecycleJournal) checkpointDeletionOrigin(ctx context.Context, db *gorm.DB, op, inc string) (deletionOrigin, error) {
+// A short SQLite checkpoint stabilizes the primary file. Hash it without
+// holding the database connection or the account-work lock. The digest is an
+// audit baseline; it cannot clear a prepared intent after a process restart.
+func (j *LifecycleJournal) checkpointDeletionOrigin(ctx context.Context, op, inc string, opts AccountDeletionOptions) (deletionOrigin, error) {
 	if err := j.CheckServing(ctx); err != nil {
 		return deletionOrigin{}, err
+	}
+	provisioned, err := hasBillingStorage(ctx, j.store.SQL)
+	if err != nil || !provisioned {
+		return deletionOrigin{}, err
+	}
+	if err := billing.CheckRuntimeStorage(ctx, j.store.SQL); err != nil {
+		return deletionOrigin{}, ErrLifecycleJournal
 	}
 	current, err := os.Stat(j.app.Path)
 	if err != nil {
@@ -66,11 +74,9 @@ func (j *LifecycleJournal) checkpointDeletionOrigin(ctx context.Context, db *gor
 		return deletionOrigin{}, err
 	}
 	var busy, log, done int
-	if err := db.Raw("PRAGMA wal_checkpoint(TRUNCATE)").Row().Scan(&busy, &log, &done); err != nil || busy != 0 || log != 0 || done != 0 {
+	if err := j.app.SQL.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &log, &done); err != nil || busy != 0 || log != 0 || done != 0 {
 		return deletionOrigin{}, ErrLifecycleUncertain
 	}
-	// Hash the checkpointed file from an open handle, then recheck both the
-	// handle and path. Only the protected sidecar holds the digest and key.
 	file, err := os.Open(j.app.Path)
 	if err != nil {
 		return deletionOrigin{}, ErrLifecycleUncertain
@@ -84,17 +90,45 @@ func (j *LifecycleJournal) checkpointDeletionOrigin(ctx context.Context, db *gor
 	if err != nil {
 		return deletionOrigin{}, err
 	}
+	defer clear(key)
 	scope := deletionPathScope(key, j.app.Path)
 	digest := hmac.New(sha256.New, key)
 	_, _ = fmt.Fprintf(digest, "mychef/deletion/baseline/v1\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00", j.binding, dev, ino, scope, op, inc)
-	if _, err := io.Copy(digest, file); err != nil || ctx.Err() != nil {
+	if err := deletionFault(opts, "baseline"); err != nil {
 		return deletionOrigin{}, ErrLifecycleUncertain
 	}
-	after, err := os.Stat(j.app.Path)
-	if err != nil || !os.SameFile(opened, after) || after.Size() != opened.Size() || after.ModTime() != opened.ModTime() {
+	if _, err := io.Copy(digest, deletionBaselineReader{ctx: ctx, file: file}); err != nil || ctx.Err() != nil {
 		return deletionOrigin{}, ErrLifecycleUncertain
 	}
-	return deletionOrigin{device: dev, inode: ino, pathScope: scope, baseline: digest.Sum(nil)}, nil
+	origin := deletionOrigin{device: dev, inode: ino, pathScope: scope, baseline: digest.Sum(nil), checkpoint: opened}
+	if err := j.verifyDeletionBaseline(origin); err != nil {
+		return deletionOrigin{}, err
+	}
+	return origin, nil
+}
+
+func (j *LifecycleJournal) verifyDeletionBaseline(origin deletionOrigin) error {
+	if origin.checkpoint == nil {
+		return nil
+	}
+	current, err := os.Stat(j.app.Path)
+	if err != nil || !os.SameFile(origin.checkpoint, current) || current.Size() != origin.checkpoint.Size() ||
+		current.ModTime() != origin.checkpoint.ModTime() {
+		return ErrLifecycleUncertain
+	}
+	return nil
+}
+
+type deletionBaselineReader struct {
+	ctx  context.Context
+	file *os.File
+}
+
+func (r deletionBaselineReader) Read(buffer []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.file.Read(buffer)
 }
 
 func (j *LifecycleJournal) deletionOriginKey(ctx context.Context) ([]byte, error) {

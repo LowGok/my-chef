@@ -24,13 +24,16 @@ from e2e_server import fixture_email, fixture_imports
 ROOT = Path(__file__).resolve().parent.parent
 GENERATED = ROOT / "mobile/.generated"
 ARTIFACTS = GENERATED / "artifacts"
-APP = "com.gkldevelopment.mychef.preview"
+from native_identity import application_id
+
+LANE = os.environ.get("NATIVE_IDENTITY_LANE", "preview")
+APP = application_id()
 PLATFORM = os.environ.get("NATIVE_PLATFORM")
 ORIGIN = "https://localhost:8977"
 ENV = {k: v for k, v in os.environ.items() if k in {
-    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "ANDROID_HOME", "ANDROID_SDK_ROOT"
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "ANDROID_HOME", "ANDROID_SDK_ROOT", "NATIVE_IDENTITY_LANE"
 }}
-ENV.update(DEVELOPER_DIR="/Applications/Xcode_26.3.app/Contents/Developer", GOTOOLCHAIN="go1.27.4", CGO_ENABLED="0")
+ENV.update(DEVELOPER_DIR="/Applications/Xcode_26.3.app/Contents/Developer", GOTOOLCHAIN="go1.27.5", CGO_ENABLED="0")
 
 
 def command(*argv, timeout=90, data=None):
@@ -85,6 +88,29 @@ def android_request_diagnostics(adb_path):
     print(f"Disposable Android bridge stages: {stages[-24:]}", flush=True)
 
 
+class FixtureHTTPS(http.server.ThreadingHTTPServer):
+    def __init__(self, address, handler, context, rejected_tls):
+        self.context = context
+        self.rejected_tls = rejected_tls
+        self.connection_accepted = threading.Event()
+        super().__init__(address, handler)
+
+    def get_request(self):
+        raw, peer = super().get_request()
+        # A partial TLS or HTTP exchange must fence simulator recovery too.
+        self.connection_accepted.set()
+        raw.settimeout(5)
+        try:
+            return self.context.wrap_socket(raw, server_side=True), peer
+        except ssl.SSLError as exc:
+            self.rejected_tls.append(exc.reason or "unspecified")
+            raw.close()
+            raise
+        except OSError:
+            raw.close()
+            raise
+
+
 def fixture(state, stack, journeys=False, billing=False):
     print("Building disposable Go fixture", flush=True)
     flags = []
@@ -108,9 +134,14 @@ def fixture(state, stack, journeys=False, billing=False):
                    MYCHEF_PROVIDER="fixture", MYCHEF_E2E="1", MYCHEF_PUSH_FIXTURE="1", MYCHEF_FEEDBACK_TO="operator@example.test")
     if billing:
         app_env.update(MYCHEF_BILLING_FIXTURE="1", MYCHEF_BILLING_FIXTURE_ROOT=str(state))
+    if LANE == "app":
+        app_env.update(MYCHEF_NATIVE_APP_INGRESS="1", MYCHEF_NATIVE_IDENTITY_FIXTURE="1")
     if journeys:
         app_env.update(stack.enter_context(fixture_imports(ROOT, state, app_env)))
     subprocess.run([str(state / "mychef-migrate"), "up", "--db", db], env=app_env, check=True, timeout=60)
+    if billing:
+        subprocess.run([str(state / "mychef-migrate"), "premium-journal-up", "--db", db,
+                        "--lifecycle-db", app_env["MYCHEF_LIFECYCLE_DB"]], env=app_env, check=True, timeout=60)
     log = stack.enter_context((state / "server.log").open("w"))
     app = subprocess.Popen([str(state / "mychef")], cwd=ROOT, env=app_env, stdout=log, stderr=log)
     stack.callback(terminate, app)
@@ -161,9 +192,11 @@ def fixture(state, stack, journeys=False, billing=False):
             return saved.status == 200 and len(saved.read(1_048_577)) <= 1_048_576
 
         def forward(self):
-            if not re.fullmatch(r"/api/native/v1/[A-Za-z0-9_/?=&%.+~-]{1,4096}", self.path):
+            prefix = "/api/native/app/v1/" if LANE == "app" else "/api/native/v1/"
+            if not self.path.startswith(prefix) or not re.fullmatch(r"[A-Za-z0-9_/?=&%.+~-]{1,4096}", self.path[len(prefix):]):
                 self.send_error(404)
                 return
+            logical_path = "/api/native/v1/" + self.path[len(prefix):]
             if (state / "native-network-offline").exists():
                 # Loopback remains reachable through ADB with radios disabled.
                 # Drop the connection so the native client sees transport loss.
@@ -176,7 +209,7 @@ def fixture(state, stack, journeys=False, billing=False):
             request_body = self.rfile.read(size)
             with closing(http.client.HTTPConnection("127.0.0.1", 18137, timeout=8)) as client:
                 headers = {k: self.headers[k] for k in ("Authorization", "Content-Type", "Cookie", "Accept", "Idempotency-Key", "If-Match", "If-None-Match") if k in self.headers}
-                if journeys and self.command == "PUT" and re.fullmatch(r"/api/native/v1/shopping/\d{4}-\d{2}-\d{2}", self.path):
+                if journeys and self.command == "PUT" and re.fullmatch(r"/api/native/v1/shopping/\d{4}-\d{2}-\d{2}", logical_path):
                     try:
                         (state / "native-shopping-conflict").unlink()
                     except FileNotFoundError:
@@ -191,7 +224,7 @@ def fixture(state, stack, journeys=False, billing=False):
                 if len(body) > 32 * 1024 * 1024:
                     self.send_error(502)
                     return
-                if journeys and self.command == "POST" and self.path == "/api/native/v1/personal-recipes" and response.status in (200, 201):
+                if journeys and self.command == "POST" and logical_path == "/api/native/v1/personal-recipes" and response.status in (200, 201):
                     try:
                         (state / "native-personal-save-drop").unlink()
                     except FileNotFoundError:
@@ -215,8 +248,8 @@ def fixture(state, stack, journeys=False, billing=False):
                 self.end_headers()
                 self.wfile.write(body)
                 # Fixed route groups only: no IDs, query values or response bodies.
-                route = self.path.split("?", 1)[0].removeprefix("/api/native/v1/")
-                event_kind = route if route in ("session", "refresh", "login", "profile", "menus", "generations", "personal-recipes", "feedback", "planning-reminders/installation", "planning-reminders/open") else "feature"
+                route = logical_path.split("?", 1)[0].removeprefix("/api/native/v1/")
+                event_kind = route if route in ("session", "refresh", "login", "profile", "menus", "generations", "personal-recipes", "feedback", "account/deletion", "planning-reminders/installation", "planning-reminders/open") else "feature"
                 if re.fullmatch(r"favorite-weeks/\d{4}-\d{2}-\d{2}", route):
                     event_kind = "favorite-week"
                 if billing:
@@ -225,7 +258,7 @@ def fixture(state, stack, journeys=False, billing=False):
                     elif re.fullmatch(r"billing/checkouts/[a-f0-9-]+/(?:launch|verify)", route):
                         event_kind = "billing/" + route.rsplit("/", 1)[-1]
                 events.append((self.command, event_kind, response.status))
-                if journeys and self.command == "PUT" and response.status == 200 and re.fullmatch(r"/api/native/v1/shopping/\d{4}-\d{2}-\d{2}", self.path):
+                if journeys and self.command == "PUT" and response.status == 200 and re.fullmatch(r"/api/native/v1/shopping/\d{4}-\d{2}-\d{2}", logical_path):
                     value = json.loads(request_body)
                     names = [item.get("name") for item in value.get("items", [])]
                     with shopping_lock:
@@ -254,25 +287,11 @@ def fixture(state, stack, journeys=False, billing=False):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
 
-    class FixtureHTTPS(http.server.ThreadingHTTPServer):
-        def get_request(self):
-            raw, peer = super().get_request()
-            raw.settimeout(5)
-            try:
-                return context.wrap_socket(raw, server_side=True), peer
-            except ssl.SSLError as exc:
-                rejected_tls.append(exc.reason or "unspecified")
-                raw.close()
-                raise
-            except OSError:
-                raw.close()
-                raise
-
-    server = FixtureHTTPS(("127.0.0.1", 8977), Proxy)
+    server = FixtureHTTPS(("127.0.0.1", 8977), Proxy, context, rejected_tls)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.server_close)
     stack.callback(server.shutdown)
-    return ca, events, rejected_tls
+    return ca, events, rejected_tls, server.connection_accepted
 
 
 def android(state, stack, ca, apk):
@@ -355,7 +374,7 @@ def android(state, stack, ca, apk):
     def launch():
         adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
         adb("shell", "wm", "dismiss-keyguard")
-        adb("shell", "am", "start", "-W", "-n", APP + "/.MainActivity")
+        adb("shell", "am", "start", "-W", "-n", APP + "/com.gkldevelopment.mychef.preview.MainActivity")
 
         def focused():
             nonlocal system_ui_recovered
@@ -380,7 +399,20 @@ def android(state, stack, ca, apk):
     return metadata, launch, stop, diagnostics
 
 
-def ios(state, stack, ca, package, reminder_inputs=None, billing=False):
+def launch_ios_initial(launch, reboot, has_fixture_activity):
+    try:
+        return launch()
+    except subprocess.TimeoutExpired:
+        if has_fixture_activity():
+            raise
+        print("Initial simctl launch timed out before fixture traffic; rebooting the disposable simulator once.", flush=True)
+        reboot()
+        if has_fixture_activity():
+            raise
+        return launch()
+
+
+def ios(state, stack, ca, package, reminder_inputs=None, *, has_fixture_activity, billing=False):
     # Verify the archive before booting the simulator. The host Mach-O tools
     # do not need CoreSimulator, and can otherwise contend with its first boot.
     command("/usr/bin/ditto", "-x", "-k", str(package), str(state))
@@ -422,24 +454,33 @@ def ios(state, stack, ca, package, reminder_inputs=None, billing=False):
                 print("Disposable simulator cleanup timed out: " + operation, flush=True)
 
     stack.callback(cleanup)
-    sim("boot", identifier)
-    try:
-        sim("bootstatus", identifier, timeout=240)
-    except subprocess.TimeoutExpired as error:
-        output = error.stdout or b""
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        phases = re.findall(r"\bStatus=(\d{1,3}),\s*isTerminal=(?:YES|NO)", output)
-        devices = json.loads(sim("list", "devices", "booted", "-j", timeout=30))["devices"]
-        if not any(entry.get("udid") == identifier and entry.get("state") == "Booted"
-                   for entry in devices.get(runtime, [])):
-            print("iPhone simulator did not boot. CoreSimulator status: "
-                  + (phases[-1] if phases else "unreported"), flush=True)
-            raise
-        # bootstatus also waits for simulator setup tasks. Check the exact
-        # booted device directly; trust, installation and launch still must pass.
-        sim("spawn", identifier, "launchctl", "print", "system", timeout=30)
-        print("CoreSimulator reports Booted; continuing with the installed app check", flush=True)
+
+    def boot():
+        sim("boot", identifier)
+        try:
+            sim("bootstatus", identifier, timeout=240)
+        except subprocess.TimeoutExpired as error:
+            output = error.stdout or b""
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            phases = re.findall(r"\bStatus=(\d{1,3}),\s*isTerminal=(?:YES|NO)", output)
+            devices = json.loads(sim("list", "devices", "booted", "-j", timeout=30))["devices"]
+            if not any(entry.get("udid") == identifier and entry.get("state") == "Booted"
+                       for entry in devices.get(runtime, [])):
+                print("iPhone simulator did not boot. CoreSimulator status: "
+                      + (phases[-1] if phases else "unreported"), flush=True)
+                raise
+            # bootstatus also waits for simulator setup tasks. Check the exact
+            # booted device directly; trust, installation and launch still must pass.
+            sim("spawn", identifier, "launchctl", "print", "system", timeout=30)
+            print("CoreSimulator reports Booted; continuing with the installed app check", flush=True)
+
+    def reboot():
+        sim("shutdown", identifier, timeout=60)
+        boot()
+        sim("get_app_container", identifier, APP, "data", timeout=30)
+
+    boot()
     sim("keychain", identifier, "add-root-cert", ca)
     sim("install", identifier, str(app))
     print("Installed the verified simulator package", flush=True)
@@ -463,6 +504,8 @@ def ios(state, stack, ca, package, reminder_inputs=None, billing=False):
     def launch():
         nonlocal launches, reminder_result
         launches += 1
+        if launches == 1 and LANE == "app":
+            return launch_ios_initial(lambda: sim("launch", identifier, APP), reboot, has_fixture_activity)
         if launches != 2 or reminder_inputs is None:
             return sim("launch", identifier, APP)
         # The app must read the simulator's real OS setting on its cold launch.
@@ -625,16 +668,16 @@ def android_journeys(state, receipt, metadata, events, reminders=False, billing=
     for name in ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "NATIVE_PLATFORM"):
         if name in os.environ:
             ENV[name] = os.environ[name]
-    def diagnose():
+    def diagnose(group):
         print("Disposable native route statuses: " + str(events[-20:]), flush=True)
         try:
             android_request_diagnostics(adb_path)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             print("Disposable Android bridge stages unavailable", flush=True)
-        probe = state / "probe-private.log"
-        if probe.is_file():
+        probe = max(state.glob(f"probe-{group}-[0-9][0-9][0-9]-private.log"), default=None)
+        if probe is not None and probe.is_file():
             safe = [line for line in probe.read_text(errors="replace").splitlines()
-                    if re.fullmatch(r"INSTRUMENTATION_(?:STATUS|RESULT): (?:probe=(?:ready|failed)|probeReason=(?:launch|webview|pinch-disabled|probe-timeout|instrumentation|native-control|native-window-(?:unfocused|bounds)|control-timeout|input-denied|picker-(?:window|target|activation|confirmation|return)|accessibility-controls))|INSTRUMENTATION_CODE: -?[0-9]+", line)]
+                    if re.fullmatch(r"INSTRUMENTATION_(?:STATUS|RESULT): (?:pickerWindow=(?:documents|no-root|app|android-system|photos|other|no-focus)|probe=(?:ready|failed)|probeReason=(?:launch|webview|pinch-disabled|probe-timeout|instrumentation|native-control|native-window-(?:unfocused|bounds)|control-timeout|input-denied|picker-(?:window|target|activation|confirmation|return)|accessibility-controls))|INSTRUMENTATION_CODE: -?[0-9]+", line)]
             print("Disposable probe status: " + "; ".join(safe[-8:]), flush=True)
 
     if billing:
@@ -676,6 +719,8 @@ def android_journeys(state, receipt, metadata, events, reminders=False, billing=
                     raise RuntimeError("Unexpected installed reminder registration sequence")
             if group == "reminder-text" and any(event[1] == "planning-reminders/installation" for event in events[before:]):
                 raise RuntimeError("Reminder text verification attempted device registration")
+            if group == "account" and ("POST", "account/deletion", 200) not in events[before:]:
+                raise RuntimeError("Installed account removal did not receive a successful backend response")
             result = json.loads((state / f"native-android-journeys-{group}.json").read_text())
             checks = result.get("passed") if isinstance(result, dict) else None
             if (not isinstance(result, dict) or result.get("group") != group
@@ -690,7 +735,7 @@ def android_journeys(state, receipt, metadata, events, reminders=False, billing=
             if isinstance(error, RuntimeError):
                 print(str(error), flush=True)
             print("Installed Android group failed: " + group, flush=True)
-            diagnose()
+            diagnose(group)
     if failed:
         raise RuntimeError("Installed Android groups failed: " + ", ".join(failed))
     if reminders:
@@ -724,41 +769,65 @@ def subscription_authorized(event, approved_pr, platform, source):
     )
 
 
+def verify_identity_receipt(receipt, platform, lane):
+    expected = {"preview": "com.gkldevelopment.mychef.preview", "app": "dev.mychef.app"}.get(lane)
+    candidate = receipt.get("candidate", {})
+    if (not expected or receipt.get("platform") != platform or receipt.get("compilation") != "passed"
+            or candidate.get("identityLane") != lane or candidate.get("appId") != expected
+            or receipt.get("packagedAppId") != expected):
+        raise ValueError("Installed verification package identity did not match its selected lane")
+
+
 def main():
     os.umask(0o077)
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("GITHUB_REPOSITORY") != "LowGok/my-chef" or PLATFORM not in ("android", "ios-simulator"):
         raise SystemExit("This check requires the public hosted native verification workflow.")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     receipt = json.loads((ARTIFACTS / "compilation.json").read_text())
+    verify_identity_receipt(receipt, PLATFORM, LANE)
     label = event.get("label", {}).get("name")
     subscription = label == "native-subscription-fixture"
     reminders = label == "native-reminder-fixture"
-    authorized = label in ("native-installed", f"native-installed-{PLATFORM}")
-    if reminders:
-        authorized = (event["pull_request"]["head"].get("ref") == "feat/weekly-reminders"
-                      and str(event.get("number")) == os.environ.get("NATIVE_REMINDER_PR"))
-    if subscription:
-        authorized = (os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
-                      and subscription_authorized(event, os.environ.get("NATIVE_SUBSCRIPTION_PR", ""), PLATFORM,
-                                                  receipt["candidate"]["sourceCommit"])
-                      and command("git", "rev-parse", "HEAD") == receipt["candidate"]["sourceCommit"])
+    android_only_identity = label == "native-identity-installed-android"
+    if android_only_identity and PLATFORM != "android":
+        raise SystemExit("Android identity verification requires an Android fixture")
+    identity = label == "native-identity-installed" or android_only_identity
+    if identity and (event.get("repository", {}).get("private") is not False
+                     or event.get("repository", {}).get("id") != 1454481532
+                     or event["pull_request"]["head"].get("ref") != "feat/native-app-identity"
+                     or event["pull_request"]["head"].get("repo", {}).get("id") != 1454481532
+                     or event["pull_request"].get("base", {}).get("ref") != "main"
+                     or str(event.get("number")) != os.environ.get("NATIVE_IDENTITY_PR")):
+        raise SystemExit("Identity installed verification requires its approved public PR")
+    if not identity and LANE != "preview":
+        raise SystemExit("Legacy installed verification is Preview only")
+    if subscription and (os.environ.get("GITHUB_EVENT_NAME") != "pull_request"
+                         or not subscription_authorized(event, os.environ.get("NATIVE_SUBSCRIPTION_PR", ""),
+                                                        PLATFORM, receipt["candidate"]["sourceCommit"])
+                         or command("git", "rev-parse", "HEAD") != receipt["candidate"]["sourceCommit"]):
+        raise SystemExit("Subscription installed verification requires its exact approved public PR")
     expected_package = "mychef-compile.apk" if PLATFORM == "android" else "mychef-compile-simulator.app.zip"
-    if (not authorized or event.get("sender", {}).get("login") != "LowGok"
-            or receipt["platform"] != PLATFORM or receipt["artifact"] != expected_package
-            or receipt["candidate"]["sourceCommit"] != event["pull_request"]["head"]["sha"]):
-        raise SystemExit("Installed verification source or artifact did not match the authorized run.")
     package = ARTIFACTS / expected_package
-    if hashlib.sha256(package.read_bytes()).hexdigest() != receipt["artifactSha256"]:
+    if (label not in ("native-installed", f"native-installed-{PLATFORM}", "native-reminder-fixture",
+                      "native-identity-installed", "native-identity-installed-android", "native-subscription-fixture")
+            or (reminders and (event["pull_request"]["head"].get("ref") != "feat/weekly-reminders"
+                              or str(event.get("number")) != os.environ.get("NATIVE_REMINDER_PR")))
+            or event.get("sender", {}).get("login") != "LowGok"
+            or receipt["platform"] != PLATFORM
+            or receipt["candidate"]["sourceCommit"] != event["pull_request"]["head"]["sha"]
+            or receipt["artifact"] != expected_package
+            or hashlib.sha256(package.read_bytes()).hexdigest() != receipt["artifactSha256"]):
         raise SystemExit("Installed verification source or artifact did not match the authorized run.")
     journeys = not subscription and PLATFORM == "android" and os.environ.get("NATIVE_ANDROID_JOURNEYS") == "1"
     with tempfile.TemporaryDirectory(prefix="mychef-installed-") as directory, ExitStack() as stack:
         state = Path(directory).resolve()
-        ca, events, rejected_tls = fixture(state, stack, journeys=journeys and not reminders, billing=subscription)
+        ca, events, rejected_tls, connection_accepted = fixture(state, stack, journeys=journeys and not reminders, billing=subscription)
         if PLATFORM == "android":
             metadata, launch, stop, diagnostics = android(state, stack, ca, package)
         else:
             metadata, launch, stop, diagnostics, reminder_ui_passed, ios_billing = ios(
-                state, stack, ca, package, ios_reminder_inputs(state) if reminders else None, billing=subscription)
+                state, stack, ca, package, ios_reminder_inputs(state) if reminders else None,
+                has_fixture_activity=connection_accepted.is_set, billing=subscription)
         verify_stage(lambda: ("POST", "session", 201) in events and ("GET", "session", 200) in events,
                      "native HTTPS session", events, rejected_tls, diagnostics, launch=launch)
         print("Installed app opened a native HTTPS session", flush=True)

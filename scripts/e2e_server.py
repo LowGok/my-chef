@@ -167,6 +167,9 @@ def main():
             app, migration = fixture_billing_binaries(root, fixture_root)
             env.update(MYCHEF_BILLING_FIXTURE="1", MYCHEF_BILLING_FIXTURE_ROOT=str(fixture_root))
         subprocess.run([str(migration), "up", "--db", env["MYCHEF_DB"]], check=True)
+        if billing_ui:
+            subprocess.run([str(migration), "premium-journal-up", "--db", env["MYCHEF_DB"],
+                            "--lifecycle-db", env["MYCHEF_LIFECYCLE_DB"]], env=env, check=True, timeout=60)
         imports = nullcontext({}) if billing_ui else fixture_imports(root, Path(directory), env)
         with imports as import_env:
             env.update(import_env)

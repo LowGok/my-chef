@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -84,6 +85,16 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
+	publicReviewerIngress, err := config.LoadPublicReviewerIngress()
+	if err != nil {
+		logger.Error("invalid public reviewer ingress configuration")
+		os.Exit(1)
+	}
+	nativeAppIngress, err := nativeIdentityIngress(os.Getenv("MYCHEF_NATIVE_APP_INGRESS"))
+	if err != nil {
+		logger.Error("invalid native identity configuration")
+		os.Exit(1)
+	}
 	emailCfg, err := config.LoadEmail()
 	if err != nil {
 		logger.Error("invalid email configuration", "error", err)
@@ -112,6 +123,13 @@ func main() {
 	playBilling, err := loadPlayBillingSandbox(cfg, inboxSettings)
 	if err != nil || playBilling != nil && (appleBilling != nil || billingMode != nil) {
 		logger.Error("invalid private Play billing sandbox configuration")
+		os.Exit(1)
+	}
+	publicSubscriberPath := os.Getenv("MYCHEF_PUBLIC_SUBSCRIBER_CONFIG_FILE")
+	publicSubscriberPin := os.Getenv("MYCHEF_PUBLIC_SUBSCRIBER_CONFIG_SHA256")
+	if (billingMode != nil || appleBilling != nil || playBilling != nil) &&
+		(publicSubscriberPath != "" || publicSubscriberPin != "") {
+		logger.Error("private and public billing require separate application journals")
 		os.Exit(1)
 	}
 	fixturePhotoDirectory, err := config.LoadFixturePhotoDirectory(cfg, inboxSettings)
@@ -163,6 +181,10 @@ func main() {
 		logger.Error("database schema is not ready")
 		os.Exit(1)
 	}
+	if err = configureNativeIdentityFixture(context.Background(), s, cfg, os.Getenv("MYCHEF_E2E"), nativeAppIngress, os.Getenv("MYCHEF_NATIVE_IDENTITY_FIXTURE")); err != nil {
+		logger.Error("invalid native identity fixture configuration")
+		os.Exit(1)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	journal, err := s.OpenLifecycleJournal(ctx, cfg.LifecycleDatabase)
@@ -171,6 +193,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer func() { _ = journal.Close() }()
+	if err := s.ClosePublicNativeIdentityOnStartup(ctx); err != nil {
+		logger.Error("public app admission could not be closed before startup")
+		os.Exit(1)
+	}
 	accountManager := auth.New(s)
 	accountManager.RecoveryRateKey = proofSettings.RateKey
 	deletion := store.AccountDeletionOptions{Cleanup: func(tx *gorm.DB, u store.User) error {
@@ -221,7 +247,7 @@ func main() {
 			logger.Error("provider credentials are unavailable")
 			os.Exit(1)
 		}
-		remote, e := providers.NewRemote(credentials, providers.RemoteOptions{TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), Logger: logger, TraceRetention: cfg.TraceRetention})
+		remote, e := providers.NewRemote(credentials, providers.RemoteOptions{RequirePlannerDispatch: true, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), Logger: logger, TraceRetention: cfg.TraceRetention})
 		if e != nil {
 			logger.Error("provider configuration is incomplete")
 			os.Exit(1)
@@ -244,9 +270,9 @@ func main() {
 		logger.Error("billing fixture unavailable")
 		os.Exit(1)
 	}
-	var appleWorker *billing.AppleWorker
+	var sandboxAppleWorker *billing.AppleWorker
 	if appleBilling != nil {
-		nativeBilling, appleWorker, err = appleBilling.start(ctx, journal, nil, func(health billing.AppleWorkerHealth) {
+		nativeBilling, sandboxAppleWorker, err = appleBilling.start(ctx, journal, nil, func(health billing.AppleWorkerHealth) {
 			logger.Info("Apple sandbox billing health", "stage", health.Stage, "degraded", health.Degraded, "outstanding", health.Outstanding)
 		})
 		if err != nil {
@@ -254,9 +280,9 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	var playWorker *billing.PlayService
+	var sandboxPlayWorker *billing.PlayService
 	if playBilling != nil {
-		nativeBilling, playWorker, err = playBilling.start(ctx, journal, nil, func(health billing.PlayWorkerHealth) {
+		nativeBilling, sandboxPlayWorker, err = playBilling.start(ctx, journal, nil, func(health billing.PlayWorkerHealth) {
 			logger.Info("Play sandbox billing health", "stage", health.Stage, "degraded", health.Degraded, "outstanding", health.Outstanding)
 		})
 		if err != nil {
@@ -265,6 +291,28 @@ func main() {
 		}
 	}
 	personalReader = billingEntitlements(nativeBilling, personalReader)
+	publicSubscriberStores, subscriberErr := loadPublicSubscriberStores(publicSubscriberPath, publicSubscriberPin, publicReviewerIngress)
+	var publicSubscriberBilling *httpapi.PublicSubscriberBilling
+	appleCheckoutUnavailable := errors.Is(subscriberErr, errPublicAppleCheckoutConfig)
+	playCheckoutUnavailable := errors.Is(subscriberErr, errPublicPlayCheckoutConfig)
+	if appleCheckoutUnavailable {
+		logger.Error("public Apple checkout configuration is unavailable")
+	}
+	if playCheckoutUnavailable {
+		logger.Error("public Play checkout configuration is unavailable")
+	}
+	if appleCheckoutUnavailable || playCheckoutUnavailable {
+		subscriberErr = nil
+	}
+	if subscriberErr == nil {
+		publicSubscriberBilling, subscriberErr = startPublicSubscriberRuntime(ctx, s, journal, publicSubscriberStores)
+	}
+	if subscriberErr != nil {
+		logger.Error("public subscriber recovery is unavailable")
+	}
+	if publicSubscriberBilling != nil {
+		personalReader = publicSubscriberBilling.Entitlements()
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		logger.Error("photo normalizer unavailable")
@@ -317,7 +365,7 @@ func main() {
 		planning = &store.PlanningPolicy{HouseholdZone: store.ConfirmedPlanningZone, Entitlements: personalReader}
 	}
 	personalRecipes := menus.NewPersonalRecipes(s, journal, personalReader, providers.NewPersonalPhotoNormalizer(executable), personalPhotos)
-	service, err := menus.New(s, generator, images, menus.Options{Logger: logger, Model: model, Lifecycle: journal, AssetProvider: assetBinding, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), PersonalEntitlements: personalReader, Planning: planning})
+	service, err := menus.New(s, generator, images, menus.Options{RequirePlannerPermission: cfg.Provider != "fixture", Logger: logger, Model: model, Lifecycle: journal, AssetProvider: assetBinding, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), PersonalEntitlements: personalReader, Planning: planning})
 	if err != nil {
 		logger.Error("generation service unavailable")
 		os.Exit(1)
@@ -422,18 +470,18 @@ func main() {
 			})
 		}
 	}
-	if appleWorker != nil {
+	if sandboxAppleWorker != nil {
 		recoveryWorkers.Go(func() {
 			billingCtx, stop := context.WithDeadline(emailCtx, appleBilling.expires)
 			defer stop()
-			appleWorker.Run(billingCtx)
+			sandboxAppleWorker.Run(billingCtx)
 		})
 	}
-	if playWorker != nil {
+	if sandboxPlayWorker != nil {
 		recoveryWorkers.Go(func() {
 			billingCtx, stop := context.WithDeadline(emailCtx, playBilling.expires)
 			defer stop()
-			playWorker.Run(billingCtx)
+			sandboxPlayWorker.Run(billingCtx)
 		})
 	}
 	defer func() {
@@ -442,20 +490,40 @@ func main() {
 		<-signUpDone
 		recoveryWorkers.Wait()
 	}()
-	reminders, pushSender, err := configurePush(s, personalReader, inboxSettings != nil)
+	reminders, pushSender, appleReminderVerifier, err := configurePush(s, personalReader, inboxSettings != nil)
 	if err != nil {
 		logger.Error("invalid private push configuration")
 		os.Exit(1)
 	}
 	if reminders != nil {
+		if appleReminderVerifier != nil {
+			backfillCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := reminders.BackfillAppleReminderCallbacks(backfillCtx)
+			cancel()
+			if err != nil {
+				logger.Warn("fresh Apple reminder enrollment unavailable")
+			}
+		}
 		if err := reminders.RecoverReminderDispatches(ctx); err != nil {
 			logger.Error("planning reminder recovery unavailable")
 			os.Exit(1)
 		}
 		recoveryWorkers.Go(func() { runPushWorker(emailCtx, reminders, pushSender, logger) })
 	}
+	playWorker, playWorkerErr := publicSubscriberBilling.PreparePlayReconciliation(ctx, func(health billing.PlayWorkerHealth) {
+		if health.Degraded {
+			logger.Warn("public Play reconciliation degraded", "stage", health.Stage, "outstanding", health.Outstanding)
+		} else {
+			logger.Info("public Play reconciliation recovered", "stage", health.Stage)
+		}
+	})
+	if playWorkerErr != nil {
+		logger.Error("public Play reconciliation is unavailable")
+	}
 	api := httpapi.New(s, service, httpapi.Config{
-		Newsletter: newsletterService, NewsletterSettings: newsletterSettings, NewsletterReady: func(ctx context.Context) bool {
+		NativeAppIngress:        nativeAppIngress,
+		PublicSubscriberBilling: publicSubscriberBilling,
+		Newsletter:              newsletterService, NewsletterSettings: newsletterSettings, NewsletterReady: func(ctx context.Context) bool {
 			return newsletterReady(newsletterSettings, !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil, mailService.Ready(ctx), proofKeys != nil && len(proofSettings.RateKey) == 32, newsletterFailed.Load())
 		},
 		NewsletterChecks: func(ctx context.Context) map[string]bool {
@@ -472,9 +540,43 @@ func main() {
 		EmailChange:     &auth.EmailChange{SignUp: signUp},
 		Recovery:        recovery,
 		FeedbackTo:      config.LoadFeedbackRecipient(),
-		PersonalFixture: personalFixture, PersonalEntitlements: personalReader, Reminders: reminders, Planning: planning, NativeBilling: nativeBilling,
+		PersonalFixture: personalFixture, PersonalEntitlements: personalReader, Reminders: reminders,
+		AppleReminderVerifier: appleReminderVerifier,
+		Planning:              planning, NativeBilling: nativeBilling,
 		PersonalRecipes: personalRecipes, PersonalPhotos: personalPhotos, RecipeImports: recipeImports,
 	}, logger)
+	closeNativeControl, err := startNativeIdentityControl(s, os.Getenv("MYCHEF_NATIVE_IDENTITY_CONTROL_SOCKET"), nativeAppIngress, logger)
+	if err != nil {
+		logger.Error("invalid native identity operator socket")
+		os.Exit(1)
+	}
+	defer closeNativeControl()
+	closePublicReviewer, err := startPublicReviewerIngress(ctx, api, publicReviewerIngress, logger)
+	if err != nil {
+		closeNativeControl()
+		logger.Error("public reviewer listener could not start")
+		os.Exit(1)
+	}
+	defer closePublicReviewer()
+	appleWorker, err := publicSubscriberBilling.PrepareAppleReconciliation(ctx, func(health billing.AppleWorkerHealth) {
+		if health.Degraded {
+			logger.Warn("public Apple reconciliation degraded", "stage", health.Stage, "outstanding", health.Outstanding)
+		} else {
+			logger.Info("public Apple reconciliation recovered", "stage", health.Stage)
+		}
+	})
+	if err != nil {
+		logger.Error("public Apple reconciliation is unavailable")
+	} else if appleWorker != nil {
+		recoveryWorkers.Go(func() { appleWorker.Run(emailCtx) })
+	}
+	if playWorker != nil {
+		recoveryWorkers.Go(func() { playWorker.Run(emailCtx) })
+	}
+	if checkout := publicSubscriberStores[billing.Play].PlayCheckout; publicSubscriberBilling != nil &&
+		checkout != nil && checkout.StatusCache != nil {
+		recoveryWorkers.Go(func() { checkout.StatusCache.Run(emailCtx) })
+	}
 	srv := &http.Server{Addr: cfg.Addr, Handler: api.Handler(webui.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -486,6 +588,7 @@ func main() {
 	}()
 	logger.Info("mychef starting", "address", cfg.Addr, "version", version)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		closeNativeControl()
 		logger.Error("server stopped", "error", err)
 		os.Exit(1)
 	}

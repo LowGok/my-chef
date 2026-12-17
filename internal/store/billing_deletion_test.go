@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,8 +12,17 @@ import (
 	"github.com/LowGok/my-chef/internal/billing"
 )
 
+func billingAccountDeletionFixture(t *testing.T) (*Store, *LifecycleJournal, AccountActor) {
+	t.Helper()
+	app, journal, actor := accountDeletionFixture(t)
+	if err := billing.Migrate(t.Context(), journal.store.SQL); err != nil {
+		t.Fatal(err)
+	}
+	return app, journal, actor
+}
+
 func TestBillingDeletionFencesLateProofAndScrubsOnlyTheDeletedOwner(t *testing.T) {
-	s, j, actor := accountDeletionFixture(t)
+	s, j, actor := billingAccountDeletionFixture(t)
 	ctx := t.Context()
 	inc := entitlementIdentity(t, s, actor.UserID)
 	other := entitlementIdentity(t, s, 2)
@@ -150,7 +160,7 @@ func TestBillingDeletionFencesLateProofAndScrubsOnlyTheDeletedOwner(t *testing.T
 }
 
 func TestBillingDeletionStorageFailureLeavesAccountUntouched(t *testing.T) {
-	s, j, actor := accountDeletionFixture(t)
+	s, j, actor := billingAccountDeletionFixture(t)
 	ctx := t.Context()
 	if _, err := j.store.SQL.ExecContext(ctx, `DROP TABLE billing_replay_markers`); err != nil {
 		t.Fatal(err)
@@ -169,7 +179,7 @@ func TestBillingDeletionStorageFailureLeavesAccountUntouched(t *testing.T) {
 }
 
 func TestBillingDeletionReceiptInCopyCannotFinalizeOriginalIntent(t *testing.T) {
-	s, j, actor := accountDeletionFixture(t)
+	s, j, actor := billingAccountDeletionFixture(t)
 	ctx := t.Context()
 	inc := entitlementIdentity(t, s, actor.UserID)
 	op := strings.Repeat("6", 32)
@@ -219,7 +229,7 @@ func TestBillingDeletionReceiptInCopyCannotFinalizeOriginalIntent(t *testing.T) 
 }
 
 func TestBillingDeletionRefusesExactBaselineReplayedInPlace(t *testing.T) {
-	s, j, actor := accountDeletionFixture(t)
+	s, j, actor := billingAccountDeletionFixture(t)
 	ctx := t.Context()
 	op := strings.Repeat("7", 32)
 	var baseline []byte
@@ -276,5 +286,78 @@ func TestBillingDeletionRefusesExactBaselineReplayedInPlace(t *testing.T) {
 	}
 	if err := paired.CheckServing(ctx); !errors.Is(err, ErrLifecycleUncertain) {
 		t.Fatal("service accepted restored state with unresolved deletion", err)
+	}
+}
+
+func TestBillingDeletionBaselineLeavesOtherRequestsAvailableAndHonorsCancellation(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		label := "complete"
+		if cancelled {
+			label = "cancel"
+		}
+		t.Run(label, func(t *testing.T) {
+			s, j, actor := billingAccountDeletionFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered, released := make(chan struct{}), make(chan struct{}, 1)
+			completed := make(chan error, 1)
+			const operation = "baba4ada4ada4ada4ada4ada4ada4ada"
+			go func() {
+				_, err := j.DeleteAccount(ctx, actor, operation, "DELETE", time.Now().UTC(), AccountDeletionOptions{
+					Fault: func(stage string) error {
+						if stage == "baseline" {
+							close(entered)
+							select {
+							case <-released:
+							case <-ctx.Done():
+							}
+						}
+						return nil
+					},
+				})
+				completed <- err
+			}()
+			select {
+			case <-entered:
+			case err := <-completed:
+				t.Fatalf("deletion did not reach the baseline: %v", err)
+			case <-time.After(4 * time.Second):
+				t.Fatal("deletion did not reach its baseline before the test deadline")
+			}
+			if !s.AccountWork.TryRLock() {
+				t.Fatal("baseline kept the shared account-work fence locked")
+			}
+			readCtx, stopReading := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			var available int
+			readErr := s.SQL.QueryRowContext(readCtx, "SELECT count(*) FROM users WHERE user_id!=?", actor.UserID).Scan(&available)
+			stopReading()
+			s.AccountWork.RUnlock()
+			if readErr != nil || available == 0 {
+				t.Fatalf("another account could not use SQLite during the read-only baseline: %d %v", available, readErr)
+			}
+			if cancelled {
+				cancel()
+			} else {
+				released <- struct{}{}
+			}
+			select {
+			case err := <-completed:
+				if cancelled && !errors.Is(err, ErrLifecycleUncertain) || !cancelled && err != nil {
+					t.Fatalf("unexpected deletion completion: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("deletion did not stop after the baseline was released")
+			}
+			var remaining, markers int
+			if err := s.SQL.QueryRowContext(t.Context(), "SELECT count(*) FROM users WHERE user_id=?", actor.UserID).Scan(&remaining); err != nil {
+				t.Fatal(err)
+			}
+			if err := j.store.SQL.QueryRowContext(t.Context(), "SELECT count(*) FROM lifecycle_deletions WHERE operation=? AND state='prepared'", operation).Scan(&markers); err != nil {
+				t.Fatal(err)
+			}
+			if (remaining == 1) != cancelled || markers != 0 {
+				t.Fatalf("deletion left an incorrect account or prepared marker: %d %d", remaining, markers)
+			}
+		})
 	}
 }

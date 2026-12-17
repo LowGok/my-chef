@@ -73,7 +73,7 @@ func TestPlaySandboxRequiresPrivateFixtureAndSeparateExpiringCredentials(t *test
 	if mode == nil || err != nil || mode.checkout || !mode.expires.Equal(expires) {
 		t.Fatal("isolated Sandbox defaults or deadlines are incorrect", err)
 	}
-	_, j := runtimeDatabase(t)
+	_, j := runtimePremiumDatabase(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	publisherChecks, pubsubChecks := make(chan bool, 1), make(chan bool, 1)

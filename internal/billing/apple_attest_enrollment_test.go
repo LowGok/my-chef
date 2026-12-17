@@ -238,6 +238,121 @@ func TestAppleAttestationEnrollmentAuthenticatesAppAndBuild(t *testing.T) {
 		t.Fatal("a restarted runtime reused an old Apple signature counter", err)
 	}
 
+	t.Run("same session must allow newly approved build enrollment", func(t *testing.T) {
+		current := changedPolicy
+		current.Journal = restarted
+		if _, err := current.EnrolledInstance(ctx, owner, family); !errors.Is(err, ErrPurchaseBinding) {
+			t.Fatal("Build 9 inherited Build 8 enrollment", err)
+		}
+		if _, err := registry.EnrolledInstance(ctx, owner, family); err != nil {
+			t.Fatal("Build 8 control enrollment was absent", err)
+		}
+		if _, err := current.BeginEnrollment(ctx, owner, other, now.Add(2*time.Minute)); err != nil {
+			t.Fatal("fresh session control could not obtain a Build 9 challenge", err)
+		}
+		challenge, err = current.BeginEnrollment(ctx, owner, family, now.Add(2*time.Minute))
+		if err != nil || challenge == [32]byte{} {
+			t.Fatalf("Build 9 could not start fresh enrollment in the retained session: %v", err)
+		}
+		if err := current.Enroll(ctx, owner, family, challenge, keyID, wire(fixtureAppleApp, "9", "appattest", 2, 0), liveNativeTestSession,
+			func() time.Time { return now.Add(2 * time.Minute) }); err == nil {
+			t.Fatal("Build 8 key ID moved into Build 9 scope")
+		}
+		appKey = newKey()
+		point, err = appKey.PublicKey.ECDH()
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextKey := sha256.Sum256(point.Bytes())
+		// wire computes the expected Apple leaf certificate and nonce from
+		// the fixture's current key ID and the exact still-unused challenge.
+		oldKey := keyID
+		keyID = nextKey
+		proof := wire(fixtureAppleApp, "9", "appattest", 2, 0)
+		if err := current.Enroll(ctx, owner, family, challenge, nextKey, proof, liveNativeTestSession,
+			func() time.Time { return now.Add(2 * time.Minute) }); err != nil {
+			t.Fatal("the current build could not enroll its fresh key", err)
+		}
+		if key, err := current.EnrolledInstance(ctx, owner, family); err != nil || key != nextKey {
+			t.Fatal("new approval did not select the new enrollment", err)
+		}
+		if key, err := registry.EnrolledInstance(ctx, owner, family); err != nil || key != oldKey {
+			t.Fatal("old approval lost its original enrollment", err)
+		}
+		if _, err := current.CancellationCredential(ctx, cancel); !errors.Is(err, ErrPurchaseBinding) {
+			t.Fatal("new scope acquired the previous checkout cancellation key", err)
+		}
+		if _, err := current.BeginEnrollment(ctx, owner, family, now.Add(2*time.Minute)); !errors.Is(err, ErrUnresolved) {
+			t.Fatal("second enrollment in the new scope was not refused", err)
+		}
+	})
+	t.Run("public enrollment uses the original bearer and checkout decision", func(t *testing.T) {
+		publicDB, _, _ := fixture(t)
+		runtime, err := StartRuntime(ctx, publicDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope := sha256.Sum256([]byte("disposable Apple-approved release"))
+		const app = "TEAM000000.dev.mychef.app"
+		public, err := NewPublicAppleCheckout(runtime, app, "3", 1, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Test the real verification operation under a disposable root.
+		public.registry.Verifier.Roots = roots
+		actor := PublicAppleActor{Owner: owner, Family: family, Access: sha256.Sum256([]byte("first bearer"))}
+		if _, err := public.BeginEnrollment(ctx, actor, now); !errors.Is(err, ErrUnresolved) {
+			t.Fatal("closed checkout issued an enrollment challenge", err)
+		}
+		if _, err := runtime.ChangePublicCheckout(ctx, 0, scope, true); err != nil {
+			t.Fatal(err)
+		}
+		before, err := public.EnrollmentContext(ctx, actor)
+		if err != nil || before.Registered || before.Slot == "" {
+			t.Fatal("fresh installation context was invalid", err)
+		}
+		challenge, err = public.BeginEnrollment(ctx, actor, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := wire(app, "3", "appattest", 4, 0)
+		otherAccess := actor
+		otherAccess.Access = sha256.Sum256([]byte("next bearer"))
+		if err := public.Enroll(ctx, otherAccess, challenge, keyID, proof, liveNativeTestSession, clock); !errors.Is(err, ErrUnresolved) {
+			t.Fatal("new bearer reused an enrollment challenge", err)
+		}
+		if err := public.Enroll(ctx, actor, challenge, keyID, proof, func(commit func() error) error {
+			if _, err := runtime.ChangePublicCheckout(ctx, 1, [32]byte{}, false); err != nil {
+				return err
+			}
+			return commit()
+		}, clock); !errors.Is(err, ErrUnresolved) {
+			t.Fatal("withdrawal before the enrollment write did not prevent registration", err)
+		}
+		if _, err := runtime.ChangePublicCheckout(ctx, 2, scope, true); err != nil {
+			t.Fatal(err)
+		}
+		public, err = NewPublicAppleCheckout(runtime, app, "3", 3, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		public.registry.Verifier.Roots = roots
+		if err := public.Enroll(ctx, actor, challenge, keyID, proof, liveNativeTestSession, clock); !errors.Is(err, ErrUnresolved) {
+			t.Fatal("reopened checkout accepted a prior revision's enrollment", err)
+		}
+		challenge, err = public.BeginEnrollment(ctx, otherAccess, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof = wire(app, "3", "appattest", 4, 0)
+		if err := public.Enroll(ctx, otherAccess, challenge, keyID, proof, liveNativeTestSession, clock); err != nil {
+			t.Fatal("current verified enrollment failed", err)
+		}
+		after, err := public.EnrollmentContext(ctx, actor)
+		if err != nil || !after.Registered || after.Slot != before.Slot {
+			t.Fatal("registered installation lost its slot after a checkout revision or bearer change", err)
+		}
+	})
 }
 
 func TestAppleAttestBuildMetadataRequiresExactSignedValues(t *testing.T) {

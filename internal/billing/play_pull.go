@@ -186,7 +186,7 @@ func (p *PlayPull) post(ctx context.Context, bearer, operation string, body, res
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := p.http.Do(req)
+	res, err := submitProviderRequest(p.http, req)
 	if err != nil {
 		return ErrStoreUnavailable
 	}

@@ -20,7 +20,7 @@ func accountDeletionFixture(t *testing.T) (*Store, *LifecycleJournal, AccountAct
 	if err := LinkAccountMail(s.DB, 1, 51); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SQL.ExecContext(t.Context(), `INSERT INTO sessions VALUES('other-session',2,9999999999);
+	if _, err := s.SQL.ExecContext(t.Context(), `INSERT INTO sessions(hash,user_id,expires_unix) VALUES('other-session',2,9999999999);
  INSERT INTO email_verification_proofs VALUES('verification',1,'verification-hash','address-tag',9999999999,NULL);
  INSERT INTO pending_email_changes(id,user_id,original_email,original_key,proposed_email,proposed_key,expires) VALUES('owned-change',1,'owner@example.test','owner@example.test','new@example.test','new@example.test',9999999999),('other-change',2,'other@example.test','other@example.test','owner@example.test','owner@example.test',9999999999);
  INSERT INTO email_change_proofs VALUES('owned-proof','owned-change','confirm',NULL),('other-proof','other-change','confirm',NULL);`); err != nil {

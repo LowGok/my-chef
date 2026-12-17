@@ -38,10 +38,45 @@ type AppleWorker struct {
 	report               func(AppleWorkerHealth)
 }
 
+// NewPublicAppleWorker uses the protected production runtime for discovery,
+// renewal polling and completion. Provider admission is independent of the
+// checkout gate so already-authorized purchases can finish after a stop.
+func NewPublicAppleWorker(ctx context.Context, provider *AppleProvider, j *Journal, offers []Offer,
+	withOwner func(context.Context, string, func() error) error, beginOwner func(context.Context, string) (func(), error),
+	admit func(context.Context) (func(), error), report func(AppleWorkerHealth)) (*AppleWorker, error) {
+	if admit == nil {
+		return nil, ErrStoreUnavailable
+	}
+	r, err := NewPublicAppleNoticeReconciler(ctx, j, provider, offers, withOwner, beginOwner)
+	if err != nil {
+		return nil, err
+	}
+	r.Now = provider.now
+	guard := func(run appleStageRun) appleStageRun {
+		return func(ctx context.Context) (ReconcileBatch, error) {
+			ctx = WithProviderSubmission(ctx, func(ctx context.Context) (func(), error) {
+				if err := j.CurrentRuntime(ctx); err != nil {
+					return nil, err
+				}
+				return admit(ctx)
+			})
+			if err := admitProviderProof(ctx); err != nil {
+				return ReconcileBatch{}, err
+			}
+			return run(ctx)
+		}
+	}
+	history := func(ctx context.Context) (ReconcileBatch, error) {
+		return ReconcileBatch{}, provider.SyncNotificationHistory(ctx, j)
+	}
+	return &AppleWorker{history: guard(history), poll: guard(r.PollKnown), drain: guard(r.RunBatch), report: report}, nil
+}
+
 // NewAppleWorker creates the service loop only from a configured store
 // adapter and a restore-safe lifecycle fence. Nil provider keeps it disabled.
 // The health callback must be safe to call from both worker lanes.
-func NewAppleWorker(provider *AppleProvider, j *Journal, offers []Offer, withOwner func(context.Context, string, func() error) error, report func(AppleWorkerHealth)) (*AppleWorker, error) {
+func NewAppleWorker(provider *AppleProvider, j *Journal, offers []Offer, withOwner func(context.Context, string, func() error) error,
+	beginFinishOwner func(context.Context, string) (func(), error), report func(AppleWorkerHealth)) (*AppleWorker, error) {
 	if provider == nil {
 		return nil, nil
 	}
@@ -50,6 +85,15 @@ func NewAppleWorker(provider *AppleProvider, j *Journal, offers []Offer, withOwn
 	}
 	r := AppleReconciler{Journal: j, Environment: provider.cfg.Environment, Provider: provider,
 		Offers: append([]Offer(nil), offers...), WithLiveOwner: withOwner}
+	if provider.cfg.BundleID == AppSandboxBundle {
+		if provider.cfg.Environment != Sandbox || beginFinishOwner == nil {
+			return nil, ErrStoreUnavailable
+		}
+		if err := CheckAppSandboxCompletionStorage(context.Background(), j.db, Apple); err != nil {
+			return nil, err
+		}
+		r.finishTransaction, r.beginFinishOwner = provider.finishSandboxTransaction, beginFinishOwner
+	}
 	return &AppleWorker{
 		history: func(ctx context.Context) (ReconcileBatch, error) {
 			return ReconcileBatch{}, provider.SyncNotificationHistory(ctx, j)

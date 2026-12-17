@@ -1,7 +1,20 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
+
+test("the disposable Android probe admits every literal native tap in its journeys", async () => {
+  const [journeys, probe] = await Promise.all([
+    readFile(resolve(import.meta.dir, "native-android-journeys.ts"), "utf8"),
+    readFile(resolve(import.meta.dir, "native-android/NativeJourneyProbe.java"), "utf8"),
+  ]);
+  const allowlist = probe.match(/if \(!Arrays\.asList\(([\s\S]*?)\)\.contains\(label\)\)/)?.[1];
+  const actions = [...journeys.matchAll(/\bactivate\("([^"]+)"\)/g)].map(([, label]) => label);
+  expect(allowlist).toBeDefined();
+  expect(actions.length).toBeGreaterThan(0);
+  const allowed = new Set([...(allowlist ?? "").matchAll(/"([^"]+)"/g)].map(([, label]) => label));
+  expect([...new Set(actions.filter((label) => !allowed.has(label)))]).toEqual([]);
+});
 
 test("Android boundary and credential encryption enforce the actual Java contract on JVM", async () => {
   const root = resolve(import.meta.dir, "..");
@@ -88,6 +101,28 @@ public class NativeContract {
   }
 }, 30_000);
 
+test("the native Shopping recovery move preserves both accounts across crashes", async () => {
+  const output = await mkdtemp(join(tmpdir(), "mychef-shopping-recovery-"));
+  const custody = resolve(
+    import.meta.dir,
+    "../mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/ShoppingRecovery.java",
+  );
+  const fixture = resolve(import.meta.dir, "native-android/ShoppingRecoveryContract.java");
+  try {
+    const compile = Bun.spawnSync([
+      "javac", "--release", "17", "-d", output, custody, fixture,
+    ]);
+    expect(compile.exitCode, compile.stderr.toString()).toBe(0);
+    const verify = Bun.spawnSync([
+      "java", "-cp", output, "com.gkldevelopment.mychef.preview.ShoppingRecoveryContract",
+    ]);
+    expect(verify.exitCode, verify.stderr.toString()).toBe(0);
+    expect(verify.stdout.toString()).toContain("Shopping transfer preserves separate accounts");
+  } finally {
+    await rm(output, { recursive: true, force: true });
+  }
+}, 30_000);
+
 test("native probe maps visible CSS controls into the focused WebView screen", async () => {
   const output = await mkdtemp(join(tmpdir(), "mychef-native-touch-"));
   try {
@@ -136,7 +171,7 @@ public class TouchPointContract {
 test("Android checkout quotes require one Belgian base-price phase at the approved total", async () => {
   const source = resolve(
     import.meta.dir,
-    "../mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview",
+    "../mobile/android/app/src/previewBilling/java/com/gkldevelopment/mychef/preview",
   );
   const output = await mkdtemp(join(tmpdir(), "mychef-play-terms-"));
   try {
@@ -184,5 +219,22 @@ public class PlayTermsContract {
     expect(run.exitCode).toBe(0);
   } finally {
     await rm(output, { force: true, recursive: true });
+  }
+});
+
+test("same-package FCM enrollment retires a prior token across update and rollback", async () => {
+  const output = await mkdtemp(join(tmpdir(), "mychef-fcm-lane-"));
+  const source = resolve(import.meta.dir,
+    "../mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/ReminderTokenTransition.java");
+  const fixture = resolve(import.meta.dir, "native-android/ReminderTokenTransitionContract.java");
+  try {
+    const queue = resolve(source, "../ReminderProviderWork.java");
+    const compile = Bun.spawnSync(["javac", "--release", "17", "-d", output, source, queue, fixture]);
+    expect(compile.exitCode, compile.stderr.toString()).toBe(0);
+    const run = Bun.spawnSync(["java", "-cp", output, "com.gkldevelopment.mychef.preview.ReminderTokenTransitionContract"]);
+    expect(run.exitCode, run.stderr.toString()).toBe(0);
+    expect(run.stdout.toString()).toContain("FCM transition and rollback checks passed");
+  } finally {
+    await rm(output, { recursive: true, force: true });
   }
 });

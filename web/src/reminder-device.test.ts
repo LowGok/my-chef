@@ -65,3 +65,51 @@ test("reminder taps accept opaque references only", () => {
     expect(parseReminderReference(wrong)).toBeNull();
   }
 });
+
+test("protected registration sends an empty native action and retries only after failure or a new callback", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true, value: { getItem: () => null },
+  });
+  const calls: Array<Pick<RequestInit, "method" | "body">> = [];
+  let generation: string | null = null;
+  let status = 503;
+  setReminderBridge({
+    reminderPermission: async () => ({ allowed: true }),
+    reminderRegistration: async () => ({ allowed: true, token: null, nativeGeneration: generation }),
+    stopReminderRegistration: async () => undefined,
+    openReminderSettings: async () => undefined,
+  });
+  setPlatformTransport({
+    native: true, forget: async () => undefined,
+    request: async (path, options) => {
+      expect(path).toBe("/api/v1/planning-reminders/installation");
+      calls.push({ method: options?.method, body: options?.body });
+      return new Response(null, { status });
+    },
+  });
+  try {
+    expect(await enableReminderDevice(true)).toBe(true);
+    expect(calls).toHaveLength(0);
+    generation = "00000000-0000-4000-8000-000000000001";
+    await expect(syncReminderDevice()).rejects.toThrow();
+    status = 204;
+    await syncReminderDevice();
+    await syncReminderDevice();
+    generation = "00000000-0000-4000-8000-000000000002";
+    await syncReminderDevice();
+    await disableReminderDevice();
+    expect(calls).toEqual([
+      { method: "PUT", body: undefined },
+      { method: "PUT", body: undefined },
+      { method: "PUT", body: undefined },
+      { method: "DELETE", body: undefined },
+    ]);
+  } finally {
+    await forgetReminderDevice();
+    setReminderBridge(null);
+    setPlatformTransport(null);
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+});

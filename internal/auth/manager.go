@@ -41,7 +41,7 @@ func (m *Manager) Load(ctx context.Context, token string) (store.Session, error)
 		return store.Session{}, ErrSession
 	}
 	var session store.Session
-	err := m.Store.DB.WithContext(ctx).Where(`hash = ? AND expires_unix > ?
+	err := browserPolicyScope(m.Store.DB.WithContext(ctx), ctx).Where(`hash = ? AND expires_unix > ?
 AND NOT EXISTS (SELECT 1 FROM native_accesses n WHERE n.hash=sessions.hash)
 AND NOT EXISTS (SELECT 1 FROM native_families f WHERE f.anchor_hash=sessions.hash)
 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.user_id=sessions.user_id AND u.isNewsletterOnly=1)`, Hash(token), time.Now().UTC().Unix()).First(&session).Error
@@ -64,11 +64,14 @@ func newSession(userID *int64, now time.Time) (string, store.Session, error) {
 }
 
 func rotateSession(tx *gorm.DB, session store.Session, old string, now int64) error {
+	if err := bindBrowserSession(tx, &session); err != nil {
+		return err
+	}
 	if err := requireAppUser(tx, session.UserID); err != nil {
 		return err
 	}
 	if len(old) == 64 {
-		if err := tx.Where("hash = ?", Hash(old)).Delete(&store.Session{}).Error; err != nil {
+		if err := browserPolicyScope(tx, tx.Statement.Context).Where("hash = ?", Hash(old)).Delete(&store.Session{}).Error; err != nil {
 			return err
 		}
 	}
@@ -93,7 +96,7 @@ func (m *Manager) Rotate(ctx context.Context, userID *int64, old string) (string
 	return token, nil
 }
 func (m *Manager) Revoke(ctx context.Context, token string) error {
-	return m.Store.DB.WithContext(ctx).Where("hash = ?", Hash(token)).Delete(&store.Session{}).Error
+	return browserPolicyScope(m.Store.DB.WithContext(ctx), ctx).Where("hash = ?", Hash(token)).Delete(&store.Session{}).Error
 }
 
 type Registration struct {
@@ -211,7 +214,7 @@ func (m *Manager) completeLogin(ctx context.Context, login verifiedLogin, old st
 		}
 		if withSession {
 			var previous store.Session
-			err = tx.Where("hash = ? AND expires_unix > ?", Hash(old), now.Unix()).Take(&previous).Error
+			err = browserPolicyScope(tx, ctx).Where("hash = ? AND expires_unix > ?", Hash(old), now.Unix()).Take(&previous).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrSession
 			}

@@ -43,6 +43,10 @@ func billingPrivacyKey(ctx context.Context, db reader) ([]byte, error) {
 // CheckStorage verifies the explicit external migration before billing can
 // start or an account can be deleted. It does not create billing tables.
 func CheckStorage(ctx context.Context, db *sql.DB) error {
+	return checkStorage(ctx, db)
+}
+
+func checkStorage(ctx context.Context, db reader) error {
 	if _, err := billingPrivacyKey(ctx, db); err != nil {
 		return err
 	}
@@ -74,6 +78,18 @@ func rejectedReplay(ctx context.Context, tx *sql.Tx, p VerifiedPeriod) (bool, er
 	return match, err
 }
 
+func retiredPlayToken(ctx context.Context, db reader, env Environment, digest string) (bool, error) {
+	key, err := billingPrivacyKey(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	defer clear(key)
+	var retired bool
+	err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM billing_replay_markers WHERE digest=?)`,
+		replayDigest(key, env, Play, "subscription", digest)).Scan(&retired)
+	return retired, err
+}
+
 // PurgeForDeletion runs in the external transaction that commits the app's
 // matching deletion marker. Only unlinkable purchase digests survive.
 func PurgeForDeletion(ctx context.Context, tx *sql.Tx, operation, incarnation string) error {
@@ -89,12 +105,22 @@ func PurgeForDeletion(ctx context.Context, tx *sql.Tx, operation, incarnation st
 	if err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT environment,store,'binding',binding FROM billing_attempts WHERE incarnation=?
- UNION ALL SELECT environment,store,'subscription',subscription FROM billing_subscriptions WHERE incarnation=?
+	rows, err := tx.QueryContext(ctx, `SELECT environment,store,'binding',binding FROM billing_attempts WHERE incarnation=@owner
+ UNION ALL SELECT environment,store,'subscription',subscription FROM billing_subscriptions WHERE incarnation=@owner
  UNION ALL SELECT p.environment,p.store,'transaction',p.proof FROM billing_periods p
- JOIN billing_subscriptions s USING(environment,store,subscription) WHERE s.incarnation=?
+ JOIN billing_subscriptions s USING(environment,store,subscription) WHERE s.incarnation=@owner
  UNION ALL SELECT n.environment,'apple','transaction',n.transaction_id FROM billing_apple_notices n
- JOIN billing_attempts a USING(binding) WHERE a.incarnation=?`, incarnation, incarnation, incarnation, incarnation)
+ JOIN billing_attempts a USING(binding) WHERE a.incarnation=@owner
+ UNION ALL SELECT n.environment,'play','subscription',n.token_digest FROM billing_play_notices n
+ JOIN billing_attempts a USING(binding) WHERE a.incarnation=@owner AND n.environment='production'
+ UNION ALL SELECT p.environment,'play','subscription',p.token_digest FROM billing_play_polls p
+ JOIN billing_attempts a USING(binding) WHERE a.incarnation=@owner AND p.environment='production'
+ UNION ALL SELECT a.environment,'play','subscription',p.token_digest FROM billing_play_signups p
+ JOIN billing_attempts a USING(binding) WHERE a.incarnation=@owner AND a.environment='production'
+ UNION ALL SELECT r.environment,'play','subscription',r.predecessor FROM billing_play_replacements r
+ JOIN billing_attempts a USING(binding) WHERE a.incarnation=@owner AND r.environment='production'
+ UNION ALL SELECT r.environment,'play','subscription',r.successor FROM billing_play_replacements r
+ JOIN billing_attempts a USING(binding) WHERE a.incarnation=@owner AND r.environment='production'`, sql.Named("owner", incarnation))
 	if err != nil {
 		return err
 	}
@@ -120,6 +146,35 @@ func PurgeForDeletion(ctx context.Context, tx *sql.Tx, operation, incarnation st
 			return err
 		}
 	}
+	for _, table := range []string{"billing_apple_sandbox_finishes", "billing_apple_public_finishes"} {
+		if err := purgeAppleFinishes(ctx, tx, incarnation, table); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"billing_play_installation_enrollments", "billing_play_installation_keys"} {
+		var exists bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)`,
+			table).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if exists {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE incarnation=?`, incarnation); err != nil {
+				return err
+			}
+		}
+	}
+	var publicPlayAck bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+ WHERE type='table' AND name='billing_play_public_ack_windows')`).Scan(&publicPlayAck); err != nil {
+		return err
+	}
+	if publicPlayAck {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM billing_play_public_ack_windows
+ WHERE binding IN (SELECT binding FROM billing_attempts WHERE incarnation=?)`, incarnation); err != nil {
+			return err
+		}
+	}
 	for _, query := range []string{
 		`DELETE FROM billing_play_signups WHERE binding IN (SELECT binding FROM billing_attempts WHERE incarnation=?)`,
 		`DELETE FROM billing_play_replacements WHERE binding IN (SELECT binding FROM billing_attempts WHERE incarnation=?)`,
@@ -142,4 +197,17 @@ func PurgeForDeletion(ctx context.Context, tx *sql.Tx, operation, incarnation st
 		}
 	}
 	return nil
+}
+
+func purgeAppleFinishes(ctx context.Context, tx *sql.Tx, owner, table string) error {
+	var exists bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+ WHERE type='table' AND name=?)`, table).Scan(&exists)
+	if err != nil || !exists {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE (environment,store,proof) IN (
+ SELECT p.environment,p.store,p.proof FROM billing_periods p JOIN billing_subscriptions s USING(environment,store,subscription)
+ WHERE s.incarnation=?)`, owner)
+	return err
 }

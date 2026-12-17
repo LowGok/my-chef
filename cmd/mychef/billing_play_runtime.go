@@ -149,7 +149,7 @@ func (mode *playBillingSandbox) start(ctx context.Context, journal *store.Lifecy
 	if err != nil {
 		return nil, nil, errPlaySandbox
 	}
-	service, err := billing.NewPlayService(pull, inbox, journal.WithLiveSandboxBillingOwner, report)
+	service, err := billing.NewPlayService(pull, inbox, journal.WithLiveSandboxBillingOwner, nil, report)
 	if err != nil {
 		return nil, nil, errPlaySandbox
 	}

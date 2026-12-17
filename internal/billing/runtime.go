@@ -16,33 +16,78 @@ CREATE TABLE IF NOT EXISTS billing_runtime_proofs(
 ) STRICT;
 `
 
+const advanceRuntimeSQL = `INSERT INTO billing_runtime(singleton,generation) VALUES(1,?)
+ ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation`
+
+// Remove old leases and make purchases due while keeping pending notice
+// references and their backoff.
+var resetRuntimeWorkSQL = []string{
+	`DELETE FROM billing_runtime_proofs`,
+	`DELETE FROM billing_cancel_challenges`,
+	`DELETE FROM billing_apple_enrollments`,
+	`DELETE FROM billing_public_apple_launch_challenges`,
+	`UPDATE billing_play_polls SET lease='',lease_ns=0,due_ns=0`,
+	`UPDATE billing_play_notices SET lease='',lease_ns=0 WHERE state='ready'`,
+	`UPDATE billing_apple_notices SET lease='',lease_ns=0 WHERE state='ready'`,
+	`UPDATE billing_apple_polls SET lease='',lease_ns=0,due_ns=0`,
+}
+
+func requireRuntimeRegistry(ctx context.Context, db reader) error {
+	primary, err := appleAttestedKeysPrimary(ctx, db)
+	if err != nil || primary != scopedAppleKeyPrimary {
+		return ErrStoreUnavailable
+	}
+	return nil
+}
+
+// CheckRuntimeStorage checks that the protected journal can start billing
+// without writing a runtime generation or changing pending work.
+func CheckRuntimeStorage(ctx context.Context, db *sql.DB) error {
+	return checkRuntimeStorage(ctx, db)
+}
+
+func checkRuntimeStorage(ctx context.Context, db interface {
+	reader
+	PrepareContext(context.Context, string) (*sql.Stmt, error)
+}) error {
+	if err := checkStorage(ctx, db); err != nil {
+		return err
+	}
+	if err := requireRuntimeRegistry(ctx, db); err != nil {
+		return err
+	}
+	// Compile the actual writes against the bound schema. Preparation
+	// checks the referenced columns and conflict targets without stepping
+	// any of the statements on the read-only restore connection.
+	for _, query := range append([]string{advanceRuntimeSQL, savePublicAppleLaunchChallengeSQL,
+		consumePublicAppleLaunchChallengeSQL, savePublicApplePermitSQL}, resetRuntimeWorkSQL...) {
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			return ErrStoreUnavailable
+		}
+		if err := stmt.Close(); err != nil {
+			return ErrStoreUnavailable
+		}
+	}
+	return nil
+}
+
 // StartRuntime is called under the app and protected journal locks. Its
 // generation is never copied into an app snapshot. Previously verified sale
 // records stay intact, but a new runtime requires a fresh provider lookup.
 func StartRuntime(ctx context.Context, db *sql.DB) (*Journal, error) {
-	if err := CheckStorage(ctx, db); err != nil {
-		return nil, err
-	}
 	generation, err := binding()
 	if err != nil {
 		return nil, err
 	}
 	err = transaction(ctx, db, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO billing_runtime(singleton,generation) VALUES(1,?)
- ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation`, generation); err != nil {
+		if err := checkRuntimeStorage(ctx, tx); err != nil {
 			return err
 		}
-		// Remove old leases and make the known purchases immediately due.
-		// Pending notices keep their references and backoff across restarts.
-		for _, query := range []string{
-			`DELETE FROM billing_runtime_proofs`,
-			`DELETE FROM billing_cancel_challenges`,
-			`DELETE FROM billing_apple_enrollments`,
-			`UPDATE billing_play_polls SET lease='',lease_ns=0,due_ns=0`,
-			`UPDATE billing_play_notices SET lease='',lease_ns=0 WHERE state='ready'`,
-			`UPDATE billing_apple_notices SET lease='',lease_ns=0 WHERE state='ready'`,
-			`UPDATE billing_apple_polls SET lease='',lease_ns=0,due_ns=0`,
-		} {
+		if _, err := tx.ExecContext(ctx, advanceRuntimeSQL, generation); err != nil {
+			return err
+		}
+		for _, query := range resetRuntimeWorkSQL {
 			if _, err := tx.ExecContext(ctx, query); err != nil {
 				return err
 			}

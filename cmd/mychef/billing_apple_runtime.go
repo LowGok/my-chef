@@ -162,7 +162,7 @@ func (mode *appleBillingSandbox) start(ctx context.Context, journal *store.Lifec
 		offers = append(offers, billing.Offer{Store: billing.Apple, Environment: billing.Sandbox,
 			App: applePreviewBundle, Product: id, Interval: interval})
 	}
-	worker, err := billing.NewAppleWorker(provider, protected, offers, journal.WithLiveSandboxBillingOwner, report)
+	worker, err := billing.NewAppleWorker(provider, protected, offers, journal.WithLiveSandboxBillingOwner, nil, report)
 	if err != nil {
 		return nil, nil, err
 	}

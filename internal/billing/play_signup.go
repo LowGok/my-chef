@@ -66,7 +66,11 @@ func (i *PlayInbox) reconcileSignup(ctx context.Context, p *playSignup, token, o
 }
 
 func (i *PlayInbox) retainSignup(ctx context.Context, p *playSignup, token, expectedOwner string, check journalWriteCheck) error {
-	if p == nil || p.offer.Store != Play || p.offer.Environment != i.env || !i.Offers(p.offer) ||
+	return i.retainScopedSignup(ctx, p, token, expectedOwner, check, false)
+}
+
+func (i *PlayInbox) retainScopedSignup(ctx context.Context, p *playSignup, token, expectedOwner string, check journalWriteCheck, publicNotice bool) error {
+	if p == nil || p.offer.Store != Play || p.offer.Environment != i.env ||
 		!accountUUID.MatchString(p.binding) || p.digest != playTokenDigest(token) {
 		return ErrPurchaseBinding
 	}
@@ -84,15 +88,27 @@ func (i *PlayInbox) retainSignup(ctx context.Context, p *playSignup, token, expe
 				return err
 			}
 		}
-		var owner, state string
-		if err := tx.QueryRowContext(ctx, `SELECT incarnation,state FROM billing_attempts
- WHERE binding=? AND environment=? AND store='play' AND interval=?`, p.binding, i.env, p.offer.Interval).Scan(&owner, &state); err != nil {
+		attempt := Attempt{Binding: p.binding, Store: Play, Environment: i.env, Interval: p.offer.Interval}
+		var owner, family, state string
+		if err := tx.QueryRowContext(ctx, `SELECT id,incarnation,family,state FROM billing_attempts
+ WHERE binding=? AND environment=? AND store='play' AND interval=?`, p.binding, i.env, p.offer.Interval).
+			Scan(&attempt.ID, &owner, &family, &state); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrPurchaseBinding
 			}
 			return err
 		}
 		if expectedOwner != "" && expectedOwner != owner {
+			return ErrPurchaseBinding
+		}
+		original, err := authorizedPublicOffer(ctx, tx, attempt, family)
+		if err != nil {
+			return err
+		}
+		if publicNotice && original.Product == "" {
+			return ErrPurchaseBinding
+		}
+		if original.Product != "" && original != p.offer || original.Product == "" && !i.Offers(p.offer) {
 			return ErrPurchaseBinding
 		}
 		if blocked, err := ownerFenced(ctx, tx, owner); err != nil {
@@ -147,7 +163,7 @@ func (i *PlayInbox) retainSignup(ctx context.Context, p *playSignup, token, expe
  WHERE attempt IN (SELECT id FROM billing_attempts WHERE binding=?)`, p.binding); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM billing_play_polls WHERE environment=? AND binding=?`, i.env, p.binding)
+		_, err = tx.ExecContext(ctx, `DELETE FROM billing_play_polls WHERE environment=? AND binding=?`, i.env, p.binding)
 		return err
 	})
 }

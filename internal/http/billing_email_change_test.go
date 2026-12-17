@@ -29,7 +29,7 @@ func TestVerifiedEmailChangeKeepsBillingOwnershipAcrossClients(t *testing.T) {
 	a.Config.EmailRateKey = bytes.Repeat([]byte{4}, 32)
 	a.Config.EmailChange = &auth.EmailChange{SignUp: &auth.SignUp{Store: a.Store, Keys: keys,
 		RateKey: a.Config.EmailRateKey, Origin: a.Config.Origin}}
-	journal, err := a.Config.Lifecycle.Billing(ctx)
+	journal, err := billingFixtureJournal(t, a)
 	if err != nil {
 		t.Fatal(err)
 	}

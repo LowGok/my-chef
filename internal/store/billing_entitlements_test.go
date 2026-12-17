@@ -15,6 +15,9 @@ func TestVerifiedNativePurchaseUsesExistingEntitlementReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = external.Close() })
+	if err := billing.Migrate(ctx, external.store.SQL); err != nil {
+		t.Fatal(err)
+	}
 	journal, err := external.Billing(ctx)
 	if err != nil {
 		t.Fatal(err)

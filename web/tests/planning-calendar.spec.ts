@@ -51,7 +51,7 @@ test("a confirmed household week controls Free browsing and the current-day high
     3,
   );
   await page.getByRole("button", { name: "Review menu" }).click();
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page.getByRole("button", { name: "Allow for this plan", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Open Lemon garden pasta" }),
   ).toHaveCount(3, { timeout: 15_000 });
@@ -78,7 +78,7 @@ test("a confirmed household week controls Free browsing and the current-day high
     .nth(1)
     .click();
   await expect(
-    page.getByRole("heading", { name: "Lemon garden pasta" }),
+    page.getByRole("heading", { name: "Lemon garden pasta", level: 2 }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Check for a correction" }).click();
   await expect(page.getByText(/no confirmed issue to correct/)).toBeVisible();
@@ -102,8 +102,13 @@ test("a confirmed household week controls Free browsing and the current-day high
         })
       ).ok(),
     ).toBe(true);
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   await setDislikes(["Leek"]);
   await page.getByRole("button", { name: "Check for a correction" }).click();
+  const allow = page.getByRole("button", { name: "Allow for this correction" });
+  await expect(allow).toBeEnabled();
+  expect((await history()).recipes).toEqual(beforeCorrection);
+  await allow.click();
   await expect(
     page.getByRole("button", { name: "Open Lemon garden pasta" }),
   ).toHaveCount(3);
@@ -124,7 +129,7 @@ test("a confirmed household week controls Free browsing and the current-day high
   );
   await page.getByRole("button", { name: "Review menu" }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page.getByRole("button", { name: "Allow for this plan", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Open Lemon garden pasta" }),
   ).toHaveCount(7, { timeout: 15_000 });

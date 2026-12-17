@@ -87,7 +87,7 @@ def main() -> None:
             assert {"cmd/mychef-import-worker/main.go", "internal/imports/worker.go",
                     "internal/imports/policy.go", "internal/imports/admission.go",
                     "migrations/016_recipe_imports.sql"}.issubset(paths), "required import worker inputs were excluded"
-            assert {"internal/auth/native.go", "internal/http/native.go",
+            assert {"cmd/mychef/native_identity_control.go", "internal/auth/native.go", "internal/http/native.go",
                     "internal/store/native_schema.go", "migrations/017_native_sessions.sql",
                     "web/src/native-platform.ts"}.issubset(paths), "required native API and web inputs were excluded"
             assert {"internal/store/entitlements.go", "internal/store/entitlement_fixture.go",
@@ -129,6 +129,28 @@ def main() -> None:
             }
             assert required_billing_inputs.issubset(paths), "billing runtime inputs were excluded"
             assert excluded_billing_fixtures.isdisjoint(paths), "simulated purchase code entered the release context"
+            required_planner_release_inputs = {
+                "cmd/mychef/public_reviewer_ingress.go",
+                "internal/auth/public_reviewer.go",
+                "internal/config/public_reviewer.go",
+                "internal/domain/planner_permission.go",
+                "internal/http/planner_permissions.go",
+                "internal/http/public_reviewer_challenges.go",
+                "internal/http/public_reviewer_control.go",
+                "internal/http/public_reviewer_core.go",
+                "internal/http/public_reviewer_edge.go",
+                "internal/http/public_reviewer_login.go",
+                "internal/http/public_reviewer_sessions.go",
+                "internal/menus/planner_permissions.go",
+                "internal/providers/planner_dispatch.go",
+                "internal/store/planner_permissions.go",
+                "internal/store/public_reviewer.go",
+                "migrations/032_planner_permissions.sql",
+                "web/src/PlannerPermission.tsx",
+                "web/src/planner-permission.ts",
+                "web/src/secure-uuid.ts",
+            }
+            assert required_planner_release_inputs.issubset(paths), "planner or public reviewer inputs were excluded"
             assert not any(p.startswith("docs/") for p in paths), "private planning documents entered the app container context"
             # Every production billing source must reach the build, without
             # widening the explicit allowlist to include simulator code.

@@ -47,7 +47,7 @@ func (p *AppleProvider) currentApplePeriod(ctx context.Context, lineage, account
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
-	res, err := p.http.Do(req)
+	res, err := submitProviderRequest(p.http, req)
 	if err != nil {
 		return ProviderProof{}, ErrStoreUnavailable
 	}
@@ -176,8 +176,12 @@ func (r AppleReconciler) PollKnown(ctx context.Context) (ReconcileBatch, error) 
 	if now == nil {
 		now = time.Now
 	}
+	scope := retentionFrom(ctx)
+	public := r.finishTransaction != nil && r.Environment == Production
 	for range appleBatchSize {
-		w, err := r.Journal.claimApplePoll(ctx, r.Environment, now())
+		w, err := claimWorkerState(ctx, scope, func() (applePoll, error) {
+			return r.Journal.claimApplePoll(ctx, r.Environment, now(), public)
+		})
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -185,27 +189,40 @@ func (r AppleReconciler) PollKnown(ctx context.Context) (ReconcileBatch, error) 
 			return batch, err
 		}
 		ok := r.refreshApplePoll(ctx, provider, w, now) == nil
-		if err := r.Journal.settleApplePoll(ctx, w, now(), ok); err != nil {
+		if err := scope.commit(ctx, func() error {
+			return r.Journal.settleApplePoll(ctx, w, now(), ok)
+		}); err != nil {
 			return batch, err
 		}
 		batch.Processed++
 	}
-	err := r.Journal.db.QueryRowContext(ctx, `SELECT count(*) FROM billing_apple_polls WHERE environment=? AND failures=?`,
+	countFailed := `SELECT count(*) FROM billing_apple_polls n WHERE environment=? AND failures=?`
+	if public {
+		countFailed += publicAppleAttempt
+	}
+	err := r.Journal.db.QueryRowContext(ctx, countFailed,
 		r.Environment, appleMaxTries).Scan(&batch.Failed)
 	return batch, err
 }
 
-func (j *Journal) claimApplePoll(ctx context.Context, env Environment, at time.Time) (applePoll, error) {
+func (j *Journal) claimApplePoll(ctx context.Context, env Environment, at time.Time, public bool) (applePoll, error) {
 	lease, err := binding()
 	if err != nil {
 		return applePoll{}, err
 	}
 	w := applePoll{Environment: env, Lease: lease}
+	owner := retentionFrom(ctx).owner
+	publicFilter := ""
+	if public {
+		publicFilter = publicAppleAttempt
+	}
 	err = j.db.QueryRowContext(ctx, `UPDATE billing_apple_polls SET lease=?,lease_ns=?
- WHERE environment=? AND binding=(SELECT binding FROM billing_apple_polls
- WHERE environment=? AND due_ns<=? AND lease_ns<=? ORDER BY due_ns,binding LIMIT 1)
+ WHERE environment=? AND binding=(SELECT n.binding FROM billing_apple_polls n
+ WHERE n.environment=? AND n.due_ns<=? AND n.lease_ns<=?`+publicFilter+`
+ AND (?='' OR EXISTS(SELECT 1 FROM billing_subscriptions s WHERE s.binding=n.binding AND s.incarnation=?))
+ ORDER BY n.due_ns,n.binding LIMIT 1)
  AND `+currentGenerationSQL+`=?
- RETURNING binding,failures`, lease, timeNS(at.Add(appleLease)), env, env, timeNS(at), timeNS(at), j.generation).Scan(&w.Binding, &w.Failures)
+ RETURNING binding,failures`, lease, timeNS(at.Add(appleLease)), env, env, timeNS(at), timeNS(at), owner, owner, j.generation).Scan(&w.Binding, &w.Failures)
 	return w, err
 }
 
@@ -215,8 +232,11 @@ func (j *Journal) settleApplePoll(ctx context.Context, w applePoll, at time.Time
 		failures = min(w.Failures+1, appleMaxTries)
 		delay = min(time.Minute<<w.Failures, applePollInterval)
 	}
+	owner := retentionFrom(ctx).owner
 	_, err := j.db.ExecContext(ctx, `UPDATE billing_apple_polls SET failures=?,due_ns=?,lease='',lease_ns=0
- WHERE environment=? AND binding=? AND lease=?`, failures, timeNS(at.Add(delay)), w.Environment, w.Binding, w.Lease)
+ WHERE environment=? AND binding=? AND lease=?
+ AND (?='' OR EXISTS(SELECT 1 FROM billing_subscriptions s WHERE s.binding=billing_apple_polls.binding AND s.incarnation=?))`,
+		failures, timeNS(at.Add(delay)), w.Environment, w.Binding, w.Lease, owner, owner)
 	return err
 }
 
@@ -230,7 +250,7 @@ func (r AppleReconciler) refreshApplePoll(ctx context.Context, provider appleSta
 		w.Environment, w.Binding).Scan(&owner, &lineage); err != nil {
 		return err
 	}
-	proof, err := provider.currentApplePeriod(ctx, lineage, w.Binding)
+	proof, err := provider.currentApplePeriod(r.bindPublicProofOwner(ctx, owner), lineage, w.Binding)
 	if err != nil {
 		return err
 	}
@@ -238,23 +258,20 @@ func (r AppleReconciler) refreshApplePoll(ctx context.Context, provider appleSta
 	if p.Store != Apple || p.Environment != w.Environment || p.Subscription != lineage || p.Binding != w.Binding {
 		return ErrPurchaseBinding
 	}
-	for _, offer := range r.Offers {
-		if !offer.matches(proof) {
-			continue
-		}
-		return r.WithLiveOwner(ctx, owner, func() error {
-			return r.Journal.fulfil(ctx, p, owner, true, func(ctx context.Context, tx *sql.Tx) error {
-				var current bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM billing_apple_polls
- WHERE environment=? AND binding=? AND lease=? AND lease_ns>?)`, w.Environment, w.Binding, w.Lease, timeNS(now())).Scan(&current); err != nil {
-					return err
-				}
-				if !current {
-					return ErrUnresolved
-				}
-				return nil
-			})
-		})
+	if _, err := r.Journal.recoveryOffer(ctx, proof, r.Offers); err != nil {
+		return err
 	}
-	return ErrPurchaseBinding
+	return r.WithLiveOwner(ctx, owner, func() error {
+		return r.Journal.fulfil(ctx, p, owner, true, &proof, func(ctx context.Context, tx *sql.Tx) error {
+			var current bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM billing_apple_polls
+ WHERE environment=? AND binding=? AND lease=? AND lease_ns>?)`, w.Environment, w.Binding, w.Lease, timeNS(now())).Scan(&current); err != nil {
+				return err
+			}
+			if !current {
+				return ErrUnresolved
+			}
+			return nil
+		})
+	})
 }

@@ -49,6 +49,9 @@ func (i *PlayInbox) retainReplacement(ctx context.Context, owner, token string, 
 	if err := i.journal.CurrentRuntime(ctx); err != nil {
 		return err
 	}
+	if err := admitProviderProof(ctx); err != nil {
+		return err
+	}
 	replacement, err := provider.VerifyReplacement(ctx, token)
 	if err != nil {
 		return err
@@ -128,6 +131,9 @@ func (i *PlayInbox) verifyLateReplacement(ctx context.Context, owner, token stri
 	store, ok := i.provider.(linkedPlayPeriodVerifier)
 	if !ok {
 		return nil, ErrPurchaseBinding
+	}
+	if err := admitProviderProof(ctx); err != nil {
+		return nil, err
 	}
 	proof, err := store.VerifyLinkedPeriod(ctx, token, r.Previous)
 	if errors.Is(err, ErrUnresolved) {
@@ -242,7 +248,7 @@ func (r PlayReconciler) refreshCarryover(ctx context.Context, token, owner, cano
 	if !ok {
 		return ErrStoreUnavailable
 	}
-	fresh, err := store.VerifyReplacement(ctx, token)
+	fresh, err := store.VerifyReplacement(r.bindPublicProofOwner(ctx, owner), token)
 	if err != nil {
 		return err
 	}

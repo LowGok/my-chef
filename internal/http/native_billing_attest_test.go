@@ -107,7 +107,7 @@ func TestNativeAppleCheckoutRequiresEnrollmentAndOriginalCancellationProof(t *te
 	if err := a.Store.DB.Exec("UPDATE users SET email_verified_at=? WHERE email=?", time.Now().Unix(), email).Error; err != nil {
 		t.Fatal(err)
 	}
-	journal, err := a.Config.Lifecycle.Billing(t.Context())
+	journal, err := billingFixtureJournal(t, a)
 	if err != nil {
 		t.Fatal(err)
 	}

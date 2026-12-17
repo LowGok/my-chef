@@ -8,7 +8,7 @@ COPY web/public/ ./public/
 COPY scripts/build-entry.ts /build/scripts/build-entry.ts
 RUN bun run build
 
-FROM golang:1.27.4-trixie@sha256:b54b2639de8c1bfe538ec5ffc45f29b1932235ac5f6d63c059853646677112d9 AS build
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS build
 WORKDIR /build
 ENV CGO_ENABLED=0
 COPY go.mod go.sum ./
@@ -26,7 +26,7 @@ RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/myche
     mkdir /runtime-worker && mkdir -m 0700 /runtime-worker/import-state /runtime-worker/import-policy && \
     mkdir -m 1770 /runtime-worker/import-channel
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:336e53e9941facdb69b755e6fd2c63f5400abd3b1ba47bb17ebafc2b1547cebd AS final
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6 AS final
 WORKDIR /app
 COPY --from=build --chown=65532:65532 /out/mychef /out/mychef-migrate /out/mychef-import-worker /app/
 COPY --from=build --chown=65532:65532 /runtime/ /

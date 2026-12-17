@@ -90,21 +90,32 @@ export async function choosePersonalDuration(
   });
 }
 
-export async function fillPersonalDraft(page: Page) {
+export async function fillPersonalDraft(
+  page: Page,
+  describeStep?: (label: string) => void,
+) {
   return privateAction(async () => {
+    describeStep?.("title");
     await page
       .getByLabel("Title", { exact: true })
       .fill("Private fixture supper");
+    describeStep?.("short description");
     await page
       .getByLabel("Short description", { exact: true })
       .fill("A quiet home-cooked meal.");
+    describeStep?.("preparation duration");
     await choosePersonalDuration(page, "Preparation time", 5);
+    describeStep?.("cooking duration");
     await choosePersonalDuration(page, "Cooking time", 10);
+    describeStep?.("ingredient");
     await page.getByLabel("Ingredient 1", { exact: true }).fill("Carrot");
+    describeStep?.("quantity");
     await page
       .getByLabel("Quantity 1", { exact: true })
       .fill("12345678901234567890.00000000001");
+    describeStep?.("unit");
     await page.getByLabel("Unit 1", { exact: true }).fill("g");
+    describeStep?.("method");
     await page
       .getByLabel("Step 1", { exact: true })
       .fill("Gently cook the synthetic vegetables.");

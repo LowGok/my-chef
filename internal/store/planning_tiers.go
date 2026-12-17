@@ -98,18 +98,26 @@ func (s *Store) PlanningStatus(ctx context.Context, user int64, policy *Planning
 	return status, err
 }
 
-func (s *Store) ConfirmPlanningZone(ctx context.Context, user int64, sessionHash, zone string, policy *PlanningPolicy) (PlanningStatus, error) {
+func (s *Store) ConfirmPlanningZone(ctx context.Context, actor PersonalActor, zone string, policy *PlanningPolicy) (PlanningStatus, error) {
 	if _, err := planningLocation(zone); err != nil {
 		return PlanningStatus{}, err
 	}
 	var status PlanningStatus
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var owner User
-		if err := tx.Where("EXISTS (SELECT 1 FROM sessions s WHERE s.user_id=users.user_id AND s.hash=? AND s.expires_unix>unixepoch())", sessionHash).
-			First(&owner, user).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
+		if _, scoped := ctx.Value(publicReviewerKey{}).(publicReviewerIdentity); scoped {
+			return ErrAccountAccess
+		}
+		if err := policyActorAuthority(tx, actor.UserID, actor); err != nil {
+			return err
+		}
+		if _, err := personalAuthority(tx, actor, time.Now()); err != nil {
+			if errors.Is(err, ErrPersonalSession) {
 				return ErrAccountAccess
 			}
+			return err
+		}
+		var owner User
+		if err := tx.First(&owner, actor.UserID).Error; err != nil {
 			return err
 		}
 		initial, err := json.Marshal(owner.Preferences())
@@ -120,7 +128,7 @@ func (s *Store) ConfirmPlanningZone(ctx context.Context, user int64, sessionHash
 			`json_set(CASE WHEN json_type(CASE WHEN json_valid(preferences_json) THEN preferences_json END)='object' THEN preferences_json ELSE ? END,'$.householdZone',?)`, string(initial), zone)).Error; err != nil {
 			return err
 		}
-		status, err = planningStatus(ctx, tx, user, policy)
+		status, err = planningStatus(ctx, tx, actor.UserID, policy)
 		return err
 	})
 	return status, err
@@ -135,6 +143,9 @@ type PlanningWindow struct {
 func (p *PlanningPolicy) Window(ctx context.Context, tx *gorm.DB, user int64) (PlanningWindow, error) {
 	if p == nil {
 		return PlanningWindow{}, nil
+	}
+	if _, scoped := ctx.Value(publicReviewerKey{}).(publicReviewerIdentity); scoped {
+		return PlanningWindow{}, publicReviewerAuthority(tx, user)
 	}
 	if p.HouseholdZone == nil {
 		return PlanningWindow{}, ErrPlanningTimezone
@@ -224,12 +235,14 @@ func firstPlanningTier(tiers []*PlanningPolicy) *PlanningPolicy {
 }
 
 func planningRead[T any](ctx context.Context, s *Store, user int64, policy []*PlanningPolicy, read func(*gorm.DB, PlanningWindow) (T, error)) (T, error) {
-	if len(policy) == 0 || policy[0] == nil {
+	selected := firstPlanningTier(policy)
+	_, scopedReviewer := ctx.Value(publicReviewerKey{}).(publicReviewerIdentity)
+	if selected == nil && !scopedReviewer {
 		return read(s.DB.WithContext(ctx), PlanningWindow{})
 	}
 	var result T
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		window, err := policy[0].Window(ctx, tx, user)
+		window, err := selected.Window(ctx, tx, user)
 		if err != nil {
 			return err
 		}

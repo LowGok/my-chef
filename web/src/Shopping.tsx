@@ -3,6 +3,7 @@ import type { Profile } from "./api";
 import { Alert, Icon } from "./components";
 import { addDays, dateLabel } from "./dates";
 import { orderShopping, type ShoppingOrder } from "./shopping-order";
+import { secureUUID } from "./secure-uuid";
 import { useShopping } from "./useShopping";
 
 export function Shopping({
@@ -48,7 +49,7 @@ export function Shopping({
       data = new FormData(form);
     void edit({
       kind: "extra",
-      id: crypto.randomUUID(),
+      id: secureUUID(),
       name: String(data.get("name")).trim(),
       quantity: String(data.get("quantity") ?? "").trim() || null,
       unit: String(data.get("unit") ?? "").trim(),

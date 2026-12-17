@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -177,6 +178,9 @@ func (p *PlayProvider) verify(ctx context.Context, token string, initial bool, p
 		!accountUUID.MatchString(sub.Account.Binding) || sub.OutOfApp != nil {
 		return ProviderProof{}, ErrPurchaseBinding
 	}
+	if err := observePlayDiscoveryBinding(ctx, sub.Account.Binding); err != nil {
+		return ProviderProof{}, err
+	}
 	if predecessor == "" && sub.Linked != "" {
 		return ProviderProof{}, ErrUnresolved
 	}
@@ -282,8 +286,11 @@ func (p *PlayProvider) get(ctx context.Context, path, bearer string, dest any) e
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Accept", "application/json")
-	res, err := p.http.Do(req)
+	res, err := submitProviderRequest(p.http, req)
 	if err != nil {
+		if errors.Is(err, ErrPurchaseBinding) {
+			return err
+		}
 		return ErrStoreUnavailable
 	}
 	defer func() { _ = res.Body.Close() }()

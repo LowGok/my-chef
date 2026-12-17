@@ -39,16 +39,24 @@ func (i *PlayInbox) Offers(offer Offer) bool {
 
 // ReconcileCheckout commits the encrypted polling reference with the grant.
 func (i *PlayInbox) ReconcileCheckout(ctx context.Context, owner string, attempt Attempt, offer Offer, token string, fence func(func() error) error) (CheckoutResult, error) {
-	if attempt.Store != Play || attempt.Environment != i.env || !validPlayToken(token) {
+	if attempt.Store != Play || attempt.Environment != i.env || !validPlayToken(token) ||
+		i.appSandbox && fence == nil {
 		return CheckoutResult{}, ErrPurchaseBinding
 	}
-	if !i.Offers(offer) {
+	original, err := i.journal.checkoutOffer(ctx, owner, attempt)
+	if err != nil {
+		return CheckoutResult{}, err
+	}
+	if original.Product != "" {
+		offer = original
+	} else if !i.Offers(offer) {
 		return CheckoutResult{}, ErrPurchaseBinding
 	}
-	result, err := i.journal.reconcileCheckoutWithHook(ctx, owner, attempt, offer, token, i.provider, fence, i.remember(token))
+	var completion playForegroundCompletion
+	result, err := i.journal.reconcileCheckoutWithHook(ctx, owner, attempt, offer, token, i.provider, fence, i.rememberForeground(token, &completion))
 	var pending *playSignup
 	if !errors.As(err, &pending) {
-		return result, err
+		return i.foregroundReply(result, completion), err
 	}
 	if pending.binding != attempt.Binding || pending.offer != offer {
 		return CheckoutResult{}, ErrPurchaseBinding
@@ -58,10 +66,11 @@ func (i *PlayInbox) ReconcileCheckout(ctx context.Context, owner string, attempt
 
 // Restore applies the same transaction rule to a recovered purchase.
 func (i *PlayInbox) Restore(ctx context.Context, owner string, token string, fence func(func() error) error) (CheckoutResult, error) {
-	if !validPlayToken(token) {
+	if !validPlayToken(token) || i.appSandbox && fence == nil {
 		return CheckoutResult{}, ErrPurchaseBinding
 	}
-	result, err := i.journal.restoreWithHooks(ctx, owner, Play, i.env, i.offers, token, i.provider, fence, nil, i.remember(token))
+	var completion playForegroundCompletion
+	result, err := i.journal.restoreWithHooks(ctx, owner, Play, i.env, i.offers, token, i.provider, fence, nil, i.rememberForeground(token, &completion))
 	var signup *playSignup
 	if errors.As(err, &signup) {
 		return i.reconcileSignup(ctx, signup, token, owner, fence)
@@ -74,7 +83,18 @@ func (i *PlayInbox) Restore(ctx context.Context, owner string, token string, fen
 			return CheckoutResult{}, stageErr
 		}
 	}
-	return result, err
+	return i.foregroundReply(result, completion), err
+}
+
+// RestoreWithPublicWorkerUnavailable retains legacy recovery. An exact public
+// attempt stays retryable without falling back to device acknowledgment.
+func (i *PlayInbox) RestoreWithPublicWorkerUnavailable(ctx context.Context, owner, token string, fence func(func() error) error) (CheckoutResult, error) {
+	if i == nil || !i.public || fence == nil {
+		return CheckoutResult{}, ErrStoreUnavailable
+	}
+	scoped := *i
+	scoped.completionMode = playWorkerUnavailable
+	return scoped.Restore(ctx, owner, token, fence)
 }
 
 func (i *PlayInbox) pollContext(binding, digest string) []byte {
@@ -145,14 +165,15 @@ func (i *PlayInbox) claimPoll(ctx context.Context, now time.Time) (playPoll, err
 		return playPoll{}, err
 	}
 	w := playPoll{lease: lease}
+	owner := retentionFrom(ctx).owner
 	err = i.journal.db.QueryRowContext(ctx, `UPDATE billing_play_polls SET lease=?,lease_ns=?
  WHERE environment=? AND binding=(SELECT p.binding FROM billing_play_polls p
  JOIN billing_attempts a ON a.binding=p.binding AND a.environment=p.environment AND a.store='play' AND a.state IN ('launched','fulfilled')
- WHERE p.environment=? AND p.due_ns<=? AND p.lease_ns<=?
+ WHERE p.environment=? AND p.due_ns<=? AND p.lease_ns<=? AND (?='' OR a.incarnation=?)`+i.publicAttempt()+`
  AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=a.incarnation AND d.state!='cancelled')
  ORDER BY p.due_ns,p.binding LIMIT 1)
  AND `+currentGenerationSQL+`=?
- RETURNING binding,token_digest,ciphertext,failures`, lease, timeNS(now.Add(playWorkLease)), i.env, i.env, timeNS(now), timeNS(now), i.journal.generation).
+ RETURNING binding,token_digest,ciphertext,failures`, lease, timeNS(now.Add(playWorkLease)), i.env, i.env, timeNS(now), timeNS(now), owner, owner, i.journal.generation).
 		Scan(&w.binding, &w.digest, &w.ciphertext, &w.failures)
 	return w, err
 }
@@ -163,9 +184,12 @@ func (i *PlayInbox) settlePoll(ctx context.Context, w playPoll, now time.Time, o
 		failures = min(w.failures+1, playMaxTries)
 		delay = min(time.Minute<<min(w.failures, playMaxTries), playPollInterval)
 	}
+	owner := retentionFrom(ctx).owner
 	_, err := i.journal.db.ExecContext(ctx, `UPDATE billing_play_polls SET failures=?,due_ns=?,lease='',lease_ns=0
- WHERE environment=? AND binding=? AND lease=? AND lease_ns>? AND `+currentGenerationSQL+`=?`,
-		failures, timeNS(now.Add(delay)), i.env, w.binding, w.lease, timeNS(now), i.journal.generation)
+ WHERE environment=? AND binding=? AND lease=? AND lease_ns>?
+ AND (?='' OR EXISTS(SELECT 1 FROM billing_attempts a WHERE a.binding=billing_play_polls.binding AND a.incarnation=?))
+ AND `+currentGenerationSQL+`=?`,
+		failures, timeNS(now.Add(delay)), i.env, w.binding, w.lease, timeNS(now), owner, owner, i.journal.generation)
 	return err
 }
 
@@ -183,8 +207,11 @@ func (r PlayReconciler) PollKnown(ctx context.Context) (ReconcileBatch, error) {
 	if now == nil {
 		now = time.Now
 	}
+	scope := retentionFrom(ctx)
 	for range playWorkBatch {
-		work, err := i.claimPoll(ctx, now())
+		work, err := claimWorkerState(ctx, scope, func() (playPoll, error) {
+			return i.claimPoll(ctx, now())
+		})
 		if errors.Is(err, sql.ErrNoRows) {
 			break
 		}
@@ -192,12 +219,15 @@ func (r PlayReconciler) PollKnown(ctx context.Context) (ReconcileBatch, error) {
 			return batch, err
 		}
 		ok := r.refreshKnown(ctx, work, now) == nil
-		if err := i.settlePoll(ctx, work, now(), ok); err != nil {
+		if err := scope.commit(ctx, func() error {
+			return i.settlePoll(ctx, work, now(), ok)
+		}); err != nil {
 			return batch, err
 		}
 		batch.Processed++
 	}
-	err := i.journal.db.QueryRowContext(ctx, `SELECT count(*) FROM billing_play_polls WHERE environment=? AND failures=?`,
+	err := i.journal.db.QueryRowContext(ctx, `SELECT count(*) FROM billing_play_polls polls JOIN billing_attempts a USING(binding)
+ WHERE polls.environment=? AND polls.failures=?`+i.publicAttempt(),
 		i.env, playMaxTries).Scan(&batch.Failed)
 	return batch, err
 }
@@ -242,23 +272,17 @@ func (r PlayReconciler) refreshKnown(parent context.Context, w playPoll, now fun
 	if err := i.pollLease(ctx, i.journal.db, w, owner, now()); err != nil {
 		return err
 	}
+	if expected := retentionFrom(ctx).owner; expected != "" && owner != expected {
+		return ErrPurchaseBinding
+	}
 	token, err := i.openPoll(w)
 	if err != nil {
 		return err
 	}
 	acknowledge := func() error {
-		if err := r.WithLiveOwner(ctx, owner, func() error {
-			return i.pollLease(ctx, i.journal.db, w, owner, now())
-		}); err != nil {
-			return err
-		}
-		if predecessor != "" {
-			if r.AcknowledgeReplacement == nil {
-				return ErrStoreUnavailable
-			}
-			return r.AcknowledgeReplacement(ctx, token, w.binding, predecessor)
-		}
-		return r.Acknowledge(ctx, token, w.binding)
+		return r.acknowledgeWithLease(ctx, owner, token, w.binding, predecessor, now, func(ctx context.Context, db reader, at time.Time) error {
+			return i.pollLease(ctx, db, w, owner, at)
+		})
 	}
 	effective := time.Unix(0, boundary)
 	if predecessor != "" && now().Before(effective) {
@@ -271,13 +295,13 @@ func (r PlayReconciler) refreshKnown(parent context.Context, w playPoll, now fun
 	}
 	var proof ProviderProof
 	if predecessor == "" {
-		proof, err = i.provider.VerifyExisting(ctx, token)
+		proof, err = requestProviderProof(r.bindPublicProofOwner(ctx, owner), token, i.provider.VerifyExisting)
 	} else {
 		store, ok := i.provider.(linkedPlayPeriodVerifier)
 		if !ok {
 			return ErrStoreUnavailable
 		}
-		proof, err = store.VerifyLinkedPeriod(ctx, token, predecessor)
+		proof, err = store.VerifyLinkedPeriod(r.bindPublicProofOwner(ctx, owner), token, predecessor)
 	}
 	if err != nil {
 		return err
@@ -287,22 +311,19 @@ func (r PlayReconciler) refreshKnown(parent context.Context, w playPoll, now fun
 		predecessor != "" && (p.Interval != expectedInterval || p.StartsAt.Before(effective)) {
 		return ErrPurchaseBinding
 	}
-	for _, offer := range i.offers {
-		if !offer.matches(proof) {
-			continue
-		}
-		p.Subscription = canonical
-		err := r.WithLiveOwner(ctx, owner, func() error {
-			return i.journal.fulfil(ctx, p, owner, true, func(ctx context.Context, tx *sql.Tx) error {
-				return i.pollLease(ctx, tx, w, owner, now())
-			})
-		})
-		if err != nil || p.Revoked || !p.PaidThrough.After(now()) {
-			return err
-		}
-		return acknowledge()
+	if _, err := i.journal.recoveryOffer(ctx, proof, i.offers); err != nil {
+		return err
 	}
-	return ErrPurchaseBinding
+	p.Subscription = canonical
+	err = r.WithLiveOwner(ctx, owner, func() error {
+		return i.journal.fulfil(ctx, p, owner, true, &proof, func(ctx context.Context, tx *sql.Tx) error {
+			return i.pollLease(ctx, tx, w, owner, now())
+		})
+	})
+	if err != nil || p.Revoked || !p.PaidThrough.After(now()) {
+		return err
+	}
+	return acknowledge()
 }
 
 func (r PlayReconciler) refreshSignup(ctx context.Context, w playPoll, owner string, interval Interval, now func() time.Time) error {
@@ -314,15 +335,12 @@ func (r PlayReconciler) refreshSignup(ctx context.Context, w playPoll, owner str
 	if err != nil {
 		return err
 	}
-	proof, err := i.provider.Verify(ctx, token)
+	proof, err := requestProviderProof(r.bindPublicProofOwner(ctx, owner), token, i.provider.Verify)
 	check := func(ctx context.Context, tx *sql.Tx) error { return i.pollLease(ctx, tx, w, owner, now()) }
 	var p *playSignup
 	if errors.As(err, &p) {
-		if p.binding != w.binding || p.digest != w.digest || p.offer.Interval != interval || !i.Offers(p.offer) {
+		if p.binding != w.binding || p.digest != w.digest || p.offer.Interval != interval {
 			return ErrPurchaseBinding
-		}
-		if !p.cancelled {
-			return nil // A still-pending result refreshes the normal retry schedule.
 		}
 		return r.WithLiveOwner(ctx, owner, func() error { return i.retainSignup(ctx, p, token, owner, check) })
 	}
@@ -333,21 +351,19 @@ func (r PlayReconciler) refreshSignup(ctx context.Context, w playPoll, owner str
 	if proof.Period.Subscription != w.digest {
 		return ErrPurchaseBinding
 	}
-	for _, offer := range i.offers {
-		if !offer.admits(attempt, proof) {
-			continue
-		}
-		if err := r.WithLiveOwner(ctx, owner, func() error {
-			return i.journal.fulfil(ctx, proof.Period, owner, false, check)
-		}); err != nil {
-			return err
-		}
-		if err := r.WithLiveOwner(ctx, owner, func() error {
-			return i.pollLease(ctx, i.journal.db, w, owner, now())
-		}); err != nil {
-			return err
-		}
-		return r.Acknowledge(ctx, token, w.binding)
+	offer, err := i.journal.recoveryOffer(ctx, proof, i.offers)
+	if err != nil {
+		return err
 	}
-	return ErrPurchaseBinding
+	if !offer.admits(attempt, proof) {
+		return ErrPurchaseBinding
+	}
+	if err := r.WithLiveOwner(ctx, owner, func() error {
+		return i.journal.fulfil(ctx, proof.Period, owner, false, &proof, check)
+	}); err != nil {
+		return err
+	}
+	return r.acknowledgeWithLease(ctx, owner, token, w.binding, "", now, func(ctx context.Context, db reader, at time.Time) error {
+		return i.pollLease(ctx, db, w, owner, at)
+	})
 }

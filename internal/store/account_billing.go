@@ -14,6 +14,13 @@ func (j *LifecycleJournal) BillingDeletionStores(ctx context.Context, user int64
 	if err := j.CheckAvailable(ctx); err != nil {
 		return nil, err
 	}
+	hasBilling, err := hasBillingStorage(ctx, j.store.SQL)
+	if err != nil {
+		return nil, err
+	}
+	if !hasBilling {
+		return []billing.Store{}, nil
+	}
 	var inc string
 	if err := j.app.SQL.QueryRowContext(ctx, `SELECT incarnation FROM account_incarnations WHERE user_id=?`, user).Scan(&inc); err != nil {
 		return nil, ErrAccountAccess

@@ -15,6 +15,7 @@ import (
 
 	"github.com/LowGok/my-chef/internal/auth"
 	"github.com/LowGok/my-chef/internal/billing"
+	"github.com/LowGok/my-chef/internal/store"
 )
 
 type billingVerifier func(context.Context, string) (billing.ProviderProof, error)
@@ -27,6 +28,15 @@ func (verify billingVerifier) VerifyExisting(ctx context.Context, receipt string
 	return verify(ctx, receipt)
 }
 
+func billingFixtureJournal(t *testing.T, a *API) (*billing.Journal, error) {
+	t.Helper()
+	ctx := t.Context()
+	if err := store.MigratePremiumJournal(ctx, a.Store.Path, a.Config.Lifecycle.Path); err != nil {
+		return nil, err
+	}
+	return a.Config.Lifecycle.Billing(ctx)
+}
+
 func TestNativeBillingCheckoutUsesVerifiedSessionPlatformAndFamily(t *testing.T) {
 	a, _, _, _ := lifecycleHTTPFixture(t)
 	h := a.Handler(nil)
@@ -36,7 +46,7 @@ func TestNativeBillingCheckoutUsesVerifiedSessionPlatformAndFamily(t *testing.T)
 	if w := callNative(h, "POST", start, `{"interval":"monthly"}`, signed.AccessToken); w.Code != 404 {
 		t.Fatalf("billing not configured: got %d", w.Code)
 	}
-	journal, err := a.Config.Lifecycle.Billing(t.Context())
+	journal, err := billingFixtureJournal(t, a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +203,7 @@ func TestNativeBillingRechecksAuthorityAfterProviderReturns(t *testing.T) {
 	if err := a.Store.DB.Exec("UPDATE users SET email_verified_at=? WHERE email=?", now.Unix(), "native-http@example.test").Error; err != nil {
 		t.Fatal(err)
 	}
-	journal, err := a.Config.Lifecycle.Billing(t.Context())
+	journal, err := billingFixtureJournal(t, a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +262,7 @@ func TestNativeBillingSandboxExpiresDuringVerificationAndRestore(t *testing.T) {
 			if err := a.Store.DB.Exec("UPDATE users SET email_verified_at=? WHERE email=?", now.Unix(), email).Error; err != nil {
 				t.Fatal(err)
 			}
-			journal, err := a.Config.Lifecycle.Billing(t.Context())
+			journal, err := billingFixtureJournal(t, a)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -308,7 +318,7 @@ func TestNativeBillingAndroidRequiresProtectedPollRegistration(t *testing.T) {
 	}
 	anon := nativeReply(t, callNative(h, "POST", "/session", `{"platform":"android"}`, ""), 201)
 	signed := nativeReply(t, callNative(h, "POST", "/login", `{"email":"native-http@example.test","password":"Garden native 2026!"}`, anon.AccessToken), 200)
-	journal, err := a.Config.Lifecycle.Billing(t.Context())
+	journal, err := billingFixtureJournal(t, a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +388,7 @@ func TestNativeBillingAndroidRequiresProtectedPollRegistration(t *testing.T) {
 
 func TestNativeBillingSandboxLimitsRoutesToSyntheticAccounts(t *testing.T) {
 	a, _, _, _ := lifecycleHTTPFixture(t)
-	journal, err := a.Config.Lifecycle.Billing(t.Context())
+	journal, err := billingFixtureJournal(t, a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +445,7 @@ func TestNativeBillingRetainsSellingStoreAfterExpiryWithCheckoutOff(t *testing.T
 		"native-http@example.test").Scan(&owner); err != nil {
 		t.Fatal(err)
 	}
-	journal, err := a.Config.Lifecycle.Billing(ctx)
+	journal, err := billingFixtureJournal(t, a)
 	if err != nil {
 		t.Fatal(err)
 	}

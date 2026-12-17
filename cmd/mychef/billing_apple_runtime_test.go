@@ -68,7 +68,7 @@ func TestAppleSandboxRequiresPrivatePreviewAndAnOwnedCredential(t *testing.T) {
 		t.Fatal("private sandbox metadata was not read without contacting the provider", err)
 	}
 	t.Run("read only worker", func(t *testing.T) {
-		_, journal := runtimeDatabase(t)
+		_, journal := runtimePremiumDatabase(t)
 		child, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		type request struct {
@@ -131,7 +131,7 @@ func TestAppleSandboxRequiresPrivatePreviewAndAnOwnedCredential(t *testing.T) {
 	if err != nil || checkoutMode == nil {
 		t.Fatal("explicit sandbox checkout could not be prepared", err)
 	}
-	_, checkoutJournal := runtimeDatabase(t)
+	_, checkoutJournal := runtimePremiumDatabase(t)
 	native, _, err := checkoutMode.start(t.Context(), checkoutJournal, nil, nil)
 	if err != nil || native == nil || !native.CheckoutEnabled || native.PlayCheckoutEnabled || !native.RequireAppleAttestation ||
 		native.Environment != billing.Sandbox || !native.SyntheticAccountsOnly || native.AppleAttestation == nil ||

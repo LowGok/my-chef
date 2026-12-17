@@ -9,21 +9,23 @@ import (
 )
 
 type SignUpJob struct {
-	ID        string `gorm:"primaryKey"`
-	Requested int64
-	Expires   int64
-	Draft     string
+	PublicBrowserRevision *int64
+	ID                    string `gorm:"primaryKey"`
+	Requested             int64
+	Expires               int64
+	Draft                 string
 }
 
 func (SignUpJob) TableName() string { return "signup_requests" }
 
 type SignUpProof struct {
-	ID         string `gorm:"primaryKey"`
-	Hash       string
-	AddressTag string
-	Expires    int64
-	Consumed   *int64
-	Draft      string
+	PublicBrowserRevision *int64
+	ID                    string `gorm:"primaryKey"`
+	Hash                  string
+	AddressTag            string
+	Expires               int64
+	Consumed              *int64
+	Draft                 string
 }
 
 func (SignUpProof) TableName() string { return "signup_proofs" }

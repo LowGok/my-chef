@@ -12,6 +12,7 @@ import {
   message,
   personalApi,
   type MenuInput,
+  type PlannerAllow,
   type Profile,
   type RecipePage,
 } from "./api";
@@ -22,16 +23,19 @@ import { menuInputError, validDate } from "./validation";
 import type { FavoriteWeek } from "./Favorites";
 import { effortLevels } from "./effort";
 import type { PlanningCalendar } from "./PlanningZone";
+import { PlannerPermission } from "./PlannerPermission";
 
 export function Planner({
-  onSubmit,
+  onAllow,
+  onDecline,
   onCancel,
   preferences,
   initialInput,
   calendar,
   week,
 }: {
-  onSubmit: (input: MenuInput) => void;
+  onAllow: (handle: string, value: PlannerAllow) => void;
+  onDecline: (input: MenuInput) => void;
   onCancel: () => void;
   preferences: Profile["preferences"];
   initialInput?: MenuInput | null;
@@ -444,19 +448,12 @@ export function Planner({
               </dd>
             </div>
           </dl>
-          <p className="review-included">
-            <Icon name="leaf" />
-            Your saved preferences are included.
-          </p>
-          <div className="button-row review-actions">
-            <button className="button secondary" onClick={() => setInput(null)}>
-              Edit request
-            </button>
-            <button className="button primary" onClick={() => onSubmit(input)}>
-              Plan my week
-              <Icon name="arrow" />
-            </button>
-          </div>
+          <PlannerPermission
+            input={input}
+            onEdit={() => setInput(null)}
+            onAllow={onAllow}
+            onDecline={() => onDecline(input)}
+          />
         </>
       ) : (
         <form onSubmit={review}>

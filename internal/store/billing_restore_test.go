@@ -35,7 +35,7 @@ func (v delayedRestoreVerifier) VerifyExisting(ctx context.Context, _ string) (b
 }
 
 func TestRestoredBillingRequiresFreshProofForTheOriginalIncarnation(t *testing.T) {
-	s, j, actor := accountDeletionFixture(t)
+	s, j, actor := billingAccountDeletionFixture(t)
 	ctx := t.Context()
 	now := time.Now().UTC()
 	inc := entitlementIdentity(t, s, actor.UserID)
@@ -86,8 +86,11 @@ func TestRestoredBillingRequiresFreshProofForTheOriginalIncarnation(t *testing.T
 	close(delayed.release)
 	select {
 	case err := <-answer:
-		if !errors.Is(err, billing.ErrUnresolved) {
+		if !errors.Is(err, billing.ErrUnresolved) && !errors.Is(err, billing.ErrPurchaseBinding) {
 			t.Fatal("a genuinely in-flight provider response committed after restore", err)
+		}
+		if err := before.CurrentRuntime(ctx); !errors.Is(err, billing.ErrUnresolved) {
+			t.Fatal("restore did not retire the earlier runtime", err)
 		}
 	case <-lookupCtx.Done():
 		t.Fatal("in-flight verifier did not finish")
@@ -186,7 +189,7 @@ func TestRestoredBillingRequiresFreshProofForTheOriginalIncarnation(t *testing.T
 }
 
 func TestRestoredBillingKeepsPurchaseWhenSnapshotPredatesItsAccount(t *testing.T) {
-	s, j, _ := accountDeletionFixture(t)
+	s, j, _ := billingAccountDeletionFixture(t)
 	ctx := t.Context()
 	now := time.Now().UTC()
 	backup := filepath.Join(t.TempDir(), "before-account.db")

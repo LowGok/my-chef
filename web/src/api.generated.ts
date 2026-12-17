@@ -4,6 +4,32 @@ export type ClientOptions = {
     baseUrl: `${string}://${string}` | (string & {});
 };
 
+export type PublicReviewerChallenge = {
+    proof: string;
+    expiresAt: string;
+};
+
+export type PublicReviewerCredentials = {
+    email: string;
+    password: string;
+};
+
+export type PublicReviewerState = {
+    reviewer: true;
+};
+
+export type PublicReviewerBrowserSession = {
+    reviewer: true;
+    expiresAt: string;
+    csrfToken: string;
+};
+
+export type PublicReviewerNativeSession = {
+    reviewer: true;
+    expiresAt: string;
+    token: string;
+};
+
 /**
  * Only for a new imported recipe. Confirmation binds the exact reviewed draft and normalized editor content. It cannot accompany an update or sourceRecipeId. No client-supplied source URL, vault or provider settings are accepted.
  */
@@ -206,6 +232,52 @@ export type PasswordChange = {
      * Use 10 to 128 Unicode code points after NFC normalization and no more than 512 UTF-8 bytes before and after normalization.
      */
     newPassword: string;
+};
+
+export type PlannerIntent = unknown & {
+    input?: MenuInput;
+    includeImages?: boolean;
+    /**
+     * An existing meal to correct. The server verifies the owner and derives the disclosed input. Use this instead of input.
+     */
+    correctionMealId?: string;
+};
+
+export type PlannerAllow = unknown & {
+    input?: MenuInput;
+    includeImages?: boolean;
+    noticeRevision: string;
+    /**
+     * An existing meal to correct. The server verifies the owner and derives the disclosed input. Use this instead of input.
+     */
+    correctionMealId?: string;
+};
+
+export type PlannerSharedFields = {
+    dates: Array<string>;
+    adults: number;
+    children: number;
+    maxMinutes: number;
+    budget: string;
+    region: string;
+    creativity: number;
+    currentDate: string;
+    preferences: Preferences;
+};
+
+export type PlannerNotice = {
+    state: 'prepared';
+    noticeRevision: string;
+    deadline: string;
+    fields: PlannerSharedFields;
+    recipients: Array<string>;
+    stages: Array<string>;
+};
+
+export type PlannerRequestStatus = {
+    state: 'prepared' | 'admitted' | 'cancelled' | 'expired' | 'completed' | 'interrupted';
+    deadline?: string;
+    operation?: Generation;
 };
 
 export type MenuInput = {
@@ -805,6 +877,311 @@ export type EmailVerificationResendWritable = {
 };
 
 export type EmailFlowCsrf = string;
+
+export type ReadPublicReviewerNativeProfileData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/native/app/v1/reviewer/profile';
+};
+
+export type ReadPublicReviewerNativeProfileErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+};
+
+export type ReadPublicReviewerNativeProfileResponses = {
+    /**
+     * Current approved synthetic account profile.
+     */
+    200: Profile;
+};
+
+export type ReadPublicReviewerNativeProfileResponse = ReadPublicReviewerNativeProfileResponses[keyof ReadPublicReviewerNativeProfileResponses];
+
+export type LogoutPublicReviewerNativeData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/native/app/v1/reviewer/logout';
+};
+
+export type LogoutPublicReviewerNativeErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+};
+
+export type LogoutPublicReviewerNativeResponses = {
+    /**
+     * The presented native reviewer session is revoked.
+     */
+    204: void;
+};
+
+export type LogoutPublicReviewerNativeResponse = LogoutPublicReviewerNativeResponses[keyof LogoutPublicReviewerNativeResponses];
+
+export type LogoutPublicReviewerBrowserData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/reviewer/logout';
+};
+
+export type LogoutPublicReviewerBrowserErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+};
+
+export type LogoutPublicReviewerBrowserResponses = {
+    /**
+     * The presented browser reviewer session is revoked.
+     */
+    204: void;
+};
+
+export type LogoutPublicReviewerBrowserResponse = LogoutPublicReviewerBrowserResponses[keyof LogoutPublicReviewerBrowserResponses];
+
+export type IssuePublicReviewerBrowserChallengeData = {
+    body?: never;
+    headers: {
+        Origin: 'https://mychef.dev';
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/reviewer/challenge';
+};
+
+export type IssuePublicReviewerBrowserChallengeErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+    /**
+     * The short-lived reviewer flow cannot be issued.
+     */
+    503: unknown;
+};
+
+export type IssuePublicReviewerBrowserChallengeResponses = {
+    /**
+     * Scoped reviewer response.
+     */
+    200: PublicReviewerChallenge;
+};
+
+export type IssuePublicReviewerBrowserChallengeResponse = IssuePublicReviewerBrowserChallengeResponses[keyof IssuePublicReviewerBrowserChallengeResponses];
+
+export type SignInPublicReviewerBrowserData = {
+    body: PublicReviewerCredentials;
+    headers: {
+        Origin: 'https://mychef.dev';
+        'X-MyChef-Reviewer-Proof': string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/v1/reviewer/login';
+};
+
+export type SignInPublicReviewerBrowserErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+    /**
+     * The short-lived reviewer flow cannot be issued.
+     */
+    503: unknown;
+};
+
+export type SignInPublicReviewerBrowserResponses = {
+    /**
+     * Scoped reviewer response.
+     */
+    200: PublicReviewerBrowserSession;
+};
+
+export type SignInPublicReviewerBrowserResponse = SignInPublicReviewerBrowserResponses[keyof SignInPublicReviewerBrowserResponses];
+
+export type ReadPublicReviewerBrowserSessionData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/reviewer/session';
+};
+
+export type ReadPublicReviewerBrowserSessionErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+};
+
+export type ReadPublicReviewerBrowserSessionResponses = {
+    /**
+     * Scoped reviewer response.
+     */
+    200: PublicReviewerState;
+};
+
+export type ReadPublicReviewerBrowserSessionResponse = ReadPublicReviewerBrowserSessionResponses[keyof ReadPublicReviewerBrowserSessionResponses];
+
+export type IssuePublicReviewerNativeChallengeData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/native/app/v1/reviewer/challenge';
+};
+
+export type IssuePublicReviewerNativeChallengeErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+    /**
+     * The short-lived reviewer flow cannot be issued.
+     */
+    503: unknown;
+};
+
+export type IssuePublicReviewerNativeChallengeResponses = {
+    /**
+     * Scoped reviewer response.
+     */
+    200: PublicReviewerChallenge;
+};
+
+export type IssuePublicReviewerNativeChallengeResponse = IssuePublicReviewerNativeChallengeResponses[keyof IssuePublicReviewerNativeChallengeResponses];
+
+export type SignInPublicReviewerNativeData = {
+    body: PublicReviewerCredentials;
+    headers: {
+        'X-MyChef-Reviewer-Proof': string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/native/app/v1/reviewer/login';
+};
+
+export type SignInPublicReviewerNativeErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+    /**
+     * The short-lived reviewer flow cannot be issued.
+     */
+    503: unknown;
+};
+
+export type SignInPublicReviewerNativeResponses = {
+    /**
+     * Scoped reviewer response.
+     */
+    200: PublicReviewerNativeSession;
+};
+
+export type SignInPublicReviewerNativeResponse = SignInPublicReviewerNativeResponses[keyof SignInPublicReviewerNativeResponses];
+
+export type ReadPublicReviewerNativeSessionData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/native/app/v1/reviewer/session';
+};
+
+export type ReadPublicReviewerNativeSessionErrors = {
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+};
+
+export type ReadPublicReviewerNativeSessionResponses = {
+    /**
+     * Scoped reviewer response.
+     */
+    200: PublicReviewerState;
+};
+
+export type ReadPublicReviewerNativeSessionResponse = ReadPublicReviewerNativeSessionResponses[keyof ReadPublicReviewerNativeSessionResponses];
 
 export type OpenPlanningReminderData = {
     body: {
@@ -1487,6 +1864,426 @@ export type ChangePasswordResponses = {
 
 export type ChangePasswordResponse = ChangePasswordResponses[keyof ChangePasswordResponses];
 
+export type PlannerPrepareData = {
+    body: PlannerIntent;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/v1/planner-permissions/{handle}/prepare';
+};
+
+export type PlannerPrepareErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerPrepareError = PlannerPrepareErrors[keyof PlannerPrepareErrors];
+
+export type PlannerPrepareResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerNotice;
+};
+
+export type PlannerPrepareResponse = PlannerPrepareResponses[keyof PlannerPrepareResponses];
+
+export type PlannerAllowData = {
+    body: PlannerAllow;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/v1/planner-permissions/{handle}/allow';
+};
+
+export type PlannerAllowErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerAllowError = PlannerAllowErrors[keyof PlannerAllowErrors];
+
+export type PlannerAllowResponses = {
+    /**
+     * Private planner result.
+     */
+    202: PlannerRequestStatus;
+};
+
+export type PlannerAllowResponse = PlannerAllowResponses[keyof PlannerAllowResponses];
+
+export type PlannerCancelData = {
+    body?: never;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/v1/planner-permissions/{handle}';
+};
+
+export type PlannerCancelErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerCancelError = PlannerCancelErrors[keyof PlannerCancelErrors];
+
+export type PlannerCancelResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerRequestStatus;
+};
+
+export type PlannerCancelResponse = PlannerCancelResponses[keyof PlannerCancelResponses];
+
+export type PlannerStatusData = {
+    body?: never;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/v1/planner-permissions/{handle}';
+};
+
+export type PlannerStatusErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerStatusError = PlannerStatusErrors[keyof PlannerStatusErrors];
+
+export type PlannerStatusResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerRequestStatus;
+};
+
+export type PlannerStatusResponse = PlannerStatusResponses[keyof PlannerStatusResponses];
+
+export type PlannerPrepareNativePreviewData = {
+    body: PlannerIntent;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/native/v1/planner-permissions/{handle}/prepare';
+};
+
+export type PlannerPrepareNativePreviewErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerPrepareNativePreviewError = PlannerPrepareNativePreviewErrors[keyof PlannerPrepareNativePreviewErrors];
+
+export type PlannerPrepareNativePreviewResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerNotice;
+};
+
+export type PlannerPrepareNativePreviewResponse = PlannerPrepareNativePreviewResponses[keyof PlannerPrepareNativePreviewResponses];
+
+export type PlannerAllowNativePreviewData = {
+    body: PlannerAllow;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/native/v1/planner-permissions/{handle}/allow';
+};
+
+export type PlannerAllowNativePreviewErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerAllowNativePreviewError = PlannerAllowNativePreviewErrors[keyof PlannerAllowNativePreviewErrors];
+
+export type PlannerAllowNativePreviewResponses = {
+    /**
+     * Private planner result.
+     */
+    202: PlannerRequestStatus;
+};
+
+export type PlannerAllowNativePreviewResponse = PlannerAllowNativePreviewResponses[keyof PlannerAllowNativePreviewResponses];
+
+export type PlannerCancelNativePreviewData = {
+    body?: never;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/native/v1/planner-permissions/{handle}';
+};
+
+export type PlannerCancelNativePreviewErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerCancelNativePreviewError = PlannerCancelNativePreviewErrors[keyof PlannerCancelNativePreviewErrors];
+
+export type PlannerCancelNativePreviewResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerRequestStatus;
+};
+
+export type PlannerCancelNativePreviewResponse = PlannerCancelNativePreviewResponses[keyof PlannerCancelNativePreviewResponses];
+
+export type PlannerStatusNativePreviewData = {
+    body?: never;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/native/v1/planner-permissions/{handle}';
+};
+
+export type PlannerStatusNativePreviewErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerStatusNativePreviewError = PlannerStatusNativePreviewErrors[keyof PlannerStatusNativePreviewErrors];
+
+export type PlannerStatusNativePreviewResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerRequestStatus;
+};
+
+export type PlannerStatusNativePreviewResponse = PlannerStatusNativePreviewResponses[keyof PlannerStatusNativePreviewResponses];
+
+export type PlannerPrepareNativeAppData = {
+    body: PlannerIntent;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/native/app/v1/planner-permissions/{handle}/prepare';
+};
+
+export type PlannerPrepareNativeAppErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerPrepareNativeAppError = PlannerPrepareNativeAppErrors[keyof PlannerPrepareNativeAppErrors];
+
+export type PlannerPrepareNativeAppResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerNotice;
+};
+
+export type PlannerPrepareNativeAppResponse = PlannerPrepareNativeAppResponses[keyof PlannerPrepareNativeAppResponses];
+
+export type PlannerAllowNativeAppData = {
+    body: PlannerAllow;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/native/app/v1/planner-permissions/{handle}/allow';
+};
+
+export type PlannerAllowNativeAppErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerAllowNativeAppError = PlannerAllowNativeAppErrors[keyof PlannerAllowNativeAppErrors];
+
+export type PlannerAllowNativeAppResponses = {
+    /**
+     * Private planner result.
+     */
+    202: PlannerRequestStatus;
+};
+
+export type PlannerAllowNativeAppResponse = PlannerAllowNativeAppResponses[keyof PlannerAllowNativeAppResponses];
+
+export type PlannerCancelNativeAppData = {
+    body?: never;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/native/app/v1/planner-permissions/{handle}';
+};
+
+export type PlannerCancelNativeAppErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerCancelNativeAppError = PlannerCancelNativeAppErrors[keyof PlannerCancelNativeAppErrors];
+
+export type PlannerCancelNativeAppResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerRequestStatus;
+};
+
+export type PlannerCancelNativeAppResponse = PlannerCancelNativeAppResponses[keyof PlannerCancelNativeAppResponses];
+
+export type PlannerStatusNativeAppData = {
+    body?: never;
+    path: {
+        handle: string;
+    };
+    query?: never;
+    url: '/api/native/app/v1/planner-permissions/{handle}';
+};
+
+export type PlannerStatusNativeAppErrors = {
+    /**
+     * Sign in required.
+     */
+    401: Error;
+    /**
+     * The request authority is unavailable.
+     */
+    409: Error;
+    /**
+     * Planner permission is unavailable.
+     */
+    503: Error;
+};
+
+export type PlannerStatusNativeAppError = PlannerStatusNativeAppErrors[keyof PlannerStatusNativeAppErrors];
+
+export type PlannerStatusNativeAppResponses = {
+    /**
+     * Private planner result.
+     */
+    200: PlannerRequestStatus;
+};
+
+export type PlannerStatusNativeAppResponse = PlannerStatusNativeAppResponses[keyof PlannerStatusNativeAppResponses];
+
 export type CreateGenerationData = {
     body: MenuInput;
     headers: {
@@ -1598,6 +2395,56 @@ export type GenerationResponses = {
 };
 
 export type GenerationResponse = GenerationResponses[keyof GenerationResponses];
+
+export type HistoryPublicReviewerNativeData = {
+    body?: never;
+    path?: never;
+    query: {
+        from: string;
+        to: string;
+        limit?: number;
+        offset?: number;
+    };
+    url: '/api/native/app/v1/menus';
+};
+
+export type HistoryPublicReviewerNativeErrors = {
+    /**
+     * Response
+     */
+    400: Error;
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Response
+     */
+    409: Error;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+    /**
+     * Response
+     */
+    503: Error;
+};
+
+export type HistoryPublicReviewerNativeError = HistoryPublicReviewerNativeErrors[keyof HistoryPublicReviewerNativeErrors];
+
+export type HistoryPublicReviewerNativeResponses = {
+    /**
+     * Response
+     */
+    200: RecipePage;
+};
+
+export type HistoryPublicReviewerNativeResponse = HistoryPublicReviewerNativeResponses[keyof HistoryPublicReviewerNativeResponses];
 
 export type HistoryData = {
     body?: never;
@@ -1773,6 +2620,106 @@ export type VersionResponses = {
 };
 
 export type VersionResponse = VersionResponses[keyof VersionResponses];
+
+export type GetShoppingPublicReviewerNativeData = {
+    body?: never;
+    path: {
+        /**
+         * Monday of the shopping week
+         */
+        week: string;
+    };
+    query?: never;
+    url: '/api/native/app/v1/shopping/{week}';
+};
+
+export type GetShoppingPublicReviewerNativeErrors = {
+    /**
+     * Request failed
+     */
+    400: Error;
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Request failed
+     */
+    409: Error;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+    /**
+     * Request failed
+     */
+    503: Error;
+};
+
+export type GetShoppingPublicReviewerNativeError = GetShoppingPublicReviewerNativeErrors[keyof GetShoppingPublicReviewerNativeErrors];
+
+export type GetShoppingPublicReviewerNativeResponses = {
+    /**
+     * Saved shopping list
+     */
+    200: ShoppingList;
+};
+
+export type GetShoppingPublicReviewerNativeResponse = GetShoppingPublicReviewerNativeResponses[keyof GetShoppingPublicReviewerNativeResponses];
+
+export type SaveShoppingPublicReviewerNativeData = {
+    body: ShoppingListWritable;
+    path: {
+        /**
+         * Monday of the shopping week
+         */
+        week: string;
+    };
+    query?: never;
+    url: '/api/native/app/v1/shopping/{week}';
+};
+
+export type SaveShoppingPublicReviewerNativeErrors = {
+    /**
+     * Request failed
+     */
+    400: Error;
+    /**
+     * Reviewer mode, proof or credentials are unavailable.
+     */
+    403: unknown;
+    /**
+     * The approved reviewer listener did not admit this request.
+     */
+    404: unknown;
+    /**
+     * Request failed
+     */
+    409: Error;
+    /**
+     * Too many reviewer requests from the authenticated client address.
+     */
+    429: unknown;
+    /**
+     * Request failed
+     */
+    503: Error;
+};
+
+export type SaveShoppingPublicReviewerNativeError = SaveShoppingPublicReviewerNativeErrors[keyof SaveShoppingPublicReviewerNativeErrors];
+
+export type SaveShoppingPublicReviewerNativeResponses = {
+    /**
+     * Saved shopping list
+     */
+    200: ShoppingList;
+};
+
+export type SaveShoppingPublicReviewerNativeResponse = SaveShoppingPublicReviewerNativeResponses[keyof SaveShoppingPublicReviewerNativeResponses];
 
 export type GetShoppingData = {
     body?: never;
@@ -7300,6 +8247,35 @@ export type NativeUpdateAnalyticsPreferenceResponses = {
 
 export type NativeUpdateAnalyticsPreferenceResponse = NativeUpdateAnalyticsPreferenceResponses[keyof NativeUpdateAnalyticsPreferenceResponses];
 
+export type NativeAppIdentityStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/native/app/v1/identity-status';
+};
+
+export type NativeAppIdentityStatusErrors = {
+    /**
+     * Candidate ingress is not configured.
+     */
+    404: unknown;
+    /**
+     * Candidate policy could not be read.
+     */
+    503: unknown;
+};
+
+export type NativeAppIdentityStatusResponses = {
+    /**
+     * Persisted candidate activity state.
+     */
+    200: {
+        active: boolean;
+    };
+};
+
+export type NativeAppIdentityStatusResponse = NativeAppIdentityStatusResponses[keyof NativeAppIdentityStatusResponses];
+
 export type NativeBillingStatusData = {
     body?: never;
     path?: never;
@@ -8176,6 +9152,11 @@ export type NativeCorrectRecipeResponse = NativeCorrectRecipeResponses[keyof Nat
 
 export interface components {
   schemas: {
+    "PublicReviewerChallenge": PublicReviewerChallenge;
+    "PublicReviewerCredentials": PublicReviewerCredentials;
+    "PublicReviewerState": PublicReviewerState;
+    "PublicReviewerBrowserSession": PublicReviewerBrowserSession;
+    "PublicReviewerNativeSession": PublicReviewerNativeSession;
     "PersonalImportSaveInput": PersonalImportSaveInput;
     "ImportSource": ImportSource;
     "ImportIssue": ImportIssue;
@@ -8202,6 +9183,11 @@ export interface components {
     "Login": Login;
     "Registration": Registration;
     "PasswordChange": PasswordChange;
+    "PlannerIntent": PlannerIntent;
+    "PlannerAllow": PlannerAllow;
+    "PlannerSharedFields": PlannerSharedFields;
+    "PlannerNotice": PlannerNotice;
+    "PlannerRequestStatus": PlannerRequestStatus;
     "MenuInput": MenuInput;
     "Ingredient": Ingredient;
     "Recipe": Recipe;

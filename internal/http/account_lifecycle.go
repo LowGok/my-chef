@@ -115,10 +115,8 @@ func (a *API) exportAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		return reader.ReadPersonalPhoto(ctx, asset.Target, asset.Digest)
 	}}
-	if cfg := a.Config.NativeBilling; cfg != nil {
-		options.Billing = a.Config.Lifecycle
-		options.BillingEnvironment = cfg.Environment
-	}
+	options.Billing = a.Config.Lifecycle
+	options.BillingEnvironment = a.accountBillingEnvironment()
 	if err := a.Store.WriteAccountExport(r.Context(), actor, writer, time.Now().UTC(), options); err != nil {
 		if writer.started {
 			// Do not complete a clean HTTP transfer of an incomplete archive.
@@ -130,6 +128,13 @@ func (a *API) exportAccount(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (a *API) accountBillingEnvironment() billing.Environment {
+	if cfg := a.Config.NativeBilling; cfg != nil {
+		return cfg.Environment
+	}
+	return billing.Production
+}
+
 func (a *API) accountDeletionAdvice(w http.ResponseWriter, r *http.Request) {
 	if !a.personalNoQuery(w, r) {
 		return
@@ -138,13 +143,9 @@ func (a *API) accountDeletionAdvice(w http.ResponseWriter, r *http.Request) {
 	stores := []billing.Store{}
 	user := *info(r).Session.UserID
 	w.Header().Set("X-MyChef-User", strconv.FormatInt(user, 10))
-	if cfg := a.Config.NativeBilling; cfg != nil {
-		if a.Config.Lifecycle == nil {
-			a.billingError(w, r, billing.ErrStoreUnavailable)
-			return
-		}
+	if journal := a.Config.Lifecycle; journal != nil {
 		var err error
-		stores, err = a.Config.Lifecycle.BillingDeletionStores(r.Context(), user, cfg.Environment, time.Now().UTC())
+		stores, err = journal.BillingDeletionStores(r.Context(), user, a.accountBillingEnvironment(), time.Now().UTC())
 		if err != nil {
 			a.accountActionError(w, r, err)
 			return
@@ -189,7 +190,7 @@ func (a *API) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !info(r).Native {
-		http.SetCookie(w, &http.Cookie{Name: "mychef_session", Path: "/", HttpOnly: true, Secure: a.Config.Secure, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: browserSessionCookieName(r), Path: "/", HttpOnly: true, Secure: a.Config.Secure || info(r).PublicBrowser, SameSite: http.SameSiteLaxMode, MaxAge: -1})
 	}
 	a.write(w, 200, map[string]string{"status": "deleted", "operation": result.Operation})
 }

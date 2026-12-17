@@ -28,6 +28,14 @@ func (p *PlayProvider) acknowledge(parent context.Context, token, binding, prede
 	}
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
+	var submit providerSubmission
+	if p.cfg.Package == AppSandboxBundle {
+		var ok bool
+		submit, ok = parent.Value(playAckSubmissionKey{}).(providerSubmission)
+		if !ok {
+			return ErrPurchaseBinding
+		}
+	}
 	bearer, err := p.cfg.AccessToken(ctx)
 	if err != nil || !validPlayBearer(bearer) {
 		return ErrStoreUnavailable
@@ -60,13 +68,16 @@ func (p *PlayProvider) acknowledge(parent context.Context, token, binding, prede
 		return ErrUnresolved
 	}
 	endpoint := playAPI + p.cfg.Package + "/purchases/subscriptions/" + p.cfg.Product + "/tokens/" + token + ":acknowledge"
+	if submit != nil {
+		ctx = WithProviderSubmission(ctx, submit)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader("{}"))
 	if err != nil {
 		return ErrStoreUnavailable
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := p.http.Do(req)
+	res, err := submitProviderRequest(p.http, req)
 	if err != nil {
 		return ErrStoreUnavailable
 	}

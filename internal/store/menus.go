@@ -72,6 +72,25 @@ func (s *Store) SaveMenu(ctx context.Context, userID, operationID int64, input d
 }
 
 func (s *Store) SaveMenuForPlan(ctx context.Context, userID, operationID int64, input domain.MenuInput, recipes []domain.RecipeContent, reader PersonalEntitlementReader, policy *PlanningPolicy) (domain.Menu, error) {
+	return s.saveMenuForPlan(ctx, userID, operationID, input, recipes, reader, policy, nil)
+}
+
+func (s *Store) SavePermittedMenu(ctx context.Context, userID, operationID int64, input domain.MenuInput, recipes []domain.RecipeContent, final func(*gorm.DB) error, readers ...PersonalEntitlementReader) (domain.Menu, error) {
+	var reader PersonalEntitlementReader
+	if len(readers) > 0 {
+		reader = readers[0]
+	}
+	return s.SavePermittedMenuForPlan(ctx, userID, operationID, input, recipes, reader, nil, final)
+}
+
+func (s *Store) SavePermittedMenuForPlan(ctx context.Context, userID, operationID int64, input domain.MenuInput, recipes []domain.RecipeContent, reader PersonalEntitlementReader, policy *PlanningPolicy, final func(*gorm.DB) error) (domain.Menu, error) {
+	if final == nil {
+		return domain.Menu{}, ErrPlannerPermission
+	}
+	return s.saveMenuForPlan(ctx, userID, operationID, input, recipes, reader, policy, final)
+}
+
+func (s *Store) saveMenuForPlan(ctx context.Context, userID, operationID int64, input domain.MenuInput, recipes []domain.RecipeContent, reader PersonalEntitlementReader, policy *PlanningPolicy, final func(*gorm.DB) error) (domain.Menu, error) {
 	if err := input.Validate(); err != nil {
 		return domain.Menu{}, err
 	}
@@ -227,7 +246,13 @@ func (s *Store) SaveMenuForPlan(ctx context.Context, userID, operationID int64, 
 		if result.RowsAffected != 1 {
 			return errors.New("generation changed while saving")
 		}
-		return analytics.CaptureEvent(ctx, tx, userID, "meal_plan_saved", analytics.OperationReceipt("generation", operationID))
+		if err := analytics.CaptureEvent(ctx, tx, userID, "meal_plan_saved", analytics.OperationReceipt("generation", operationID)); err != nil {
+			return err
+		}
+		if final != nil {
+			return final(tx)
+		}
+		return nil
 	})
 	if err != nil {
 		return domain.Menu{}, err
@@ -303,6 +328,9 @@ func (s *Store) GetRecipe(ctx context.Context, userID, id int64, policy ...*Plan
 }
 func (s *Store) History(ctx context.Context, userID int64, from, to string, limit, offset int, policy ...*PlanningPolicy) (domain.RecipePage, error) {
 	return planningRead(ctx, s, userID, policy, func(tx *gorm.DB, w PlanningWindow) (domain.RecipePage, error) {
+		if err := publicReviewerAuthority(tx, userID); err != nil {
+			return domain.RecipePage{}, err
+		}
 		var rows []Meal
 		err := w.meals(tx.Where("creator_id = ? AND creationdate >= ? AND creationdate < ?", userID, from, to)).Order("creationdate ASC, meal_id ASC").Limit(limit+1).Offset(offset).Preload("Ingredients", func(db *gorm.DB) *gorm.DB { return db.Order("pk_ingredients") }).Find(&rows).Error
 		out := domain.RecipePage{Recipes: []domain.Recipe{}}

@@ -8,10 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/LowGok/my-chef/internal/billing"
-
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -99,11 +99,20 @@ func validateLifecycleJournal(ctx context.Context, external *Store, binding stri
 	if err := external.SQL.QueryRowContext(ctx, "SELECT version,binding FROM lifecycle_journal_meta WHERE singleton=1").Scan(&version, &saved); err != nil || version != 3 && (!allowLegacy || version != 1 && version != 2) || saved != binding {
 		return ErrLifecycleJournal
 	}
-	rows, err := external.SQL.QueryContext(ctx, "SELECT id,incarnation,kind,target,root,provider,started_ns,finished,confirmed,cleanup_ns FROM lifecycle_work LIMIT 0")
-	if err != nil {
+	var hasDeletionTable bool
+	if err := external.SQL.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_deletions')").Scan(&hasDeletionTable); err != nil || !hasDeletionTable {
 		return ErrLifecycleJournal
 	}
-	_ = rows.Close()
+	for _, query := range []string{
+		"SELECT operation,incarnation,state,created_ns FROM lifecycle_deletions LIMIT 0",
+		"SELECT id,incarnation,kind,target,root,provider,started_ns,finished,confirmed,cleanup_ns FROM lifecycle_work LIMIT 0",
+	} {
+		rows, err := external.SQL.QueryContext(ctx, query)
+		if err != nil {
+			return ErrLifecycleJournal
+		}
+		_ = rows.Close()
+	}
 	if version >= 2 {
 		rows, err := external.SQL.QueryContext(ctx, "SELECT delivery_type,purpose FROM lifecycle_work LIMIT 0")
 		if err != nil {
@@ -129,6 +138,174 @@ func validateLifecycleJournal(ctx context.Context, external *Store, binding stri
 	}
 	return nil
 }
+
+// CheckLifecycleMigrationPair is read-only and accepts known lifecycle layouts
+// before the primary schema is upgraded. The operator holds both file locks.
+func (s *Store) CheckLifecycleMigrationPair(ctx context.Context, path string) error {
+	return s.checkLifecycleMigrationPair(ctx, path, false)
+}
+
+func (s *Store) checkLifecycleMigrationPair(ctx context.Context, path string, migratingBilling bool) error {
+	version, err := s.migrationStartVersion(ctx)
+	if err != nil {
+		return err
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil || absolute == s.Path {
+		return ErrLifecycleJournal
+	}
+	info, statErr := os.Lstat(absolute)
+	missing := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !missing {
+		return ErrLifecycleJournal
+	}
+	var hasBinding bool
+	if err := s.SQL.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_binding')").Scan(&hasBinding); err != nil {
+		return ErrLifecycleJournal
+	}
+	const firstLifecycleSchema = 12
+	if hasBinding != (version >= firstLifecycleSchema) {
+		return ErrLifecycleJournal
+	}
+	if !hasBinding {
+		if missing {
+			return nil
+		}
+		return ErrLifecycleJournal
+	}
+	var binding, stage string
+	if err := s.SQL.QueryRowContext(ctx, "SELECT binding,stage FROM lifecycle_binding WHERE singleton=1").Scan(&binding, &stage); err != nil || !opaqueLifecycleID(binding) {
+		return ErrLifecycleJournal
+	}
+	if missing {
+		if stage == "new" {
+			return nil
+		}
+		return ErrLifecycleJournal
+	}
+	journal, err := s.openLifecycleProbe(ctx, absolute, info, binding, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = journal.Close() }()
+	if !migratingBilling {
+		hasBilling, err := hasBillingStorage(ctx, journal.SQL)
+		if err != nil || hasBilling && billing.CheckRuntimeStorage(ctx, journal.SQL) != nil {
+			return ErrLifecycleJournal
+		}
+	}
+	// A matching binding is insufficient when the journal predates deletion
+	// proofs present in the authoritative primary.
+	rows, err := s.SQL.QueryContext(ctx, "SELECT operation,incarnation FROM lifecycle_operations")
+	if err != nil {
+		return ErrLifecycleJournal
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var operation, incarnation string
+		var retained bool
+		if err := rows.Scan(&operation, &incarnation); err != nil {
+			return ErrLifecycleJournal
+		}
+		if err := journal.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lifecycle_deletions
+WHERE operation=? AND incarnation=? AND state IN ('prepared','committed'))`, operation, incarnation).Scan(&retained); err != nil || !retained {
+			return ErrLifecycleJournal
+		}
+	}
+	return rows.Err()
+}
+
+// MigratePremiumJournal holds the same pair locks as ordinary app upgrades.
+// The primary remains read-only. Only the matching journal schema can change.
+func MigratePremiumJournal(ctx context.Context, primary, path string) error {
+	primary, primaryInfo, err := premiumMigrationFile(primary)
+	if err != nil {
+		return err
+	}
+	path, journalInfo, err := premiumMigrationFile(path)
+	if err != nil || os.SameFile(primaryInfo, journalInfo) {
+		return ErrLifecycleJournal
+	}
+	unlockApp, err := LockApplication(primary)
+	if err != nil {
+		return err
+	}
+	defer unlockApp()
+	unlockJournal, err := LockApplication(path)
+	if err != nil {
+		return err
+	}
+	defer unlockJournal()
+
+	_, currentPrimary, err := premiumMigrationFile(primary)
+	if err != nil || !os.SameFile(primaryInfo, currentPrimary) {
+		return ErrLifecycleJournal
+	}
+	_, currentJournal, err := premiumMigrationFile(path)
+	if err != nil || !os.SameFile(journalInfo, currentJournal) {
+		return ErrLifecycleJournal
+	}
+	source, err := OpenReadOnly(primary)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = source.Close() }()
+	if err := source.checkLifecycleMigrationPair(ctx, path, true); err != nil {
+		return err
+	}
+	journal, err := source.lifecycleJournal(ctx, path, false, false, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = journal.Close() }()
+	if !os.SameFile(journalInfo, journal.identity) {
+		return ErrLifecycleJournal
+	}
+	if err := billing.Migrate(ctx, journal.store.SQL); err != nil {
+		return ErrLifecycleJournal
+	}
+	return nil
+}
+
+// Database and lock names must stay paired. A second name for the same
+// database can otherwise use different lock and SQLite sidecar files.
+func premiumMigrationFile(path string) (string, os.FileInfo, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", nil, ErrLifecycleJournal
+	}
+	directory, err := filepath.EvalSymlinks(filepath.Dir(absolute))
+	if err != nil {
+		return "", nil, ErrLifecycleJournal
+	}
+	canonical := filepath.Join(directory, filepath.Base(absolute))
+	info, err := os.Lstat(canonical)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", nil, ErrLifecycleJournal
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 {
+		return "", nil, ErrLifecycleJournal
+	}
+	return canonical, info, nil
+}
+
+func (s *Store) openLifecycleProbe(ctx context.Context, path string, info os.FileInfo, binding string, allowLegacy bool) (*Store, error) {
+	appInfo, err := os.Stat(s.Path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || os.SameFile(info, appInfo) {
+		return nil, ErrLifecycleJournal
+	}
+	probe, err := OpenReadOnly(path)
+	if err != nil {
+		return nil, ErrLifecycleJournal
+	}
+	if err = validateLifecycleJournal(ctx, probe, binding, allowLegacy); err != nil {
+		_ = probe.Close()
+		return nil, err
+	}
+	return probe, nil
+}
+
 func (s *Store) lifecycleJournal(ctx context.Context, path string, initialize, readOnly, priorSnapshot bool) (*LifecycleJournal, error) {
 	if err := s.checkSchema(ctx, priorSnapshot); err != nil {
 		return nil, ErrLifecycleJournal
@@ -154,18 +331,9 @@ func (s *Store) lifecycleJournal(ctx context.Context, path string, initialize, r
 	}
 	var external *Store
 	if !fresh {
-		appInfo, appErr := os.Stat(s.Path)
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || appErr != nil || os.SameFile(info, appInfo) {
-			return nil, ErrLifecycleJournal
-		}
-		// Inspect an existing candidate read-only before changing its journal mode
-		// or pragmas. A wrong file must remain byte-identical.
-		probe, e := OpenReadOnly(absolute)
+		// Check an existing candidate before changing SQLite pragmas.
+		probe, e := s.openLifecycleProbe(ctx, absolute, info, binding, initialize)
 		if e != nil {
-			return nil, ErrLifecycleJournal
-		}
-		if e = validateLifecycleJournal(ctx, probe, binding, initialize); e != nil {
-			_ = probe.Close()
 			return nil, e
 		}
 		if readOnly {
@@ -221,9 +389,6 @@ func (s *Store) lifecycleJournal(ctx context.Context, path string, initialize, r
 		if err = migratePersonalPhotoJournal(ctx, external); err != nil {
 			return nil, ErrLifecycleJournal
 		}
-		if err = billing.Migrate(ctx, external.SQL); err != nil {
-			return nil, ErrLifecycleJournal
-		}
 		if err = migrateNewsletterIdentityJournal(ctx, external); err != nil {
 			return nil, ErrLifecycleJournal
 		}
@@ -275,53 +440,61 @@ func (j *LifecycleJournal) CheckAvailable(ctx context.Context) error {
 	return nil
 }
 
-// Billing uses the bound external journal, not the application snapshot.
+// Billing starts the same runtime used by the public subscriber service.
 func (j *LifecycleJournal) Billing(ctx context.Context) (*billing.Journal, error) {
+	if j == nil {
+		return nil, ErrLifecycleJournal
+	}
+	return j.StartPremiumRuntime(ctx, j.app)
+}
+
+// StartPremiumRuntime binds configured subscribers to this application's
+// protected journal. The startup caller owns the primary and journal locks.
+func (j *LifecycleJournal) StartPremiumRuntime(ctx context.Context, primary *Store) (*billing.Journal, error) {
+	if j == nil || primary == nil || j.app != primary {
+		return nil, ErrLifecycleJournal
+	}
 	j.billingMu.Lock()
 	defer j.billingMu.Unlock()
-	if err := j.CheckServing(ctx); err != nil {
+	if err := j.CheckReady(ctx); err != nil {
 		return nil, err
 	}
 	if j.billingRuntime != nil {
+		if err := j.billingRuntime.CurrentRuntime(ctx); err != nil {
+			return nil, err
+		}
 		return j.billingRuntime, nil
-	}
-	rows, err := j.store.SQL.QueryContext(ctx, `SELECT a.id,s.binding,p.proof
-FROM billing_attempts a LEFT JOIN billing_subscriptions s ON s.binding=a.binding
-LEFT JOIN billing_periods p USING(environment,store,subscription) LIMIT 0`)
-	if err != nil {
-		return nil, ErrLifecycleJournal
-	}
-	if err := rows.Close(); err != nil {
-		return nil, ErrLifecycleJournal
 	}
 	runtime, err := billing.StartRuntime(ctx, j.store.SQL)
 	if err != nil {
-		return nil, ErrLifecycleJournal
+		return nil, err
 	}
 	j.billingRuntime = runtime
 	return runtime, nil
 }
 
-// WithLiveBillingOwner binds a provider response to the same app file,
-// runtime and verified account. An orphaned purchase stays in the journal.
+// WithLiveBillingOwner checks the original application's authority before a commit.
 func (j *LifecycleJournal) WithLiveBillingOwner(ctx context.Context, inc string, commit func() error) error {
 	return j.withLiveBillingOwner(ctx, inc, commit, false)
 }
 
-// WithLiveSandboxBillingOwner limits the same durable owner fence to test accounts.
+// WithLiveSandboxBillingOwner restricts this authority to verified fixture accounts.
 func (j *LifecycleJournal) WithLiveSandboxBillingOwner(ctx context.Context, inc string, commit func() error) error {
 	return j.withLiveBillingOwner(ctx, inc, commit, true)
 }
 
 func (j *LifecycleJournal) withLiveBillingOwner(ctx context.Context, inc string, commit func() error, syntheticOnly bool) error {
-	if !opaqueLifecycleID(inc) || commit == nil {
+	if commit == nil {
 		return billing.ErrPurchaseBinding
 	}
-	j.app.AccountWork.RLock()
-	defer j.app.AccountWork.RUnlock()
-	if err := j.CheckServing(ctx); err != nil {
+	release, err := j.BeginPremiumAccount(ctx, inc)
+	if errors.Is(err, ErrAccountAccess) {
+		return billing.ErrPurchaseBinding
+	}
+	if err != nil {
 		return err
 	}
+	defer release()
 	current, err := os.Stat(j.app.Path)
 	if err != nil {
 		return ErrLifecycleUncertain
@@ -338,16 +511,48 @@ func (j *LifecycleJournal) withLiveBillingOwner(ctx context.Context, inc string,
 	if err := runtime.CurrentRuntime(ctx); err != nil {
 		return err
 	}
-	var email string
-	err = j.app.SQL.QueryRowContext(ctx, `SELECT u.email FROM account_incarnations a JOIN users u ON a.user_id=u.user_id
- WHERE a.incarnation=? AND u.email_verified_at>0`, inc).Scan(&email)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && syntheticOnly && !IsSyntheticFixtureEmail(email) {
-		return billing.ErrPurchaseBinding
-	}
-	if err != nil {
-		return ErrLifecycleJournal
+	if syntheticOnly {
+		var email string
+		err := j.app.SQL.QueryRowContext(ctx, `SELECT u.email FROM account_incarnations a JOIN users u ON u.user_id=a.user_id
+WHERE a.incarnation=? AND u.email_verified_at>0 AND u.isNewsletterOnly=0`, inc).Scan(&email)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !IsSyntheticFixtureEmail(email) {
+			return billing.ErrPurchaseBinding
+		}
+		if err != nil {
+			return ErrLifecycleJournal
+		}
 	}
 	return commit()
+}
+
+// BeginPremiumAccount protects the original account across a worker commit or
+// the bounded submission of a store completion request. Deletion and
+// restore use the exclusive side of AccountWork.
+func (j *LifecycleJournal) BeginPremiumAccount(ctx context.Context, owner string) (func(), error) {
+	if j == nil || j.app == nil || !opaqueLifecycleID(owner) {
+		return nil, ErrAccountAccess
+	}
+	j.app.AccountWork.RLock()
+	release := j.app.AccountWork.RUnlock
+	if err := j.CheckReady(ctx); err != nil {
+		release()
+		return nil, err
+	}
+	var live bool
+	err := j.app.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_incarnations a JOIN users u ON u.user_id=a.user_id
+ WHERE a.incarnation=? AND u.email_verified_at>0 AND u.isNewsletterOnly=0)`, owner).Scan(&live)
+	if err != nil || !live {
+		release()
+		return nil, ErrAccountAccess
+	}
+	var deleted bool
+	err = j.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lifecycle_deletions
+ WHERE incarnation=? AND state!='cancelled')`, owner).Scan(&deleted)
+	if err != nil || deleted {
+		release()
+		return nil, ErrAccountAccess
+	}
+	return release, nil
 }
 
 func (j *LifecycleJournal) Close() error {
@@ -383,31 +588,29 @@ func (j *LifecycleJournal) CheckReady(ctx context.Context) error {
 }
 
 func (j *LifecycleJournal) PrepareDeletion(ctx context.Context, operation, incarnation string) error {
+	if err := j.CheckAvailable(ctx); err != nil {
+		return err
+	}
 	if !opaqueLifecycleID(operation) || !opaqueLifecycleID(incarnation) {
 		return ErrLifecycleConflict
 	}
-	j.app.AccountWork.Lock()
-	defer j.app.AccountWork.Unlock()
-	var row lifecycleDeletion
-	err := j.store.DB.WithContext(ctx).Where("operation=?", operation).Take(&row).Error
-	if err == nil {
-		if row.Incarnation != incarnation || row.State == "cancelled" {
-			return ErrLifecycleConflict
-		}
-		if row.State == "committed" {
+	return j.store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var old lifecycleDeletion
+		err := tx.Where("operation = ?", operation).Take(&old).Error
+		if err == nil {
+			if old.Incarnation != incarnation || old.State == "cancelled" {
+				return ErrLifecycleConflict
+			}
 			return nil
 		}
-		return j.deletionOriginMatches(ctx, operation)
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return ErrLifecycleJournal
-	}
-	return j.app.DB.WithContext(ctx).Connection(func(conn *gorm.DB) error {
-		origin, err := j.checkpointDeletionOrigin(ctx, conn, operation, incarnation)
-		if err != nil {
-			return err
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrLifecycleJournal
 		}
-		return j.prepareDeletion(ctx, operation, incarnation, origin)
+		row := lifecycleDeletion{Operation: operation, Incarnation: incarnation, State: "prepared", CreatedNS: time.Now().UnixNano()}
+		if err = tx.Create(&row).Error; err != nil {
+			return ErrLifecycleConflict
+		}
+		return nil
 	})
 }
 
@@ -415,8 +618,8 @@ func (j *LifecycleJournal) prepareDeletion(ctx context.Context, operation, incar
 	if err := j.CheckAvailable(ctx); err != nil {
 		return err
 	}
-	if err := billing.CheckStorage(ctx, j.store.SQL); err != nil {
-		return ErrLifecycleJournal
+	if origin.baseline == nil {
+		return j.PrepareDeletion(ctx, operation, incarnation)
 	}
 	if !opaqueLifecycleID(operation) || !opaqueLifecycleID(incarnation) {
 		return ErrLifecycleConflict
@@ -477,8 +680,22 @@ func (j *LifecycleJournal) finishDeletion(ctx context.Context, operation, state 
 	if row.State != "prepared" {
 		return ErrLifecycleConflict
 	}
-	if err := j.deletionOriginMatches(ctx, operation); err != nil {
+	hasBilling, err := hasBillingStorage(ctx, j.store.SQL)
+	if err != nil {
 		return err
+	}
+	if hasBilling {
+		var bound bool
+		err := j.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM billing_deletion_origins WHERE operation=?)`,
+			operation).Scan(&bound)
+		if err != nil {
+			return ErrLifecycleJournal
+		}
+		if bound {
+			if err := j.deletionOriginMatches(ctx, operation); err != nil {
+				return err
+			}
+		}
 	}
 	proof, err := j.deletionProof(ctx, operation, row.Incarnation)
 	if err != nil {
@@ -492,26 +709,38 @@ func (j *LifecycleJournal) finishDeletion(ctx context.Context, operation, state 
 		return ErrLifecycleJournal
 	}
 	defer func() { _ = tx.Rollback() }()
-	if state == "committed" {
+	if state == "committed" && hasBilling {
 		if err := billing.PurgeForDeletion(ctx, tx, operation, row.Incarnation); err != nil {
 			return ErrLifecycleJournal
 		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE lifecycle_deletions SET state=? WHERE operation=? AND state='prepared'`, state, operation)
+	result, err := tx.ExecContext(ctx, "UPDATE lifecycle_deletions SET state=? WHERE operation=? AND state='prepared'", state, operation)
 	if err != nil {
 		return ErrLifecycleJournal
 	}
-	n, err := result.RowsAffected()
-	if err != nil || n != 1 {
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return ErrLifecycleConflict
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM billing_deletion_origins WHERE operation=?`, operation); err != nil {
-		return ErrLifecycleJournal
+	if hasBilling {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM billing_deletion_origins WHERE operation=?`, operation); err != nil {
+			return ErrLifecycleJournal
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return ErrLifecycleJournal
 	}
 	return nil
+}
+
+// Partial billing storage still requires explicit recovery or migration.
+func hasBillingStorage(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (bool, error) {
+	var present bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name) GLOB 'billing_*')").Scan(&present); err != nil {
+		return false, ErrLifecycleJournal
+	}
+	return present, nil
 }
 func (j *LifecycleJournal) CommitDeletion(ctx context.Context, operation string) error {
 	return j.finishDeletion(ctx, operation, "committed")

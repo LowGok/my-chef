@@ -100,6 +100,33 @@ func TestPlayVerifiesMatchedFundedPeriodAndSeparatesInitialSale(t *testing.T) {
 			}
 		})
 	}
+	t.Run("withdrawing after subscription lookup stops order lookup", func(t *testing.T) {
+		allowed, held, calls := true, false, 0
+		client := &http.Client{Transport: playTestTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if !held || calls != 1 || !strings.HasSuffix(r.URL.Path, "/purchases/subscriptionsv2/tokens/"+token) {
+				t.Fatal("an unexpected request reached the transport")
+			}
+			allowed = false
+			return playTestReply(200, purchase), nil
+		})}
+		adapter, err := NewPlayProvider(PlayConfig{Package: app, Product: "fixture-premium",
+			MonthlyBasePlan: "monthly", AnnualBasePlan: "annual", Environment: Sandbox,
+			AccessToken: func(context.Context) (string, error) { return "offline-fixture-access", nil }}, client, func() time.Time { return now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithProviderSubmission(t.Context(), func(context.Context) (func(), error) {
+			if !allowed {
+				return nil, ErrPurchaseBinding
+			}
+			held = true
+			return func() { held = false }, nil
+		})
+		if _, err := adapter.Verify(ctx, token); !errors.Is(err, ErrPurchaseBinding) || calls != 1 || held {
+			t.Fatalf("order request after withdrawal: calls=%d held=%t err=%v", calls, held, err)
+		}
+	})
 }
 
 type playTestTransport func(*http.Request) (*http.Response, error)

@@ -6,6 +6,8 @@ import (
 	"errors"
 )
 
+const AppSandboxBundle = "dev.mychef.app"
+
 // Offer is selected from server configuration for the exact app and store.
 // Product and base plan are checked independently on Play.
 type Offer struct {
@@ -36,7 +38,8 @@ type RestoreProvider interface {
 }
 
 type CheckoutResult struct {
-	CompleteStoreTransaction bool
+	CompleteStoreTransaction  bool `json:"completeStoreTransaction"`
+	ServerCompletionScheduled bool `json:"serverCompletionScheduled,omitempty"`
 }
 
 func (offer Offer) matches(proof ProviderProof) bool {
@@ -93,18 +96,14 @@ func (j *Journal) reconcileCheckoutWithHook(ctx context.Context, owner string, a
 	if err := j.CurrentRuntime(ctx); err != nil {
 		return CheckoutResult{}, err
 	}
-	var saved string
-	err := j.db.QueryRowContext(ctx, `SELECT incarnation FROM billing_attempts
- WHERE id=? AND binding=? AND store=? AND environment=? AND interval=? AND state IN ('launched','fulfilled')
- AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_attempts.incarnation AND d.state!='cancelled')`,
-		attempt.ID, attempt.Binding, attempt.Store, attempt.Environment, attempt.Interval).Scan(&saved)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && saved != owner {
-		return CheckoutResult{}, ErrPurchaseBinding
-	}
+	original, err := j.checkoutOffer(ctx, owner, attempt)
 	if err != nil {
 		return CheckoutResult{}, err
 	}
-	proof, err := provider.Verify(ctx, opaque)
+	if original.Product != "" {
+		offer = original
+	}
+	proof, err := requestProviderProof(ctx, opaque, provider.Verify)
 	if err != nil {
 		return CheckoutResult{}, err
 	}
@@ -113,7 +112,27 @@ func (j *Journal) reconcileCheckoutWithHook(ctx context.Context, owner string, a
 	}
 	// Fulfil rechecks the immutable binding and attempt state under the write
 	// lock. Only return the finish/acknowledge signal after its commit succeeds.
-	return completePurchase(fence, func() error { return j.fulfil(ctx, proof.Period, owner, false, proofHook(proof.Period, nil, persist)) })
+	return completePurchase(fence, func() error {
+		return j.fulfil(ctx, proof.Period, owner, false, &proof, proofHook(proof.Period, nil, persist))
+	})
+}
+
+// checkoutOffer validates the owner and looks up immutable public terms. A
+// legacy checkout keeps the caller's independently configured catalog.
+func (j *Journal) checkoutOffer(ctx context.Context, owner string, attempt Attempt) (Offer, error) {
+	var family string
+	err := j.db.QueryRowContext(ctx, `SELECT family FROM billing_attempts
+ WHERE id=? AND binding=? AND incarnation=? AND store=? AND environment=? AND interval=? AND state IN ('launched','fulfilled')
+ AND `+currentGenerationSQL+`=?
+ AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_attempts.incarnation AND d.state!='cancelled')`,
+		attempt.ID, attempt.Binding, owner, attempt.Store, attempt.Environment, attempt.Interval, j.generation).Scan(&family)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Offer{}, ErrPurchaseBinding
+	}
+	if err != nil {
+		return Offer{}, err
+	}
+	return authorizedPublicOffer(ctx, j.db, attempt, family)
 }
 
 // RestoreWithFence recovers an unfinished first purchase using its store-signed
@@ -139,7 +158,7 @@ func (j *Journal) restoreWithHooks(ctx context.Context, owner string, store Stor
 	} else if blocked {
 		return CheckoutResult{}, ErrPurchaseBinding
 	}
-	proof, err := provider.VerifyExisting(ctx, opaque)
+	proof, err := requestProviderProof(ctx, opaque, provider.VerifyExisting)
 	if err != nil {
 		return CheckoutResult{}, err
 	}
@@ -147,15 +166,9 @@ func (j *Journal) restoreWithHooks(ctx context.Context, owner string, store Stor
 	if p.Store != store || p.Environment != env || p.Binding == "" || p.Subscription == "" {
 		return CheckoutResult{}, ErrPurchaseBinding
 	}
-	var offer Offer
-	for _, candidate := range offers {
-		if candidate.matches(proof) {
-			offer = candidate
-			break
-		}
-	}
-	if offer.Product == "" {
-		return CheckoutResult{}, ErrPurchaseBinding
+	offer, err := j.recoveryOffer(ctx, proof, offers)
+	if err != nil {
+		return CheckoutResult{}, err
 	}
 	var knownOwner, knownBinding string
 	err = j.db.QueryRowContext(ctx, `SELECT incarnation,binding FROM billing_subscriptions
@@ -164,7 +177,7 @@ func (j *Journal) restoreWithHooks(ctx context.Context, owner string, store Stor
 		if knownOwner != owner || knownBinding != p.Binding {
 			return CheckoutResult{}, ErrPurchaseBinding
 		}
-		return completePurchase(fence, func() error { return j.fulfil(ctx, p, owner, true, proofHook(p, beforeWrite, persist)) })
+		return completePurchase(fence, func() error { return j.fulfil(ctx, p, owner, true, &proof, proofHook(p, beforeWrite, persist)) })
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return CheckoutResult{}, err
@@ -179,7 +192,7 @@ func (j *Journal) restoreWithHooks(ctx context.Context, owner string, store Stor
 	if err != nil {
 		return CheckoutResult{}, err
 	}
-	initial, err := provider.Verify(ctx, opaque)
+	initial, err := requestProviderProof(ctx, opaque, provider.Verify)
 	if err != nil {
 		return CheckoutResult{}, err
 	}
@@ -187,8 +200,44 @@ func (j *Journal) restoreWithHooks(ctx context.Context, owner string, store Stor
 		return CheckoutResult{}, ErrPurchaseBinding
 	}
 	return completePurchase(fence, func() error {
-		return j.fulfil(ctx, initial.Period, owner, false, proofHook(initial.Period, beforeWrite, persist))
+		return j.fulfil(ctx, initial.Period, owner, false, &initial, proofHook(initial.Period, beforeWrite, persist))
 	})
+}
+
+// recoveryOffer uses the original offer for the first public purchase, even
+// when the active catalog changed. A funded lineage may renew under its
+// original offer or another trusted current offer for the same app.
+func (j *Journal) recoveryOffer(ctx context.Context, proof ProviderProof, offers []Offer) (Offer, error) {
+	period := proof.Period
+	a := Attempt{Environment: period.Environment, Store: period.Store}
+	var family, state string
+	err := j.db.QueryRowContext(ctx, `SELECT id,family,state,interval FROM billing_attempts
+ WHERE binding=? AND environment=? AND store=? AND state IN ('launched','fulfilled') AND `+currentGenerationSQL+`=?`,
+		period.Binding, period.Environment, period.Store, j.generation).Scan(&a.ID, &family, &state, &a.Interval)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Offer{}, ErrPurchaseBinding
+	}
+	if err != nil {
+		return Offer{}, err
+	}
+	original, err := authorizedPublicOffer(ctx, j.db, a, family)
+	if err != nil {
+		return Offer{}, err
+	}
+	if original.Product != "" {
+		if original.matches(proof) {
+			return original, nil
+		}
+		if state != "fulfilled" || original.App != proof.App {
+			return Offer{}, ErrPurchaseBinding
+		}
+	}
+	for _, offer := range offers {
+		if offer.matches(proof) {
+			return offer, nil
+		}
+	}
+	return Offer{}, ErrPurchaseBinding
 }
 
 func completePurchase(fence func(func() error) error, commit func() error) (CheckoutResult, error) {

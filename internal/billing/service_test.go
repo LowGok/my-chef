@@ -112,13 +112,13 @@ func TestAppleWorkerDrainsAtStartupAndOnRetryTickThenJoinsShutdown(t *testing.T)
 }
 
 func TestAppleWorkerDefaultsOffAndCancelsBothLanes(t *testing.T) {
-	disabled, err := NewAppleWorker(nil, nil, nil, nil, nil)
+	disabled, err := NewAppleWorker(nil, nil, nil, nil, nil, nil)
 	if err != nil || disabled != nil {
 		t.Fatal("billing worker started without store configuration", err)
 	}
 	disabled.Run(t.Context())
 	_, journal, _ := fixture(t)
-	if _, err := NewAppleWorker(&AppleProvider{}, journal, []Offer{{Store: Apple}}, nil, nil); !errors.Is(err, ErrStoreUnavailable) {
+	if _, err := NewAppleWorker(&AppleProvider{}, journal, []Offer{{Store: Apple}}, nil, nil, nil); !errors.Is(err, ErrStoreUnavailable) {
 		t.Fatal("worker was configured without the account fence", err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -151,5 +151,43 @@ func TestAppleWorkerDefaultsOffAndCancelsBothLanes(t *testing.T) {
 	}
 	if len(exited) != 2 {
 		t.Fatal("worker returned before its calls completed")
+	}
+}
+
+func TestSandboxWorkersRequireCompletionOwnerForNewApp(t *testing.T) {
+	_, journal, _ := fixture(t)
+	withOwner := func(_ context.Context, _ string, commit func() error) error { return commit() }
+	beginOwner := func(context.Context, string) (func(), error) { return func() {}, nil }
+	for _, tc := range []struct {
+		name, app string
+		begin     func(context.Context, string) (func(), error)
+		wantError bool
+	}{
+		{name: "preview", app: "com.gkldevelopment.mychef.preview"},
+		{name: "new app without completion owner", app: AppSandboxBundle, wantError: true},
+		{name: "new app with completion owner", app: AppSandboxBundle, begin: beginOwner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apple := &AppleProvider{cfg: AppleConfig{BundleID: tc.app, Environment: Sandbox}}
+			appleOffers := []Offer{{App: tc.app, Product: "fixture-monthly", Store: Apple, Environment: Sandbox, Interval: Monthly}}
+			worker, err := NewAppleWorker(apple, journal, appleOffers, withOwner, tc.begin, nil)
+			if tc.wantError && (!errors.Is(err, ErrStoreUnavailable) || worker != nil) ||
+				!tc.wantError && (err != nil || worker == nil) {
+				t.Fatalf("unexpected Apple worker result: %v", err)
+			}
+
+			play := &PlayProvider{cfg: PlayConfig{Package: tc.app, Environment: Sandbox}}
+			playOffers := []Offer{{App: tc.app, Product: "fixture-premium", BasePlan: "monthly", Store: Play, Environment: Sandbox, Interval: Monthly}}
+			inbox, err := NewPlayInbox(journal, Sandbox, playOffers, play, make([]byte, 32))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pull := &PlayPull{cfg: PlayPullConfig{Package: tc.app}}
+			service, err := NewPlayService(pull, inbox, withOwner, tc.begin, nil)
+			if tc.wantError && (!errors.Is(err, ErrStoreUnavailable) || service != nil) ||
+				!tc.wantError && (err != nil || service == nil) {
+				t.Fatalf("unexpected Play worker result: %v", err)
+			}
+		})
 	}
 }

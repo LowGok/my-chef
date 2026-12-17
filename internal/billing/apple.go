@@ -27,6 +27,7 @@ var (
 	appleKeyID           = regexp.MustCompile(`^[A-Z0-9]{10}$`)
 	accountUUID          = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	appleCurrency        = regexp.MustCompile(`^[A-Z]{3}$`)
+	appleProductID       = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 	appleSignedDataOID   = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 11, 1}
 	appleDistributionOID = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 2, 1}
 )
@@ -39,6 +40,9 @@ type AppleConfig struct {
 	// Roots are the Apple root certificates provisioned by the server.
 	Roots    *x509.CertPool
 	Products map[string]Interval
+	// HistoricalProducts is configured by the operator for already-authorized
+	// purchases and does not add any SKU to the checkout catalog.
+	HistoricalProducts map[string]Interval
 }
 
 type AppleProvider struct {
@@ -63,7 +67,15 @@ func NewAppleProvider(cfg AppleConfig, client *http.Client, now func() time.Time
 		products[product] = interval
 		intervals[interval] = true
 	}
-	cfg.Products, cfg.Roots = products, cfg.Roots.Clone()
+	historical := make(map[string]Interval, len(cfg.HistoricalProducts))
+	for product, interval := range cfg.HistoricalProducts {
+		if !isPublicAppleProvider(cfg) || !appleProductID.MatchString(product) ||
+			products[product] != "" || !validOffer(Apple, Production, interval) {
+			return nil, ErrPurchaseBinding
+		}
+		historical[product] = interval
+	}
+	cfg.Products, cfg.HistoricalProducts, cfg.Roots = products, historical, cfg.Roots.Clone()
 	if now == nil {
 		now = time.Now
 	}
@@ -73,11 +85,66 @@ func NewAppleProvider(cfg AppleConfig, client *http.Client, now func() time.Time
 	}
 	httpClient := &http.Client{Transport: transport, Timeout: 8 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	origin := "https://api.storekit.apple.com"
+	origin := appleProductionOrigin
 	if cfg.Environment == Sandbox {
-		origin = "https://api.storekit-sandbox.apple.com"
+		origin = appleSandboxOrigin
 	}
 	return &AppleProvider{cfg: cfg, http: httpClient, origin: origin, now: now}, nil
+}
+
+const (
+	appleSandboxHost      = "api.storekit-sandbox.apple.com"
+	appleSandboxOrigin    = "https://" + appleSandboxHost
+	appleProductionHost   = "api.storekit.apple.com"
+	appleProductionOrigin = "https://" + appleProductionHost
+	publicAppleAppRecord  = 6838474400
+)
+
+func (p *AppleProvider) finishSandboxTransaction(ctx context.Context, transaction string) error {
+	if p.cfg.BundleID != AppSandboxBundle || p.cfg.Environment != Sandbox || !appleTransactionID.MatchString(transaction) {
+		return ErrPurchaseBinding
+	}
+	return p.finishTransaction(ctx, appleSandboxOrigin, transaction)
+}
+
+func (p *AppleProvider) finishPublicTransaction(ctx context.Context, transaction string) error {
+	if !isPublicAppleProvider(p.cfg) || !appleTransactionID.MatchString(transaction) {
+		return ErrPurchaseBinding
+	}
+	return p.finishTransaction(withPublicAppleFinish(ctx), appleProductionOrigin, transaction)
+}
+
+func isPublicAppleProvider(cfg AppleConfig) bool {
+	return cfg.BundleID == AppSandboxBundle && cfg.AppAppleID == publicAppleAppRecord && cfg.Environment == Production
+}
+
+func (p *AppleProvider) transactionInterval(product string) (Interval, bool) {
+	if interval, ok := p.cfg.Products[product]; ok {
+		return interval, true
+	}
+	interval, ok := p.cfg.HistoricalProducts[product]
+	return interval, ok
+}
+
+func (p *AppleProvider) finishTransaction(ctx context.Context, origin, transaction string) error {
+	token, err := p.bearer(p.now())
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/inApps/v1/transactions/"+transaction+"/finish", nil)
+	if err != nil {
+		return ErrStoreUnavailable
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := submitProviderRequest(p.http, req)
+	if err != nil {
+		return ErrStoreUnavailable
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return ErrStoreUnavailable
+	}
+	return nil
 }
 
 func (p *AppleProvider) bearer(now time.Time) (string, error) {
@@ -157,8 +224,11 @@ func (p *AppleProvider) verify(ctx context.Context, id string, initial bool) (Pr
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
-	res, err := p.http.Do(req)
+	res, err := submitProviderRequest(p.http, req)
 	if err != nil {
+		if errors.Is(err, ErrPurchaseBinding) {
+			return ProviderProof{}, err
+		}
 		return ProviderProof{}, ErrStoreUnavailable
 	}
 	defer func() { _ = res.Body.Close() }()
@@ -183,16 +253,20 @@ func (p *AppleProvider) verify(ctx context.Context, id string, initial bool) (Pr
 	return p.normalizeTransaction(tx, initial, at)
 }
 
+func newApplePurchasePriceMilliunits(interval Interval) int64 {
+	if interval == Annual {
+		return 69900
+	}
+	return 6990
+}
+
 func (p *AppleProvider) normalizeTransaction(tx appleTransaction, initial bool, at time.Time) (ProviderProof, error) {
 	env := "Production"
 	if p.cfg.Environment == Sandbox {
 		env = "Sandbox"
 	}
-	interval, ok := p.cfg.Products[tx.Product]
-	expectedPrice := int64(6990)
-	if interval == Annual {
-		expectedPrice = 69900
-	}
+	interval, ok := p.transactionInterval(tx.Product)
+	expectedPrice := newApplePurchasePriceMilliunits(interval)
 	revoked := tx.RevocationDate > 0 || tx.Upgraded
 	ordinaryPrice := tx.Price > 0 && appleCurrency.MatchString(tx.Currency) && tx.Storefront != "" &&
 		tx.OfferType == nil && tx.OfferIdentifier == "" && tx.OfferDiscount == ""
