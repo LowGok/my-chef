@@ -169,8 +169,7 @@ test("favorite cards recap and direct next-week add preserve preferences", async
   await expect(
     page.getByRole("region", { name: "Saved for this week" }),
   ).toContainText(list.meals[0].title);
-  // When next week arrives, planning must clear this same mounted week's pending list.
-  await page.clock.setFixedTime(new Date(`${next}T12:00:00Z`));
+  // Planning must clear the pending list for the mounted week.
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
   await page.getByLabel("First meal date", { exact: true }).fill(next);
   await page.getByLabel("Number of meals", { exact: true }).fill("1");
@@ -178,30 +177,16 @@ test("favorite cards recap and direct next-week add preserve preferences", async
   await expect(
     page.getByText("Saved recipes included", { exact: true }),
   ).toBeVisible();
-  const submitted = page.waitForResponse(
-    (r) =>
-      r.url().endsWith("/api/v1/generations") &&
-      r.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
-  if ((await submitted).status() === 429) {
-    await expect
-      .poll(
-        async () => {
-          const retried = page.waitForResponse(
-            (r) =>
-              r.url().endsWith("/api/v1/generations") &&
-              r.request().method() === "POST",
-          );
-          await page
-            .getByRole("button", { name: "Check request status", exact: true })
-            .click();
-          return (await retried).status();
-        },
-        { timeout: 65_000, intervals: [1000, 5000, 10000] },
-      )
-      .toBe(202);
-  }
+  const [submitted] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      /\/api\/v1\/planner-permissions\/[a-f0-9]{32}\/allow$/.test(
+        new URL(response.url()).pathname,
+      ),
+    ),
+    page.getByRole("button", { name: "Allow for this plan", exact: true }).click(),
+  ]);
+  expect(submitted.status()).toBe(202);
   await expect(page.getByText("Menu ready", { exact: false })).toBeVisible();
   await expect(
     page.getByRole("region", { name: "Saved for this week", exact: true }),

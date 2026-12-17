@@ -82,16 +82,19 @@ type Ingredient struct {
 	Date     *string
 }
 type Session struct {
-	Hash        string `gorm:"primaryKey"`
-	UserID      *int64
-	ExpiresUnix int64
+	PublicBrowserRevision *int64
+	Hash                  string `gorm:"primaryKey"`
+	UserID                *int64
+	ExpiresUnix           int64
 }
 
 type NativeFamily struct {
-	ID          string `gorm:"primaryKey"`
-	AnchorHash  string
-	Platform    string
-	ExpiresUnix int64
+	IdentityRevision int64
+	IdentityLane     string `gorm:"column:identity_lane;default:preview"`
+	ID               string `gorm:"primaryKey"`
+	AnchorHash       string
+	Platform         string
+	ExpiresUnix      int64
 }
 
 type NativeAccess struct {

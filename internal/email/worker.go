@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/LowGok/my-chef/internal/email/mailqueue"
+	"github.com/LowGok/my-chef/internal/store"
 	"gorm.io/gorm"
 )
 
@@ -82,7 +83,12 @@ func (w *Worker) Step(ctx context.Context) (bool, error) {
 	var row outbox
 	var body []byte
 	var proofExpiry int64
-	var claimed, found, wrongPurpose bool
+	var claimed, found, wrongPurpose, publicProofFence bool
+	defer func() {
+		if publicProofFence {
+			w.Queue.Store.PublicNativeIdentityWork.RUnlock()
+		}
+	}()
 	err := w.Queue.background(ctx, func(tx *gorm.DB) error {
 		pending := tx.Where("state IN ? AND next_at <= ?", []string{"queued", "sending"}, now.Unix())
 		if w.onlyID != 0 {
@@ -115,8 +121,24 @@ func (w *Worker) Step(ctx context.Context) (bool, error) {
 			wrongPurpose = true
 			return fail("newsletter_role_template")
 		}
+		if row.PublicBrowserRevision != nil {
+			// A withdrawal may already be waiting for this transaction's
+			// other locks. Leave the claim untouched rather than wait here.
+			if !w.Queue.Store.PublicNativeIdentityWork.TryRLock() {
+				found = false
+				return nil
+			}
+			publicProofFence = true
+			allowed, err := store.PublicNativeIdentityAllowed(tx, *row.PublicBrowserRevision, 0)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return fail("public_proof_withdrawn")
+			}
+		}
 		if mailqueue.NewsletterTemplate(row.Template) {
-			allowed, err := mailqueue.NewsletterDispatchAllowed(ctx, tx, row, now)
+			allowed, err := mailqueue.NewsletterDispatchAllowed(ctx, w.Queue.Store, tx, row, now)
 			if err != nil {
 				return err
 			}

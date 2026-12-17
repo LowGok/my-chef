@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import type { Session } from "../src/api";
+import { registerFixture } from "./support/registration";
 
 test("Go serves health and the embedded production frontend", async ({
   page,
@@ -44,28 +44,13 @@ test("entry and menu controls remain usable on narrow screens", async ({
     path: "../test-results/branding/welcome-mobile.png",
     fullPage: true,
   });
-  const session: Session = {
-    csrfToken: "branding-layout-only",
-    user: {
-      id: "10000",
-      firstName: "Robin",
-      lastName: "Cook",
-      email: "branding@example.test",
-      username: "branding",
-      birthdate: null,
-      sex: null,
-      preferences: {
-        diet: [],
-        allergens: [],
-        dislikes: [],
-        technique: [],
-        effort: "Quick weekday meals",
-      },
-    },
-  };
-  await page.route("**/api/v1/session", (route) =>
-    route.fulfill({ json: session }),
-  );
+  const session = await registerFixture(page, {
+    firstName: "Robin",
+    lastName: "Cook",
+    email: "branding@example.test",
+    username: "branding",
+    password: "ChefTest2026!",
+  });
   await page.route("**/api/v1/favorite-weeks/*", (route) =>
     route.fulfill({
       headers: { "X-MyChef-User": session.user!.id },
@@ -187,7 +172,7 @@ test("entry and menu controls remain usable on narrow screens", async ({
         );
     }
     const plan = page.getByRole("button", {
-      name: "Plan my week",
+      name: "Allow for this plan",
       exact: true,
     });
     const action = await plan.boundingBox();
@@ -197,12 +182,12 @@ test("entry and menu controls remain usable on narrow screens", async ({
       const text = Array.from(button.childNodes).find(
         (node) =>
           node.nodeType === Node.TEXT_NODE &&
-          node.textContent?.includes("Plan my week"),
+          node.textContent?.includes("Allow for this plan"),
       )!;
-      const start = text.textContent!.indexOf("Plan my week");
+      const start = text.textContent!.indexOf("Allow for this plan");
       const range = document.createRange();
       range.setStart(text, start);
-      range.setEnd(text, start + "Plan my week".length);
+      range.setEnd(text, start + "Allow for this plan".length);
       return range.getClientRects().length;
     });
     expect(lineCount).toBe(1);
