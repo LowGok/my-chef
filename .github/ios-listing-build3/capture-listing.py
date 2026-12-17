@@ -14,6 +14,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+
+from framebuffer import has_visible_content
 
 DEVICES = {
     "iphone": {
@@ -66,7 +69,7 @@ def run_identity():
     refs = dict(toolingHead=pull["head"]["sha"], baseHead=pull["base"]["sha"], mergeSha=os.environ["GITHUB_SHA"])
     run = os.environ["GITHUB_RUN_ID"]
     if not (number == 58 and event["action"] == "labeled"
-            and event["label"]["name"] == "native-listing-build3-iphone-shopping-intel-r10"
+            and event["label"]["name"] == "native-listing-build3-iphone-painted-intel-r11"
             and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == f"refs/pull/{number}/merge"
             and re.fullmatch(r"[1-9][0-9]*", run)
@@ -112,7 +115,10 @@ def png_size(path):
 
 
 def capture_original(sim, udid, destination, expected_size):
+    time.sleep(3)
     for attempt in range(2):
+        if attempt:
+            time.sleep(6)
         with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".capture-") as directory:
             candidate = Path(directory) / destination.name
             try:
@@ -129,6 +135,11 @@ def capture_original(sim, udid, destination, expected_size):
                 stream.seek(-12, os.SEEK_END)
                 if stream.read() != b"\x00\x00\x00\x00IEND\xaeB\x60\x82":
                     raise RuntimeError("CoreSimulator screenshot is incomplete.")
+            if not has_visible_content(candidate.read_bytes(), expected_size):
+                if attempt:
+                    raise RuntimeError("CoreSimulator framebuffer still lacks visible app content.")
+                print("CoreSimulator framebuffer lacks visible app content. Retrying once.", flush=True)
+                continue
             candidate.rename(destination)
             return size
 
@@ -251,7 +262,7 @@ def device_capture(controls, root, app, family, output):
                 except (OSError, UnicodeError):
                     ui_state = "unavailable"
                 if ui_state not in {"signed-out", "navigation-missing", "week-pending", "meal-pending",
-                                    "shopping-pending", "ready"}:
+                                    "shopping-pending", "view-pending", "paint-pending", "ready"}:
                     ui_state = "unavailable"
                 print(json.dumps({"fixtureRouteStatusClasses": evidence, "listingUiState": ui_state}), flush=True)
                 raise
@@ -267,7 +278,7 @@ def device_capture(controls, root, app, family, output):
         image = output / "iphone-shopping.png"
         size = capture_original(sim, udid, image, DEVICES[family][model])
         return [dict(device=model, runtime=RUNTIME, screen="shopping", locale="en-GB",
-                     loopbackLoginVerified=True, cloudMediaRejectedInPolicyProbe=True,
+                     loopbackLoginVerified=True, cloudMediaRejectedInPolicyProbe=True, framebufferContentVerified=True,
                      file=image.name, dimensions=size, sha256=sha(image.read_bytes()))]
 
 

@@ -20,12 +20,12 @@ jobs:
       github.event.pull_request.draft == true &&
       github.event.pull_request.number == 58 &&
       github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.base.sha == '34a99744c889671766b87b4ebc92a6ed5f68e0a4' &&
+      github.event.pull_request.base.sha == '98d2ca6a4db43888c350a0b2c5395ac0c0de55f4' &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'ci/ios-listing-build3' &&
       github.event.sender.login == 'LowGok' &&
-      github.event.label.name == 'native-listing-build3-iphone-shopping-intel-r10' &&
+      github.event.label.name == 'native-listing-build3-iphone-painted-intel-r11' &&
       github.run_attempt == '1'
     name: Capture iphone
     runs-on: macos-15-intel

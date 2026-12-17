@@ -3,8 +3,23 @@
         guard attempts > 0 else { return }
         let release = directory.appendingPathComponent("mychef-capture-shopping")
         let shopping = FileManager.default.fileExists(atPath: release.path)
-        webView?.evaluateJavaScript("""
+        let retry = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                self?.checkListingFixtureUI(expected, in: directory, attempts: attempts - 1)
+            }
+        }
+        guard let webView, let window = webView.window, window.isKeyWindow,
+              UIApplication.shared.applicationState == .active, !webView.isHidden,
+              webView.alpha > 0, !webView.bounds.isEmpty else {
+            try? Data("view-pending".utf8).write(
+                to: directory.appendingPathComponent("mychef-listing-ui-status"), options: .atomic
+            )
+            retry()
+            return
+        }
+        webView.evaluateJavaScript("""
             (() => {
+              if (document.visibilityState !== 'visible') return 'view-pending';
               const [week, meal] = \(expected);
               if (document.querySelector('#sign-in-email')) return 'signed-out';
               const buttons = [...document.querySelectorAll('nav button')];
@@ -17,11 +32,29 @@
                   tab.click();
                   return 'shopping-pending';
                 }
-                const ready = selectedWeek === week && [...document.querySelectorAll('h2')].some(
-                  heading => heading.textContent.trim() === 'Shopping list.') &&
+                const heading = [...document.querySelectorAll('h2')].find(
+                  node => node.textContent.trim() === 'Shopping list.');
+                const box = heading?.getBoundingClientRect();
+                const ready = selectedWeek === week && box && box.width > 0 && box.height > 0 &&
+                  box.right > 0 && box.bottom > 0 && box.left < innerWidth && box.top < innerHeight &&
                   document.body.innerText.includes('Cherry tomatoes') &&
                   document.body.innerText.includes('Rolled oats');
-                return ready ? 'ready' : 'shopping-pending';
+                const state = document.documentElement.dataset;
+                if (!ready) {
+                  delete state.mychefListingShoppingPaint;
+                  delete state.mychefListingShoppingPaintRequested;
+                  return 'shopping-pending';
+                }
+                if (state.mychefListingShoppingPaint === week) return 'ready';
+                if (state.mychefListingShoppingPaintRequested !== week) {
+                  state.mychefListingShoppingPaintRequested = week;
+                  requestAnimationFrame(() => requestAnimationFrame(() => {
+                    if (state.mychefListingShoppingPaintRequested === week) {
+                      state.mychefListingShoppingPaint = week;
+                    }
+                  }));
+                }
+                return 'paint-pending';
               }
               if (selectedWeek !== week || meals.getAttribute('aria-current') !== 'page') {
                 const state = document.documentElement.dataset;
@@ -43,9 +76,7 @@
                 try? Data("ready".utf8).write(to: directory.appendingPathComponent(name), options: .atomic)
                 if shopping { return }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                self.checkListingFixtureUI(expected, in: directory, attempts: attempts - 1)
-            }
+            retry()
         }
     }
     #endif
