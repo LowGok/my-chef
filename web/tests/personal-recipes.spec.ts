@@ -300,7 +300,7 @@ test("expired personal queue entries are explained and removable before planning
     page.getByRole("region", { name: "Blocked personal recipes", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Plan my week", exact: true }),
+    page.getByRole("button", { name: "Allow for this plan", exact: true }),
   ).toHaveCount(0);
   await page
     .getByRole("button", { name: "Remove blocked recipe", exact: true })
@@ -310,7 +310,7 @@ test("expired personal queue entries are explained and removable before planning
   ).not.toBeVisible();
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
   await expect(
-    page.getByRole("button", { name: "Plan my week", exact: true }),
+    page.getByRole("button", { name: "Allow for this plan", exact: true }),
   ).toBeVisible();
 });
 
@@ -370,7 +370,7 @@ test("copying a meal needs explicit Save, finds an existing copy and allows Free
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
   await page.getByLabel("Number of meals", { exact: true }).fill("1");
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page.getByRole("button", { name: "Allow for this plan", exact: true }).click();
   await page.locator(".recipe-card .recipe-open").first().click();
   const sourceURL = page.url();
   const sourceTitle = await page.locator(".page-heading h2").textContent();
@@ -513,7 +513,7 @@ test("planned personal photos survive library deletion and favorites keep Premiu
   await expect(
     page.locator(".planner .personal-version").first(),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page.getByRole("button", { name: "Allow for this plan", exact: true }).click();
   const photo = page.locator(".recipe-card .recipe-image img").first();
   await expect(photo).toBeVisible();
   const photoURL = await photo.getAttribute("src");
@@ -577,7 +577,7 @@ test("swapping a personal recipe then queuing it uses distinct deliberate reques
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
   await page.getByLabel("Number of meals", { exact: true }).fill("1");
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page.getByRole("button", { name: "Allow for this plan", exact: true }).click();
   await expect(page.locator(".recipe-card").first()).toBeVisible();
   await page
     .getByRole("navigation", { name: "Main navigation" })

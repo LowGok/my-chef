@@ -12,23 +12,25 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 
 final class ProtectedRefresh {
-    private static final String ALIAS = "mychef.refresh.v1";
+    private final String alias;
     private final AtomicFile file;
-    ProtectedRefresh(Context context) {
-        file = new AtomicFile(new File(context.getNoBackupFilesDir(), "native-refresh.v1"));
+    ProtectedRefresh(Context context, boolean publicLane) {
+        alias = publicLane ? "mychef.public.refresh.v1" : "mychef.refresh.v1";
+        String name = publicLane ? "native-public-refresh.v1" : "native-refresh.v1";
+        file = new AtomicFile(new File(context.getNoBackupFilesDir(), name));
     }
     private SecretKey key(boolean create) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        if (!store.containsAlias(ALIAS)) {
+        if (!store.containsAlias(alias)) {
             if (!create) throw new IOException("Missing protected credential key");
             KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-            generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            generator.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setRandomizedEncryptionRequired(true).setKeySize(256).build());
             generator.generateKey();
         }
-        return (SecretKey) store.getKey(ALIAS, null);
+        return (SecretKey) store.getKey(alias, null);
     }
     synchronized String read() throws Exception {
         File base = file.getBaseFile();
@@ -41,7 +43,7 @@ final class ProtectedRefresh {
         if (value == null) {
             // Destroy the key even if removing an inaccessible file later fails.
             KeyStore store = KeyStore.getInstance("AndroidKeyStore");
-            store.load(null); store.deleteEntry(ALIAS);
+            store.load(null); store.deleteEntry(alias);
             file.delete();
             File base = file.getBaseFile();
             if (base.exists() || new File(base.getPath() + ".bak").exists() || new File(base.getPath() + ".new").exists())

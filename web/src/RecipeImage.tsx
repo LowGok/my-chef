@@ -1,11 +1,19 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { mediaPlatform } from "./platform-media";
 import { FoodPlaceholder } from "./components";
 
+import { plannerImageSource } from "./planner-permission";
+
 export const recipeImage = (url: string | null | undefined) =>
-  !!url &&
-  (url.startsWith("https://") ||
-    /^\/api\/v1\/personal-photos\/[0-9a-f]{32}$/.test(url));
+  !!plannerImageSource(url, false);
+export const PlannerImageSuppression = createContext(false);
 
 export function RecipeImage({
   url,
@@ -14,10 +22,10 @@ export function RecipeImage({
   url: string | null | undefined;
   fallback?: ReactNode;
 }) {
+  const suppress = useContext(PlannerImageSuppression);
+  const source = plannerImageSource(url, suppress);
   const port = mediaPlatform();
-  const [src, setSrc] = useState<string | null>(() =>
-    !port && recipeImage(url) ? url! : null,
-  );
+  const [src, setSrc] = useState<string | null>(() => (!port ? source : null));
   const invalidated = useRef(false);
   const pending = useRef<AbortController | null>(null);
   const owned = useRef<(() => void) | null>(null);
@@ -39,13 +47,13 @@ export function RecipeImage({
     let active = true,
       release: (() => void) | undefined;
     setSrc(null);
-    if (!recipeImage(url)) return;
+    if (!source) return;
     if (!port) {
-      setSrc(url!);
+      setSrc(source);
       return;
     }
     void port
-      .loadImage(url!, request.signal)
+      .loadImage(source, request.signal)
       .then((value) => {
         if (!active || invalidated.current) {
           value.release();
@@ -65,8 +73,8 @@ export function RecipeImage({
       release?.();
       if (owned.current === release) owned.current = null;
     };
-  }, [url, port]);
-  return src ? (
+  }, [source, port]);
+  return source && src ? (
     <img
       src={src}
       alt=""

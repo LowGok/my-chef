@@ -21,7 +21,7 @@ type Recovery struct {
 }
 
 func recoveryJobBinding(job store.RecoveryJob) string {
-	return fmt.Sprintf("%d:%d:%s", job.AcceptedOrder, job.ExpiresNS, job.AddressTag)
+	return browserProofBinding(fmt.Sprintf("%d:%d:%s", job.AcceptedOrder, job.ExpiresNS, job.AddressTag), job.PublicBrowserRevision)
 }
 
 func (r *Recovery) recoveryAddressTag(key string) (string, error) {
@@ -37,14 +37,15 @@ func (r *Recovery) Request(ctx context.Context, source, address string) (int, er
 	if r == nil || r.SignUp == nil || r.Keys == nil {
 		return 0, store.ErrRecoveryUnavailable
 	}
-	if _, err := r.proofURL(recoveryLinkPath, ""); err != nil {
+	revision := browserProofRevision(ctx)
+	if _, err := r.browserProofURL(recoveryLinkPath, "", revision); err != nil {
 		return 0, store.ErrRecoveryUnavailable
 	}
-	sourceBucket, err := store.EmailRateBucket(r.RateKey, "recovery-request/source", source)
+	sourceBucket, err := store.EmailRateBucket(r.RateKey, browserRatePurpose(ctx, "recovery-request/source"), source)
 	if err != nil {
 		return 0, store.ErrRecoveryUnavailable
 	}
-	emailBucket, err := store.EmailRateBucket(r.RateKey, "recovery-request/address", key)
+	emailBucket, err := store.EmailRateBucket(r.RateKey, browserRatePurpose(ctx, "recovery-request/address"), key)
 	if err != nil {
 		return 0, store.ErrRecoveryUnavailable
 	}
@@ -54,6 +55,13 @@ func (r *Recovery) Request(ctx context.Context, source, address string) (int, er
 	}
 	var wait int
 	err = r.Store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		allowed, err := browserProofAllowed(tx, revision)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return store.ErrRecoveryUnavailable
+		}
 		now := r.now()
 		result, err := r.Store.ReserveEmailLimits(ctx, tx, now,
 			store.EmailLimit{Bucket: sourceBucket, Maximum: 20, Window: recoveryLifetime},
@@ -68,7 +76,7 @@ func (r *Recovery) Request(ctx context.Context, source, address string) (int, er
 		if err != nil {
 			return err
 		}
-		job := store.RecoveryJob{AcceptedOrder: order, AddressTag: tag, ExpiresNS: now.Add(recoveryLifetime).UnixNano()}
+		job := store.RecoveryJob{AcceptedOrder: order, AddressTag: tag, ExpiresNS: now.Add(recoveryLifetime).UnixNano(), PublicBrowserRevision: revision}
 		box, err := r.Keys.Seal("recovery-job", recoveryJobBinding(job), []byte(key))
 		if err != nil {
 			return err
@@ -100,18 +108,27 @@ func (r *Recovery) openRecoveryJob(job store.RecoveryJob) (string, bool) {
 	return key, err == nil && tag == job.AddressTag
 }
 
-func consumeRecoveryProofs(ctx context.Context, tx *gorm.DB, now time.Time, userID int64) error {
+func consumeRecoveryProofs(ctx context.Context, tx *gorm.DB, now time.Time, proofs *gorm.DB) error {
 	var older []store.RecoveryProof
-	if err := tx.Where("user_id = ? AND consumed_ns IS NULL", userID).Find(&older).Error; err != nil {
+	if err := proofs.Find(&older).Error; err != nil {
 		return err
 	}
 	for _, proof := range older {
 		if err := mailqueue.InvalidateProtected(ctx, tx, now, mailqueue.RecoveryMailKey(proof.AcceptedOrder)); err != nil {
 			return err
 		}
+		if err := tx.Model(&proof).Update("consumed_ns", now.UnixNano()).Error; err != nil {
+			return err
+		}
 	}
-	return tx.Model(&store.RecoveryProof{}).Where("user_id = ? AND consumed_ns IS NULL", userID).
-		Update("consumed_ns", now.UnixNano()).Error
+	return nil
+}
+
+func latestRecoveryIssue(orders store.RecoveryAccountOrder, revision *int64) int64 {
+	if revision == nil {
+		return orders.LatestIssuedOrder
+	}
+	return orders.LatestPublicBrowserOrder
 }
 
 func (r *Recovery) issueRecoveryProof(ctx context.Context, tx *gorm.DB, now time.Time, job store.RecoveryJob,
@@ -120,27 +137,35 @@ func (r *Recovery) issueRecoveryProof(ctx context.Context, tx *gorm.DB, now time
 	if err != nil {
 		return err
 	}
-	link, err := r.proofURL(recoveryLinkPath, token)
+	link, err := r.browserProofURL(recoveryLinkPath, token, job.PublicBrowserRevision)
 	if err != nil {
 		return err
 	}
-	if err := consumeRecoveryProofs(ctx, tx, now, user.ID); err != nil {
+	proofs := tx.Where("user_id = ? AND consumed_ns IS NULL", user.ID)
+	column := "latest_issued_order"
+	if job.PublicBrowserRevision == nil {
+		proofs = proofs.Where("public_browser_revision IS NULL")
+	} else {
+		proofs = proofs.Where("public_browser_revision IS NOT NULL")
+		column = "latest_public_browser_order"
+	}
+	if err := consumeRecoveryProofs(ctx, tx, now, proofs); err != nil {
 		return err
 	}
 	expires := now.Add(recoveryLifetime)
 	proof := store.RecoveryProof{Hash: hash, AcceptedOrder: job.AcceptedOrder, UserID: user.ID,
 		AddressTag: job.AddressTag, EligibilityOrder: orders.EligibilityOrder,
-		IssuedNS: now.UnixNano(), ExpiresNS: expires.UnixNano()}
+		IssuedNS: now.UnixNano(), ExpiresNS: expires.UnixNano(), PublicBrowserRevision: job.PublicBrowserRevision}
 	if err := tx.Create(&proof).Error; err != nil {
 		return err
 	}
 	if _, err := mailqueue.EnqueueProtected(ctx, r.Store, tx, now, expires, r.Keys, mailqueue.Request{
 		OwnerID: user.ID, Key: mailqueue.RecoveryMailKey(job.AcceptedOrder), Recipient: user.Email, Template: mailqueue.RecoveryProofTemplate,
-		Fields: map[string]string{"link": link},
+		Fields: map[string]string{"link": link}, PublicBrowserRevision: job.PublicBrowserRevision,
 	}); err != nil {
 		return err
 	}
-	return tx.Model(&orders).Update("latest_issued_order", job.AcceptedOrder).Error
+	return tx.Model(&orders).Update(column, job.AcceptedOrder).Error
 }
 
 // Step resolves at most one job. Account and proof work is separate from intake.
@@ -169,6 +194,13 @@ func (r *Recovery) step(ctx context.Context, order int64) (bool, error) {
 			if job.ExpiresNS <= now.UnixNano() {
 				return tx.Delete(&job).Error
 			}
+			allowed, err := browserProofAllowed(tx, job.PublicBrowserRevision)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return tx.Delete(&job).Error
+			}
 			key, ok := r.openRecoveryJob(job)
 			if !ok {
 				return tx.Delete(&job).Error
@@ -189,7 +221,7 @@ func (r *Recovery) step(ctx context.Context, order int64) (bool, error) {
 			if err != nil {
 				return err
 			}
-			if job.AcceptedOrder > orders.EligibilityOrder && job.AcceptedOrder > orders.LatestIssuedOrder {
+			if job.AcceptedOrder > orders.EligibilityOrder && job.AcceptedOrder > latestRecoveryIssue(orders, job.PublicBrowserRevision) {
 				if err := r.issueRecoveryProof(ctx, tx, now, job, user, orders); err != nil {
 					return err
 				}
@@ -270,7 +302,7 @@ func requireAnonymousRecovery(tx *gorm.DB, cookie string, now time.Time) error {
 		return ErrSession
 	}
 	var session store.Session
-	err := tx.Where("hash = ? AND user_id IS NULL AND expires_unix > ?", Hash(cookie), now.Unix()).Take(&session).Error
+	err := browserPolicyScope(tx, tx.Statement.Context).Where("hash = ? AND user_id IS NULL AND expires_unix > ?", Hash(cookie), now.Unix()).Take(&session).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrSession
 	}
@@ -280,7 +312,7 @@ func requireAnonymousRecovery(tx *gorm.DB, cookie string, now time.Time) error {
 func (r *Recovery) readRecoveryProof(tx *gorm.DB, hash string, now time.Time) (store.RecoveryProof, store.User, error) {
 	var proof store.RecoveryProof
 	var user store.User
-	if err := tx.Where("hash = ? AND consumed_ns IS NULL AND expires_ns > ?", hash, now.UnixNano()).Take(&proof).Error; err != nil {
+	if err := browserPolicyScope(tx, tx.Statement.Context).Where("hash = ? AND consumed_ns IS NULL AND expires_ns > ?", hash, now.UnixNano()).Take(&proof).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			err = ErrRecoveryProof
 		}
@@ -303,7 +335,7 @@ func (r *Recovery) readRecoveryProof(tx *gorm.DB, hash string, now time.Time) (s
 	if err != nil {
 		return proof, user, err
 	}
-	if proof.AddressTag != tag || orders.EligibilityOrder != proof.EligibilityOrder || orders.LatestIssuedOrder != proof.AcceptedOrder {
+	if proof.AddressTag != tag || orders.EligibilityOrder != proof.EligibilityOrder || latestRecoveryIssue(orders, proof.PublicBrowserRevision) != proof.AcceptedOrder {
 		return proof, user, ErrRecoveryProof
 	}
 	return proof, user, nil
@@ -395,7 +427,7 @@ func invalidateRecovery(ctx context.Context, tx *gorm.DB, now time.Time, userID 
 	if err != nil {
 		return err
 	}
-	if err := consumeRecoveryProofs(ctx, tx, now, userID); err != nil {
+	if err := consumeRecoveryProofs(ctx, tx, now, tx.Where("user_id = ? AND consumed_ns IS NULL", userID)); err != nil {
 		return err
 	}
 	// The durable fence invalidates old jobs even if the external key is

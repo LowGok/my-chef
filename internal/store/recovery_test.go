@@ -24,7 +24,7 @@ func TestRecoveryRestoreUpgradesWithoutChangingIdentityOrSessions(t *testing.T) 
 		t.Fatal(err)
 	}
 	id := int64(1)
-	if err := source.DB.Create(&Session{Hash: "original-session", UserID: &id, ExpiresUnix: 2000}).Error; err != nil {
+	if _, err := source.SQL.ExecContext(ctx, "INSERT INTO sessions(hash,user_id,expires_unix) VALUES(?,?,?)", "original-session", id, 2000); err != nil {
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "recovery-restored.db")
@@ -55,13 +55,13 @@ func TestRecoveryRestoreUpgradesWithoutChangingIdentityOrSessions(t *testing.T) 
 	}
 	var session Session
 	if err := restored.DB.Where("hash = ?", "original-session").Take(&session).Error; err != nil ||
-		session.UserID == nil || *session.UserID != id || session.ExpiresUnix != 2000 {
+		session.UserID == nil || *session.UserID != id || session.ExpiresUnix != 2000 || session.PublicBrowserRevision != nil {
 		t.Fatal("upgrade changed the existing session")
 	}
-	var fence, latest int64
+	var fence, latest, latestPublic int64
 	if err := restored.SQL.QueryRowContext(ctx,
-		"SELECT eligibility_order, latest_issued_order FROM recovery_account_orders WHERE user_id=1").Scan(&fence, &latest); err != nil ||
-		fence != 0 || latest != 0 {
+		"SELECT eligibility_order, latest_issued_order, latest_public_browser_order FROM recovery_account_orders WHERE user_id=1").Scan(&fence, &latest, &latestPublic); err != nil ||
+		fence != 0 || latest != 0 || latestPublic != 0 {
 		t.Fatal("existing verified account did not start at the initial fence")
 	}
 	var restricted int

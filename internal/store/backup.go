@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/LowGok/my-chef/internal/analytics"
+	"github.com/LowGok/my-chef/internal/billing"
 	"github.com/ncruces/go-sqlite3/driver"
 	"gorm.io/gorm"
 )
@@ -142,11 +143,12 @@ func (s *Store) writeSnapshot(ctx context.Context, temp string, upgrade bool, pr
 // An older supported snapshot is upgraded on a temporary copy before publication.
 // Hold the application lock so a concurrently starting server cannot use it.
 type AccountRestoreOptions struct {
-	NewsletterIdentityKey *NewsletterIdentityKey
-	Analytics             *analytics.OpenOptions
-	JournalPath           string
-	TraceRoot             string
-	Cleanup               func(context.Context, *gorm.DB, User) error
+	NewsletterIdentityKey  *NewsletterIdentityKey
+	Analytics              *analytics.OpenOptions
+	JournalPath            string
+	TraceRoot              string
+	Cleanup                func(context.Context, *gorm.DB, User) error
+	AppSandboxBillingStore billing.Store
 }
 
 func Restore(ctx context.Context, backup, destination string, options ...AccountRestoreOptions) error {
@@ -200,24 +202,27 @@ func Restore(ctx context.Context, backup, destination string, options ...Account
 			}
 		}
 	}
-	// Only this read-only restore source may have an earlier known app schema.
-	// The journal itself must already be current and matched; the temporary
-	// application copy is explicitly upgraded before deletion reconciliation.
-	journal, err := source.lifecycleJournal(ctx, opts.JournalPath, false, false, true)
-	if err != nil {
-		return err
-	}
-	newsletterBound, bindErr := journal.newsletterRestoreBinding(ctx, opts.NewsletterIdentityKey)
-	if bindErr != nil {
-		_ = journal.Close()
-		return bindErr
-	}
-	if err = journal.ReconcileIntents(ctx); err != nil {
-		_ = journal.Close()
-		return err
-	}
-	_ = journal.Close()
 	return source.publishSnapshot(ctx, destination, true, func(copy *Store) error {
+		// Verify deletion proofs against the original snapshot after the
+		// destination preflight and staged application upgrade have succeeded.
+		billingJournal, billingActivity, err := source.preflightRestoreBilling(ctx, opts)
+		if err != nil {
+			return err
+		}
+		journal, err := source.lifecycleJournal(ctx, opts.JournalPath, false, false, true)
+		if err != nil {
+			return err
+		}
+		newsletterBound, bindErr := journal.newsletterRestoreBinding(ctx, opts.NewsletterIdentityKey)
+		if bindErr != nil {
+			_ = journal.Close()
+			return bindErr
+		}
+		if err := journal.ReconcileIntents(ctx); err != nil {
+			_ = journal.Close()
+			return err
+		}
+		_ = journal.Close()
 		paired, err := copy.OpenLifecycleJournal(ctx, opts.JournalPath)
 		if err != nil {
 			return err
@@ -260,13 +265,32 @@ func Restore(ctx context.Context, backup, destination string, options ...Account
 		}
 		// Old snapshots must never resurrect consumed refresh credentials.
 		// The trigger also removes native access actors and their anchors.
-		return copy.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := copy.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if !newsletterBound {
 				if err := resetRestoredNewsletter(ctx, tx, time.Now().UTC()); err != nil {
 					return err
 				}
 			}
 			if err := tx.Exec("DELETE FROM native_families").Error; err != nil {
+				return err
+			}
+			if billingActivity {
+				if err := tx.Exec("DELETE FROM sessions").Error; err != nil {
+					return err
+				}
+			}
+			// A restore also retires device keys so it cannot roll assertion counters back.
+			if err := tx.Exec("DELETE FROM reminder_apple_attest_keys").Error; err != nil {
+				return err
+			}
+			// A snapshot can predate an operator's withdrawal.
+			if err := tx.Exec(`UPDATE native_identity_policy
+SET revision=revision+1, active=0, sync_until=0, sync_revision=0
+WHERE id=1 AND (active=1 OR sync_until<>0 OR sync_revision<>0)`).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec(`UPDATE public_native_identity_policy
+SET revision=revision+1, active=0, sync_until=0, sync_revision=0 WHERE id=1`).Error; err != nil {
 				return err
 			}
 			// Fixture authorization is ephemeral across a restore, even when
@@ -278,8 +302,47 @@ func Restore(ctx context.Context, backup, destination string, options ...Account
 				return err
 			}
 			return retireFixtureEntitlements(tx)
-		})
+		}); err != nil {
+			return err
+		}
+		if billingJournal {
+			// Retire outstanding worker authority before the restored app
+			// becomes available, leaving provider facts on the retained journal.
+			if _, err := billing.StartRuntime(ctx, paired.store.SQL); err != nil {
+				return ErrLifecycleJournal
+			}
+		}
+		return nil
 	})
+}
+
+// preflightRestoreBilling reads the same bound journal before any writable open.
+// The caller holds the application and journal locks for the complete restore.
+func (s *Store) preflightRestoreBilling(ctx context.Context, opts AccountRestoreOptions) (journalHasBilling, priorActivity bool, err error) {
+	probe, err := s.lifecycleJournal(ctx, opts.JournalPath, false, true, true)
+	if err != nil {
+		return false, false, err
+	}
+	defer func() { _ = probe.Close() }()
+	journalHasBilling, err = hasBillingStorage(ctx, probe.store.SQL)
+	if err != nil {
+		return false, false, err
+	}
+	if !journalHasBilling && opts.AppSandboxBillingStore == "" {
+		return false, false, nil
+	}
+	if err := billing.CheckRuntimeStorage(ctx, probe.store.SQL); err != nil {
+		return false, false, ErrLifecycleJournal
+	}
+	if opts.AppSandboxBillingStore != "" {
+		if err := billing.CheckAppSandboxCompletionStorage(ctx, probe.store.SQL, opts.AppSandboxBillingStore); err != nil {
+			return false, false, ErrLifecycleJournal
+		}
+	}
+	if err := probe.store.SQL.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM billing_attempts)").Scan(&priorActivity); err != nil {
+		return false, false, ErrLifecycleJournal
+	}
+	return true, priorActivity, nil
 }
 
 func publishDatabase(ctx context.Context, destination string, write func(string) error) error {

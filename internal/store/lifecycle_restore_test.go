@@ -46,6 +46,64 @@ func TestAccountRestoreRequiresIndependentJournal(t *testing.T) {
 	}
 }
 
+func TestAccountRestoreLeavesJournalUntouchedWhenDestinationExists(t *testing.T) {
+	s, journal, actor := accountDeletionFixture(t)
+	ctx := t.Context()
+	const operation = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	var incarnation string
+	if err := s.SQL.QueryRowContext(ctx, "SELECT incarnation FROM account_incarnations WHERE user_id=?", actor.UserID).Scan(&incarnation); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.PrepareDeletion(ctx, operation, incarnation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SQL.ExecContext(ctx, "INSERT INTO lifecycle_operations(operation,incarnation,created_ns) VALUES(?,?,1)", operation, incarnation); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	snapshot := filepath.Join(root, "snapshot.db")
+	if err := s.Backup(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(root, "existing.db")
+	original := []byte("existing private destination")
+	if err := os.WriteFile(destination, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	options := AccountRestoreOptions{JournalPath: journal.Path}
+	if err := Restore(ctx, snapshot, destination, options); err == nil {
+		t.Fatal("restore accepted an occupied destination")
+	}
+	if contents, err := os.ReadFile(destination); err != nil || !bytes.Equal(contents, original) {
+		t.Fatalf("restore changed the occupied destination: %v", err)
+	}
+	if deleted, err := journal.IsDeleted(ctx, incarnation); err != nil || deleted {
+		t.Fatalf("refused restore committed the prepared deletion: deleted=%v err=%v", deleted, err)
+	}
+	var state string
+	if err := journal.store.SQL.QueryRowContext(ctx, "SELECT state FROM lifecycle_deletions WHERE operation=?", operation).Scan(&state); err != nil || state != "prepared" {
+		t.Fatalf("refused restore did not retain the prepared marker: state=%s err=%v", state, err)
+	}
+
+	destination = filepath.Join(root, "restored.db")
+	if err := Restore(ctx, snapshot, destination, options); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := journal.IsDeleted(ctx, incarnation); err != nil || !deleted {
+		t.Fatalf("retry failed to reconcile the prepared deletion: deleted=%v err=%v", deleted, err)
+	}
+	restored, err := OpenReadOnly(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restored.Close() }()
+	var retained int
+	if err := restored.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE user_id=?", actor.UserID).Scan(&retained); err != nil || retained != 0 {
+		t.Fatalf("retry restored the deleted account: count=%d err=%v", retained, err)
+	}
+}
+
 func TestAccountRestorePurgesDeletedIncarnationAndKeepsLaterUploadCleanup(t *testing.T) {
 	s, j, actor := recipeImageFixture(t)
 	ctx := t.Context()

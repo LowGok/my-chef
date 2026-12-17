@@ -13,31 +13,34 @@ import (
 var ErrRecoveryUnavailable = errors.New("password recovery unavailable")
 
 type RecoveryJob struct {
-	AcceptedOrder int64 `gorm:"primaryKey;autoIncrement:false"`
-	AddressTag    string
-	ExpiresNS     int64 `gorm:"column:expires_ns"`
-	Draft         string
+	PublicBrowserRevision *int64
+	AcceptedOrder         int64 `gorm:"primaryKey;autoIncrement:false"`
+	AddressTag            string
+	ExpiresNS             int64 `gorm:"column:expires_ns"`
+	Draft                 string
 }
 
 func (RecoveryJob) TableName() string { return "recovery_jobs" }
 
 type RecoveryProof struct {
-	Hash             string `gorm:"primaryKey"`
-	AcceptedOrder    int64
-	UserID           int64
-	AddressTag       string
-	EligibilityOrder int64
-	IssuedNS         int64  `gorm:"column:issued_ns"`
-	ExpiresNS        int64  `gorm:"column:expires_ns"`
-	ConsumedNS       *int64 `gorm:"column:consumed_ns"`
+	PublicBrowserRevision *int64
+	Hash                  string `gorm:"primaryKey"`
+	AcceptedOrder         int64
+	UserID                int64
+	AddressTag            string
+	EligibilityOrder      int64
+	IssuedNS              int64  `gorm:"column:issued_ns"`
+	ExpiresNS             int64  `gorm:"column:expires_ns"`
+	ConsumedNS            *int64 `gorm:"column:consumed_ns"`
 }
 
 func (RecoveryProof) TableName() string { return "recovery_proofs" }
 
 type RecoveryAccountOrder struct {
-	UserID            int64 `gorm:"primaryKey;autoIncrement:false"`
-	EligibilityOrder  int64
-	LatestIssuedOrder int64
+	UserID                   int64 `gorm:"primaryKey;autoIncrement:false"`
+	EligibilityOrder         int64
+	LatestIssuedOrder        int64
+	LatestPublicBrowserOrder int64
 }
 
 func (RecoveryAccountOrder) TableName() string { return "recovery_account_orders" }
