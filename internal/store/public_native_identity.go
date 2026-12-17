@@ -97,6 +97,7 @@ type publicProviderSubmission struct {
 }
 
 type publicProviderGate struct {
+	policyWrite sync.Mutex
 	mu          sync.Mutex
 	transitions int
 	active      map[*publicProviderSubmission]struct{}
@@ -148,9 +149,24 @@ func (s *Store) SetPublicNativeIdentityPolicy(ctx context.Context, expected int6
 	if expected < 0 || syncUntil < 0 || active && syncUntil != 0 || syncUntil != 0 && syncUntil <= now.Unix() {
 		return NativeIdentityPolicy{}, errors.New("invalid public native identity policy")
 	}
-	current, err := s.PublicNativeIdentityPolicy(ctx)
+	// Serialize the snapshot, cancellation and write so a stale operator
+	// cannot cancel traffic admitted under a newer decision.
+	s.publicProvider.policyWrite.Lock()
+	defer s.publicProvider.policyWrite.Unlock()
+	// A provider send can hold the application connection. Use a separate
+	// read-only WAL snapshot for the CAS preflight so an otherwise valid
+	// withdrawal can reach the cancellation gate while that send is active.
+	reader, err := OpenReadOnly(s.Path)
 	if err != nil {
 		return NativeIdentityPolicy{}, err
+	}
+	current, err := reader.PublicNativeIdentityPolicy(ctx)
+	closeErr := reader.Close()
+	if err != nil {
+		return NativeIdentityPolicy{}, err
+	}
+	if closeErr != nil {
+		return NativeIdentityPolicy{}, closeErr
 	}
 	if current.Revision != expected || syncUntil != 0 && !current.Active {
 		return NativeIdentityPolicy{}, errors.New("public native identity policy changed; reconcile current state")
@@ -210,6 +226,8 @@ func PublicNativeIdentityOpenRevision(ctx context.Context) (int64, bool) {
 // ClosePublicNativeIdentityOnStartup retires the previous process's permit
 // before the public listener or its delivery workers can accept requests.
 func (s *Store) ClosePublicNativeIdentityOnStartup(ctx context.Context) error {
+	s.publicProvider.policyWrite.Lock()
+	defer s.publicProvider.policyWrite.Unlock()
 	finishTransition := s.stopPublicProviderSubmissions()
 	defer finishTransition()
 	s.PublicNativeIdentityWork.Lock()

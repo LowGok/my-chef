@@ -78,6 +78,18 @@ func rejectedReplay(ctx context.Context, tx *sql.Tx, p VerifiedPeriod) (bool, er
 	return match, err
 }
 
+func retiredPlayToken(ctx context.Context, db reader, env Environment, digest string) (bool, error) {
+	key, err := billingPrivacyKey(ctx, db)
+	if err != nil {
+		return false, err
+	}
+	defer clear(key)
+	var retired bool
+	err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM billing_replay_markers WHERE digest=?)`,
+		replayDigest(key, env, Play, "subscription", digest)).Scan(&retired)
+	return retired, err
+}
+
 // PurgeForDeletion runs in the external transaction that commits the app's
 // matching deletion marker. Only unlinkable purchase digests survive.
 func PurgeForDeletion(ctx context.Context, tx *sql.Tx, operation, incarnation string) error {

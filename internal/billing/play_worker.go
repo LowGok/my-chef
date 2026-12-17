@@ -30,7 +30,7 @@ func (i *PlayInbox) claim(ctx context.Context, now time.Time) (playWork, error) 
 	err = i.journal.db.QueryRowContext(ctx, `UPDATE billing_play_notices SET lease=?,lease_ns=?
  WHERE environment=? AND event_id=(SELECT n.event_id FROM billing_play_notices n
  JOIN billing_attempts a USING(binding)
- WHERE n.environment=? AND n.state='ready' AND n.due_ns<=? AND n.lease_ns<=? AND (?='' OR a.incarnation=?)
+ WHERE n.environment=? AND n.state='ready' AND n.due_ns<=? AND n.lease_ns<=? AND (?='' OR a.incarnation=?)`+i.publicAttempt()+`
  AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=a.incarnation AND d.state!='cancelled')
  ORDER BY n.due_ns,n.event_id LIMIT 1)
  AND `+currentGenerationSQL+`=?
@@ -103,8 +103,8 @@ func (r PlayReconciler) RunBatch(ctx context.Context) (ReconcileBatch, error) {
 		}
 		batch.Processed++
 	}
-	err := i.journal.db.QueryRowContext(ctx, `SELECT count(*) FROM billing_play_notices
- WHERE environment=? AND state='failed'`, i.env).Scan(&batch.Failed)
+	err := i.journal.db.QueryRowContext(ctx, `SELECT count(*) FROM billing_play_notices n JOIN billing_attempts a USING(binding)
+ WHERE n.environment=? AND n.state='failed'`+i.publicAttempt(), i.env).Scan(&batch.Failed)
 	return batch, err
 }
 
@@ -144,7 +144,7 @@ func (r PlayReconciler) reconcile(parent context.Context, work playWork, now fun
 	if err != nil {
 		return err
 	}
-	result, err := i.journal.restoreWithHooks(ctx, owner, Play, i.env, i.offers, token,
+	result, err := i.journal.restoreWithHooks(r.bindPublicProofOwner(ctx, owner), owner, Play, i.env, i.offers, token,
 		playNoticeVerifier{i.provider, work}, func(commit func() error) error {
 			return r.WithLiveOwner(ctx, owner, commit)
 		}, func(ctx context.Context, tx *sql.Tx) error {
@@ -158,6 +158,31 @@ func (r PlayReconciler) reconcile(parent context.Context, work playWork, now fun
 	}
 	return r.acknowledgeWithLease(ctx, owner, token, work.binding, "", now, func(ctx context.Context, db reader, at time.Time) error {
 		return i.leaseCurrent(ctx, db, work, at)
+	})
+}
+
+func (r PlayReconciler) bindPublicProofOwner(ctx context.Context, owner string) context.Context {
+	if !r.Inbox.public {
+		return ctx
+	}
+	admit, _ := ctx.Value(providerSubmissionKey{}).(providerSubmission)
+	return WithProviderSubmission(ctx, func(ctx context.Context) (func(), error) {
+		if admit == nil || r.beginAckOwner == nil {
+			return nil, ErrPurchaseBinding
+		}
+		release, err := admit(ctx)
+		if err != nil {
+			return nil, err
+		}
+		releaseOwner, err := r.beginAckOwner(ctx, owner)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		return func() {
+			releaseOwner()
+			release()
+		}, nil
 	})
 }
 

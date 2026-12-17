@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"time"
@@ -156,6 +158,10 @@ func nativeIssue(ctx context.Context, tx *gorm.DB, family store.NativeFamily, us
 }
 
 func (m *Manager) NativeLoad(ctx context.Context, token string) (NativeSession, error) {
+	return loadNativeSession(ctx, m.Store.DB.WithContext(ctx), token)
+}
+
+func loadNativeSession(ctx context.Context, db *gorm.DB, token string) (NativeSession, error) {
 	if !nativeToken(token) || !validNativeIdentity(nativeIdentity(ctx)) {
 		return NativeSession{}, ErrSession
 	}
@@ -166,7 +172,7 @@ func (m *Manager) NativeLoad(ctx context.Context, token string) (NativeSession, 
 		IdentityLane     string
 		IdentityRevision int64
 	}
-	err := m.Store.DB.WithContext(ctx).Table("sessions s").Select("s.hash,s.user_id,s.expires_unix,a.family_id,f.platform,f.identity_lane,f.identity_revision").
+	err := db.Table("sessions s").Select("s.hash,s.user_id,s.expires_unix,a.family_id,f.platform,f.identity_lane,f.identity_revision").
 		Joins("JOIN native_accesses a ON a.hash=s.hash").
 		Joins("JOIN native_families f ON f.id=a.family_id").
 		Joins("JOIN sessions root ON root.hash=f.anchor_hash").
@@ -180,13 +186,96 @@ func (m *Manager) NativeLoad(ctx context.Context, token string) (NativeSession, 
 	if p, checked := identityPolicy(ctx); checked && p.revision != row.IdentityRevision {
 		return NativeSession{}, ErrNativeIdentityPolicy
 	}
-	if err := requirePublicNativePolicy(ctx, m.Store.DB.WithContext(ctx)); err != nil {
+	if err := requirePublicNativePolicy(ctx, db); err != nil {
 		return NativeSession{}, err
 	}
 	if !identityPermits(ctx, row.IdentityRevision, row.UserID) {
 		return NativeSession{}, ErrSession
 	}
 	return NativeSession{IdentityRevision: row.IdentityRevision, IdentityLane: row.IdentityLane, Session: row.Session, FamilyID: row.FamilyID, Platform: row.Platform}, nil
+}
+
+// NativePurchaseSession is derived from the current access record and original
+// verified account. Its access digest is specific to one token, even in a family.
+type NativePurchaseSession struct {
+	Owner, Family string
+	AccessDigest  [sha256.Size]byte
+	UserID        int64
+}
+
+// WithPublicNativePurchaseSession fences a local journal mutation against the
+// application writer. The callback must not perform provider I/O.
+func (m *Manager) WithPublicNativePurchaseSession(ctx context.Context, token, platform string, apply func(NativePurchaseSession) error) error {
+	if !ordinaryNativePurchaseContext(ctx) {
+		return ErrSession
+	}
+	return m.Store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		proof, err := livePublicNativePurchaseSession(ctx, tx, token, platform)
+		if err != nil {
+			return err
+		}
+		return apply(proof)
+	})
+}
+
+// BeginPublicNativePurchaseSubmission holds the verified ordinary session at
+// the shared app writer until the bounded sender finishes writing or closes.
+// Calling release before that boundary would permit refresh or logout to race
+// with a submission that has not sent any user material yet.
+func (m *Manager) BeginPublicNativePurchaseSubmission(ctx context.Context, token, platform string,
+	expected NativePurchaseSession) (func(), error) {
+	if !ordinaryNativePurchaseContext(ctx) {
+		return nil, ErrSession
+	}
+	conn, err := m.Store.SQL.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Use the original context for queries, but release this transaction only
+	// once the sender has stopped writing to its socket.
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	release := func() {
+		_ = tx.Rollback()
+		_ = conn.Close()
+	}
+	db := m.Store.DB.WithContext(ctx)
+	db.Statement.ConnPool = tx
+	live, err := livePublicNativePurchaseSession(ctx, db, token, platform)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	if live != expected {
+		release()
+		return nil, ErrSession
+	}
+	return release, nil
+}
+
+func ordinaryNativePurchaseContext(ctx context.Context) bool {
+	policy, ok := identityPolicy(ctx)
+	return ok && policy.until == 0 && nativeIdentity(ctx) == store.PublicNativeLane
+}
+
+func livePublicNativePurchaseSession(ctx context.Context, tx *gorm.DB, token, platform string) (NativePurchaseSession, error) {
+	live, err := loadNativeSession(ctx, tx, token)
+	if err != nil {
+		return NativePurchaseSession{}, err
+	}
+	if live.Platform != platform || live.Session.UserID == nil {
+		return NativePurchaseSession{}, ErrSession
+	}
+	proof := NativePurchaseSession{Family: live.FamilyID, AccessDigest: sha256.Sum256([]byte(token)), UserID: *live.Session.UserID}
+	err = tx.Raw(`SELECT a.incarnation FROM account_incarnations a JOIN users u ON u.user_id=a.user_id
+ WHERE a.user_id=? AND u.email_verified_at>0 AND u.isNewsletterOnly=0`, *live.Session.UserID).Row().Scan(&proof.Owner)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && proof.Owner == "" {
+		return NativePurchaseSession{}, ErrSession
+	}
+	return proof, err
 }
 
 func (m *Manager) NativeRefresh(ctx context.Context, token string) (NativeTokens, error) {

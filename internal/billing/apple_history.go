@@ -128,6 +128,15 @@ func (p *AppleProvider) persistHistoryPage(ctx context.Context, j *Journal, c ap
 			return ErrUnresolved
 		}
 		for _, notice := range notices {
+			if isPublicAppleProvider(p.cfg) {
+				owned, err := knownPublicAppleAttempt(ctx, tx, notice)
+				if err != nil {
+					return err
+				}
+				if !owned {
+					continue
+				}
+			}
 			if err := enqueueAppleNotice(ctx, tx, notice, at); err != nil && !errors.Is(err, errUnownedAppleNotice) {
 				return err
 			}
@@ -194,7 +203,7 @@ func (p *AppleProvider) readHistoryPage(ctx context.Context, c appleHistoryCurso
 	}
 	var notices []AppleNotice
 	for _, record := range page.Records {
-		n, err := p.verifiedNotice(record.Payload, at)
+		n, err := p.verifiedNotice(record.Payload, at, false)
 		if err != nil {
 			return nil, "", err
 		}
@@ -205,7 +214,7 @@ func (p *AppleProvider) readHistoryPage(ctx context.Context, c appleHistoryCurso
 	return notices, page.Next, nil
 }
 
-func (p *AppleProvider) verifiedNotice(signed string, at time.Time) (*AppleNotice, error) {
+func (p *AppleProvider) verifiedNotice(signed string, at time.Time, publicCallback bool) (*AppleNotice, error) {
 	data, err := p.verifySignedPayload(signed, at)
 	var notice struct {
 		ID         string `json:"notificationUUID"`
@@ -222,8 +231,12 @@ func (p *AppleProvider) verifiedNotice(signed string, at time.Time) (*AppleNotic
 		notice.SignedDate <= 0 || notice.SignedDate > at.Add(time.Minute).UnixMilli() {
 		return nil, ErrPurchaseBinding
 	}
-	// Summary and test notices can have no transaction payload.
+	// The authenticated History request already selects the app and environment.
+	// An inbound public callback must establish those facts in its signed data.
 	if notice.Data == nil {
+		if publicCallback {
+			return nil, ErrPurchaseBinding
+		}
 		return nil, nil
 	}
 	env := "Production"
@@ -242,13 +255,28 @@ func (p *AppleProvider) verifiedNotice(signed string, at time.Time) (*AppleNotic
 		tx.SignedDate > notice.SignedDate+time.Minute.Milliseconds() {
 		return nil, ErrPurchaseBinding
 	}
-	_, known := p.cfg.Products[tx.Product]
-	if !known || tx.Binding == "" {
+	_, known := p.transactionInterval(tx.Product)
+	proofNotice := AppleNotice{Environment: p.cfg.Environment, ID: strings.ToLower(notice.ID),
+		Binding: strings.ToLower(tx.Binding), Transaction: tx.Transaction}
+	bound := tx.Type == "Auto-Renewable Subscription" && tx.GroupID == p.cfg.GroupID &&
+		accountUUID.MatchString(tx.Binding) && appleTransactionID.MatchString(tx.Transaction)
+	if !known {
+		// For this exact public app, the protected original SKU may still
+		// match a signed purchase after its provider configuration changed.
+		if isPublicAppleProvider(p.cfg) && bound && appleProductID.MatchString(tx.Product) {
+			proofNotice.unconfiguredProduct = tx.Product
+			return &proofNotice, nil
+		}
 		return nil, nil
 	}
-	if tx.Type != "Auto-Renewable Subscription" || tx.GroupID != p.cfg.GroupID || !accountUUID.MatchString(tx.Binding) ||
-		!appleTransactionID.MatchString(tx.Transaction) {
+	if tx.Binding == "" {
+		if publicCallback {
+			return nil, ErrPurchaseBinding
+		}
+		return nil, nil
+	}
+	if !bound {
 		return nil, ErrPurchaseBinding
 	}
-	return &AppleNotice{Environment: p.cfg.Environment, ID: strings.ToLower(notice.ID), Binding: strings.ToLower(tx.Binding), Transaction: tx.Transaction}, nil
+	return &proofNotice, nil
 }

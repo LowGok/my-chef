@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -176,6 +178,101 @@ func TestSandboxProviderFenceHoldsThroughPOSTBody(t *testing.T) {
 	close(reply)
 	if err := <-result; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPublicPlayProviderAdmissionWaitsUntilTLSWrite(t *testing.T) {
+	for _, withdraw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("withdraw=%t", withdraw), func(t *testing.T) {
+			const payload = `{"integrity_token":"fixture"}`
+			dialed, finishDial := make(chan struct{}), make(chan struct{})
+			admitted, released := make(chan struct{}), make(chan struct{})
+			received, reply := make(chan string, 1), make(chan struct{})
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				received <- string(body)
+				<-reply
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			finishReply := sync.OnceFunc(func() { close(reply) })
+			defer finishReply()
+			client := server.Client()
+			client.Timeout = 3 * time.Second
+			transport := client.Transport.(*http.Transport)
+			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				close(dialed)
+				select {
+				case <-finishDial:
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			ctx := context.WithValue(t.Context(), providerAdmissionAtWriteKey{}, true)
+			ctx = WithProviderSubmission(ctx, func(context.Context) (func(), error) {
+				close(admitted)
+				if withdraw {
+					return nil, ErrUnresolved
+				}
+				return func() { close(released) }, nil
+			})
+			request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				response, err := submitProviderRequest(client, request)
+				if err == nil {
+					err = response.Body.Close()
+				}
+				done <- err
+			}()
+			select {
+			case <-dialed:
+			case <-time.After(time.Second):
+				t.Fatal("the fixture did not dial")
+			}
+			select {
+			case <-admitted:
+				t.Error("the app writer was taken before TLS")
+			default:
+			}
+			close(finishDial)
+			if withdraw {
+				if err := <-done; !errors.Is(err, ErrUnresolved) {
+					t.Fatal("changed gate was not respected at the first wire write", err)
+				}
+				select {
+				case <-received:
+					t.Fatal("the provider received a refused request")
+				default:
+				}
+				return
+			}
+			select {
+			case body := <-received:
+				if body != payload {
+					t.Error("the provider received different bytes")
+				}
+			case <-time.After(time.Second):
+				t.Error("the provider never got the request")
+			}
+			select {
+			case <-released:
+			case <-time.After(time.Second):
+				t.Error("the app writer waited for the response")
+			}
+			finishReply()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

@@ -83,7 +83,9 @@ const nativeCancellationEligible = `
  AND EXISTS(SELECT 1 FROM billing_cancel_challenges c WHERE c.attempt=billing_attempts.id
  AND c.generation=? AND c.digest=? AND c.issued_ns<=? AND c.expires_ns>?)
  AND NOT EXISTS(SELECT 1 FROM lifecycle_deletions d WHERE d.incarnation=billing_attempts.incarnation AND d.state!='cancelled')
- AND NOT EXISTS(SELECT 1 FROM billing_subscriptions s WHERE s.binding=billing_attempts.binding)
+ AND ` + withoutBoundStoreEvidence
+
+const withoutBoundStoreEvidence = `NOT EXISTS(SELECT 1 FROM billing_subscriptions s WHERE s.binding=billing_attempts.binding)
  AND NOT EXISTS(SELECT 1 FROM billing_apple_notices n WHERE n.binding=billing_attempts.binding)
  AND NOT EXISTS(SELECT 1 FROM billing_play_notices n WHERE n.binding=billing_attempts.binding)
  AND NOT EXISTS(SELECT 1 FROM billing_play_polls n WHERE n.binding=billing_attempts.binding)

@@ -20,18 +20,14 @@ jobs:
       github.event.pull_request.draft == true &&
       github.event.pull_request.number == 58 &&
       github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == '5e1e7ce09e204f367268dc1453e09ff749e477b0' &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.head.ref == 'ci/ios-listing-build3' &&
       github.event.sender.login == 'LowGok' &&
-      github.event.label.name == 'native-listing-build3-arm-r8' &&
+      github.event.label.name == 'native-listing-build3-iphone-shopping-r9' &&
       github.run_attempt == '1'
-    name: Capture ${{ matrix.family }}
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        family: [iphone, ipad]
+    name: Capture iphone
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -57,7 +53,7 @@ jobs:
           cache: false
       - name: Capture the verified app UI on the selected simulator
         env:
-          LISTING_FAMILY: ${{ matrix.family }}
+          LISTING_FAMILY: iphone
           EVENT_TOOLING_HEAD: ${{ github.event.pull_request.head.sha }}
         shell: bash
         run: |
@@ -68,10 +64,9 @@ jobs:
       - name: Upload this simulator's originals and provenance
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: mychef-build3-listing-${{ github.run_id }}-${{ matrix.family }}
+          name: mychef-build3-listing-${{ github.run_id }}-iphone
           path: |
-            ${{ runner.temp }}/mychef-build3-listing/${{ matrix.family }}-meals.png
-            ${{ runner.temp }}/mychef-build3-listing/${{ matrix.family }}-shopping.png
+            ${{ runner.temp }}/mychef-build3-listing/iphone-shopping.png
             ${{ runner.temp }}/mychef-build3-listing/capture-receipt.json
           if-no-files-found: error
           retention-days: 1

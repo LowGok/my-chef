@@ -816,3 +816,149 @@ test("ordinary sign-in protects saved Shopping across both account and incarnati
     setShoppingStorage(null);
   }
 });
+
+const playTerms = [
+  { interval: "monthly", priceMicros: 6_990_000 },
+  { interval: "annual", priceMicros: 69_900_000 },
+] as const;
+
+function checkoutBridge() {
+  const { native, calls } = bridge();
+  native.configuration = async () => ({ platform: "android", apiOrigin: "https://mychef.dev", identityLane: "public-app" });
+  native.readPublicRefresh = async () => ({ value: null });
+  native.writePublicRefresh = async () => {};
+  const request = native.request;
+  const response = (value: unknown, owner?: string): Awaited<ReturnType<NativeBridge["request"]>> => ({
+    status: 200,
+    headers: owner ? { "content-type": "application/json", "x-mychef-user": owner } : { "content-type": "application/json" },
+    body: btoa(JSON.stringify(value)),
+  });
+  native.request = async (input) => {
+    if (input.path.endsWith("/offers")) {
+      calls.push(input);
+      const owner = input.headers.authorization === "Bearer " + "c".repeat(64) ? "42" : "41";
+      return response({ currency: "EUR", offers: playTerms }, owner);
+    }
+    if (input.path.endsWith("/login")) {
+      const now = Math.floor(Date.now() / 1000);
+      return response({ user: { id: "42" }, native: {
+        accessToken: "c".repeat(64), refreshToken: "d".repeat(64),
+        accessExpiresUnix: now + 60, sessionExpiresUnix: now + 600,
+      }});
+    }
+    return request(input);
+  };
+  return { native, calls };
+}
+
+test("Play checkout binds displayed terms to the bearer, owner and ordinary Android lane that read them", async () => {
+  const { native, calls } = checkoutBridge();
+  const starts: unknown[] = [];
+  native.purchasePublicSubscription = async (input) => {
+    starts.push(input);
+    return { status: "pending" };
+  };
+  let admission: PublicNativeAdmission = { mode: "open", revision: 1 };
+  const transport = await createNativeTransport(native, "android", () => admission);
+  const read = transport.readNativeOffers!;
+  await expect(read("42")).rejects.toThrow();
+  const firstOwner = (await read("41"))!;
+  expect(firstOwner.offers).toEqual(playTerms);
+  await expect(firstOwner.purchase({ ...playTerms[0], priceMicros: 6_999_999 })).rejects.toThrow();
+  expect(starts).toHaveLength(0);
+  await transport.request("/api/v1/login", { method: "POST", body: "{}" });
+  const secondOwner = (await read("42"))!;
+  await expect(firstOwner.purchase(playTerms[0])).rejects.toThrow();
+  expect(starts).toHaveLength(0);
+  await expect(secondOwner.purchase(playTerms[0])).resolves.toBe("pending");
+  await expect(secondOwner.purchase(playTerms[0])).rejects.toThrow();
+  expect(starts).toEqual([{ ...playTerms[0], accessToken: "c".repeat(64) }]);
+  expect(calls.at(-1)?.path).toBe("/api/native/v1/ordinary/billing/play/offers");
+  const next = (await read("42"))!;
+  admission = { mode: "reviewer", revision: 2 };
+  expect(transport.readNativeOffers).toBeUndefined();
+  await expect(next.purchase(playTerms[0])).rejects.toThrow();
+  expect(starts).toHaveLength(1);
+});
+
+test("Play checkout cannot start during another account's sign-in or repeat an uncertain native request", async () => {
+  const { native } = checkoutBridge();
+  const original = native.request;
+  let allowLogin!: () => void;
+  let finishPurchase!: () => void;
+  const loginRelease = new Promise<void>((resolve) => { allowLogin = resolve; });
+  const purchaseRelease = new Promise<void>((resolve) => { finishPurchase = resolve; });
+  native.request = async (input) => {
+    if (input.path.endsWith("/login")) {
+      await loginRelease;
+      return { status: 401, headers: {}, body: "" };
+    }
+    return original(input);
+  };
+  let starts = 0;
+  native.purchasePublicSubscription = async () => {
+    starts++;
+    await purchaseRelease;
+    return { status: "pending" };
+  };
+  const admission: PublicNativeAdmission = { mode: "open", revision: 1 };
+  const transport = await createNativeTransport(native, "android", () => admission);
+  const read = transport.readNativeOffers!;
+  const beforeLogin = (await read("41"))!;
+  const login = transport.request("/api/v1/login", { method: "POST", body: "{}" });
+  await expect(beforeLogin.purchase(playTerms[1])).rejects.toThrow();
+  expect(starts).toBe(0);
+  allowLogin();
+  await login;
+  const current = (await read("41"))!;
+  const first = current.purchase(playTerms[1]);
+  await expect(current.purchase(playTerms[1])).rejects.toThrow();
+  expect(starts).toBe(1);
+  const overlappingLogin = transport.request("/api/v1/login", { method: "POST", body: "{}" });
+  await overlappingLogin;
+  finishPurchase();
+  await expect(first).rejects.toThrow();
+  expect(starts).toBe(1);
+});
+
+test("App Store checkout uses dedicated native methods for the original ordinary owner", async () => {
+  const { native, calls } = checkoutBridge();
+  native.configuration = async () => ({ platform: "ios", apiOrigin: "https://mychef.dev", identityLane: "public-app" });
+  let available = false;
+  const ticket = "86c964de-3d4b-46e6-9cdf-0fa25a0e512d";
+  const legacy: unknown[] = [];
+  const starts: unknown[] = [];
+  native.purchasePublicSubscription = async (input) => { legacy.push(input); return { status: "pending" }; };
+  native.readPublicAppleOffers = async ({ accessToken }) => {
+    const actualOwner = accessToken === "c".repeat(64) ? "42" : "41";
+    return { terms: available ? { owner: actualOwner, ticket, currency: "EUR", offers: playTerms } : null };
+  };
+  native.purchasePublicAppleSubscription = async (input) => {
+    starts.push(input);
+    return { status: "pending" };
+  };
+  let admission: PublicNativeAdmission = { mode: "open", revision: 1 };
+  const transport = await createNativeTransport(native, "ios", () => admission);
+  expect(transport.readNativeOffers).toBeFunction();
+  const read = transport.readNativeOffers!;
+  await expect(read("41")).resolves.toBeNull();
+  available = true;
+  await expect(read("42")).rejects.toThrow();
+  const firstOwner = (await read("41"))!;
+  expect(firstOwner.store).toBe("apple");
+  expect(firstOwner.offers).toEqual(playTerms);
+  await expect(firstOwner.purchase({ ...playTerms[0], priceMicros: 6_999_999 })).rejects.toThrow();
+  await transport.request("/api/v1/login", { method: "POST", body: "{}" });
+  const secondOwner = (await read("42"))!;
+  await expect(firstOwner.purchase(playTerms[0])).rejects.toThrow();
+  await expect(secondOwner.purchase(playTerms[0])).resolves.toBe("pending");
+  await expect(secondOwner.purchase(playTerms[0])).rejects.toThrow();
+  expect(starts).toEqual([{ ...playTerms[0], accessToken: "c".repeat(64), owner: "42", ticket }]);
+  expect(legacy).toEqual([]);
+  expect(calls.some(({ path }) => path.includes("/billing/"))).toBe(false);
+  const next = (await read("42"))!;
+  admission = { mode: "reviewer", revision: 2 };
+  expect(transport.readNativeOffers).toBeUndefined();
+  await expect(next.purchase(playTerms[1])).rejects.toThrow();
+  expect(starts).toHaveLength(1);
+});

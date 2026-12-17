@@ -1,4 +1,4 @@
-"""Capture the genuine iOS app in two disposable simulators from one exact build."""
+"""Capture the genuine iOS app in a disposable iPhone simulator from one exact build."""
 
 from contextlib import ExitStack, closing
 from datetime import date, timedelta
@@ -66,7 +66,7 @@ def run_identity():
     refs = dict(toolingHead=pull["head"]["sha"], baseHead=pull["base"]["sha"], mergeSha=os.environ["GITHUB_SHA"])
     run = os.environ["GITHUB_RUN_ID"]
     if not (number == 58 and event["action"] == "labeled"
-            and event["label"]["name"] == "native-listing-build3-arm-r8"
+            and event["label"]["name"] == "native-listing-build3-iphone-shopping-r9"
             and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == f"refs/pull/{number}/merge"
             and re.fullmatch(r"[1-9][0-9]*", run)
@@ -109,6 +109,28 @@ def png_size(path):
     if len(head) != 33 or not head.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"):
         raise RuntimeError("CoreSimulator did not produce an original PNG.")
     return struct.unpack(">II", head[16:24])
+
+
+def capture_original(sim, udid, destination, expected_size):
+    for attempt in range(2):
+        with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".capture-") as directory:
+            candidate = Path(directory) / destination.name
+            try:
+                sim("io", udid, "screenshot", str(candidate), timeout=90)
+            except subprocess.TimeoutExpired:
+                if attempt:
+                    raise
+                print("CoreSimulator screenshot timed out. Retrying once.", flush=True)
+                continue
+            size = png_size(candidate)
+            if size != expected_size:
+                raise RuntimeError("Original iPhone screenshot dimensions differ.")
+            with candidate.open("rb") as stream:
+                stream.seek(-12, os.SEEK_END)
+                if stream.read() != b"\x00\x00\x00\x00IEND\xaeB\x60\x82":
+                    raise RuntimeError("CoreSimulator screenshot is incomplete.")
+            candidate.rename(destination)
+            return size
 
 
 def seed(controls, state):
@@ -235,30 +257,25 @@ def device_capture(controls, root, app, family, output):
                 raise
 
         wait_stage(lambda: ("POST", "login", 200) in events, f"{family} verified local HTTPS sign-in", seconds=120)
-        shots = []
-        for screen in ("meals", "shopping"):
-            if screen == "shopping":
-                (data / "mychef-capture-shopping").touch()
-            ready = data / f"mychef-{screen}-ready"
-            wait_stage(lambda: ready.is_file() and ready.read_text() == "ready",
-                       f"{family} {screen} listing content", seconds=125)
-            name = family + "-" + screen + ".png"
-            image = output / name
-            sim("io", udid, "screenshot", str(image), timeout=20)
-            size = png_size(image)
-            if size != DEVICES[family][model]:
-                raise RuntimeError(f"Original {family} screenshot dimensions differ.")
-            shots.append(dict(device=model, runtime=RUNTIME, screen=screen, locale="en-GB",
-                              loopbackLoginVerified=True, cloudMediaRejectedInPolicyProbe=True,
-                              file=name, dimensions=size, sha256=sha(image.read_bytes())))
-        return shots
+        meals_ready = data / "mychef-meals-ready"
+        wait_stage(lambda: meals_ready.is_file() and meals_ready.read_text() == "ready",
+                   f"{family} meals listing content", seconds=125)
+        (data / "mychef-capture-shopping").touch()
+        shopping_ready = data / "mychef-shopping-ready"
+        wait_stage(lambda: shopping_ready.is_file() and shopping_ready.read_text() == "ready",
+                   f"{family} shopping listing content", seconds=125)
+        image = output / "iphone-shopping.png"
+        size = capture_original(sim, udid, image, DEVICES[family][model])
+        return [dict(device=model, runtime=RUNTIME, screen="shopping", locale="en-GB",
+                     loopbackLoginVerified=True, cloudMediaRejectedInPolicyProbe=True,
+                     file=image.name, dimensions=size, sha256=sha(image.read_bytes()))]
 
 
 def main():
     os.umask(0o077)
     family = os.environ.get("LISTING_FAMILY")
-    if family not in DEVICES:
-        raise SystemExit("Expected exactly one reviewed simulator family.")
+    if family != "iphone":
+        raise SystemExit("Expected the reviewed iPhone simulator family.")
     if sys.argv[1:] == ["--check-runtime"]:
         print(json.dumps(check_runtime(family), sort_keys=True))
         return

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/LowGok/my-chef/internal/auth"
@@ -44,7 +45,11 @@ func publicOrdinaryRoute(r *http.Request) bool {
 			return r.Method == http.MethodGet || r.Method == http.MethodPut
 		case "planning-reminders/installation":
 			return r.Method == http.MethodPut || r.Method == http.MethodDelete
-		case "planning-reminders/open":
+		case publicAppleContextSuffix, publicAppleChallengeSuffix, publicAppleEnrollSuffix, publicApplePrepareSuffix, publicAppleLaunchSuffix, publicAppleRefusalChallengeSuffix, publicAppleRefusalSuffix:
+			return r.Method == http.MethodPost && !r.URL.ForceQuery && r.URL.RawQuery == ""
+		case publicAppleOffersSuffix, publicPlayOffersSuffix:
+			return r.Method == http.MethodGet && r.URL.RawQuery == "" && !r.URL.ForceQuery
+		case publicPlayPrepareSuffix, publicPlayContextSuffix, publicPlayChallengeSuffix, publicPlayEnrollSuffix, publicPlayConfirmSuffix, publicPlayLaunchSuffix, publicPlayRefusalChallengeSuffix, publicPlayRefusalSuffix, "planning-reminders/open":
 			return r.Method == http.MethodPost
 		default:
 			return false
@@ -132,6 +137,18 @@ func (a *API) publicOrdinaryRoutes(reviewers *publicReviewerSessions, access *pu
 	native.HandleFunc("POST /api/v1/login", a.guard(false, a.login))
 	native.HandleFunc("POST /api/v1/refresh", a.nativeRefresh)
 	native.HandleFunc("POST /api/v1/logout", a.guard(true, a.logout))
+	for _, operation := range []string{publicAppleContextSuffix, publicAppleChallengeSuffix, publicAppleEnrollSuffix, publicApplePrepareSuffix, publicAppleLaunchSuffix, publicAppleRefusalChallengeSuffix, publicAppleRefusalSuffix} {
+		native.HandleFunc("POST "+nativeDispatchPrefix+operation, a.publicAppleOperation(operation))
+	}
+	native.HandleFunc("GET "+nativeDispatchPrefix+publicAppleOffersSuffix, a.publicAppleOperation(publicAppleOffersSuffix))
+	native.HandleFunc("GET "+nativeDispatchPrefix+publicPlayOffersSuffix, a.readPublicPlayOffers)
+	native.HandleFunc("POST "+nativeDispatchPrefix+publicPlayPrepareSuffix, a.preparePublicPlayCheckout)
+	for _, operation := range []string{publicPlayContextSuffix, publicPlayChallengeSuffix, publicPlayEnrollSuffix, publicPlayConfirmSuffix} {
+		native.HandleFunc("POST "+nativeDispatchPrefix+operation, a.publicPlayInstallation(operation))
+	}
+	for _, operation := range []string{publicPlayLaunchSuffix, publicPlayRefusalChallengeSuffix, publicPlayRefusalSuffix} {
+		native.HandleFunc("POST "+nativeDispatchPrefix+operation, a.publicPlayOperation(operation))
+	}
 	native.HandleFunc("GET /api/v1/profile", a.guardVerified(a.profile))
 	native.HandleFunc("PUT /api/v1/profile", a.guardVerified(a.updateProfile))
 	if a.Config.Lifecycle != nil {
@@ -160,9 +177,12 @@ func (a *API) publicOrdinaryRoutes(reviewers *publicReviewerSessions, access *pu
 			return true
 		}
 		a.Store.PublicNativeIdentityWork.RLock()
-		defer a.Store.PublicNativeIdentityWork.RUnlock()
 		reviewers.mu.RLock()
-		defer reviewers.mu.RUnlock()
+		release := sync.OnceFunc(func() {
+			reviewers.mu.RUnlock()
+			a.Store.PublicNativeIdentityWork.RUnlock()
+		})
+		defer release()
 		if reviewers.policy.active(time.Now()) {
 			return false
 		}
@@ -202,6 +222,12 @@ func (a *API) publicOrdinaryRoutes(reviewers *publicReviewerSessions, access *pu
 			next.Header.Del(header)
 		}
 		if isNative {
+			// Play Integrity holds a separate cancellable policy admission at
+			// submission and uses a live app writer at the final commit.
+			if suffix == publicPlayLaunchSuffix {
+				release()
+				next = next.WithContext(context.WithValue(next.Context(), publicPlayOwnsAccountFenceKey{}, true))
+			}
 			dispatchNative.ServeHTTP(w, next)
 		} else {
 			dispatchBrowser.ServeHTTP(w, next)

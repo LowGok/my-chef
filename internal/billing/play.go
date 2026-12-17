@@ -178,6 +178,9 @@ func (p *PlayProvider) verify(ctx context.Context, token string, initial bool, p
 		!accountUUID.MatchString(sub.Account.Binding) || sub.OutOfApp != nil {
 		return ProviderProof{}, ErrPurchaseBinding
 	}
+	if err := observePlayDiscoveryBinding(ctx, sub.Account.Binding); err != nil {
+		return ProviderProof{}, err
+	}
 	if predecessor == "" && sub.Linked != "" {
 		return ProviderProof{}, ErrUnresolved
 	}

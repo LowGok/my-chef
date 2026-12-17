@@ -42,6 +42,10 @@ func TestPublicNativePolicyFencesNewPlannerSubmissionDuringWithdrawal(t *testing
 	case <-ctx.Done():
 		t.Fatal("withdrawal did not cancel the active provider submission")
 	}
+	if db.publicProvider.policyWrite.TryLock() {
+		db.publicProvider.policyWrite.Unlock()
+		t.Error("another policy transition could read a stale revision during withdrawal")
+	}
 	if finish, ok := db.BeginPublicProviderSubmission(stop); ok {
 		finish()
 		t.Error("withdrawal admitted another provider submission")
