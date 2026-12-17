@@ -407,6 +407,17 @@ test("copying a meal needs explicit Save, finds an existing copy and allows Free
   await page.unroute("**/api/v1/personal-recipes/copy");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.locator(".personal-detail")).toBeVisible();
+  // A finished menu can appear before its permission is settled. Let the
+  // fixture finish recovery before testing the recipe link on a fresh page.
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        Object.keys(sessionStorage).some((key) =>
+          key.startsWith("mychef.pending."),
+        ),
+      ),
+    )
+    .toBe(false);
   await page.goto(sourceURL);
   await page
     .getByRole("button", { name: "Save as my recipe", exact: true })
