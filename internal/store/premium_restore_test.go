@@ -11,6 +11,39 @@ import (
 	"github.com/LowGok/my-chef/internal/billing"
 )
 
+func TestPremiumWorkerAdmissionProtectsTheOriginalAccount(t *testing.T) {
+	app, journal, actor := accountDeletionFixture(t)
+	ctx := t.Context()
+	var owner string
+	if err := app.SQL.QueryRowContext(ctx, "SELECT incarnation FROM account_incarnations WHERE user_id=?", actor.UserID).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.SQL.ExecContext(ctx, "UPDATE users SET email_verified_at=? WHERE user_id=?", time.Now().Unix(), actor.UserID); err != nil {
+		t.Fatal(err)
+	}
+	release, err := journal.BeginPremiumAccount(ctx, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.AccountWork.TryLock() {
+		app.AccountWork.Unlock()
+		release()
+		t.Fatal("deletion or restore could take the exclusive lock during completion")
+	}
+	release()
+	if !app.AccountWork.TryLock() {
+		t.Fatal("completion did not release the account lock")
+	}
+	app.AccountWork.Unlock()
+	if err := journal.PrepareDeletion(ctx, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", owner); err != nil {
+		t.Fatal(err)
+	}
+	if release, err := journal.BeginPremiumAccount(ctx, owner); err == nil {
+		release()
+		t.Fatal("prepared deletion still allowed a store completion")
+	}
+}
+
 func TestPremiumRestoreRetiresEarlierBillingRuntime(t *testing.T) {
 	stores := []struct {
 		store        billing.Store

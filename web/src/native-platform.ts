@@ -6,7 +6,13 @@ import {
   registerPlugin,
   type PluginListenerHandle,
 } from "@capacitor/core";
-import { NativeTransport, setPlatformTransport, type PlatformTransport } from "./platform";
+import {
+  NativeTransport,
+  setPlatformTransport,
+  type NativeOfferReader,
+  type NativeStoreOffer,
+  type PlatformTransport,
+} from "./platform";
 import { encodeNativeBytes, decodeNativeBytes } from "./native-bytes";
 import { secureUUID } from "./secure-uuid";
 import { isolateNativeBridge, type RawNativeBridge } from "./native-bridge";
@@ -69,6 +75,10 @@ type PreparePublicStorage = (
 export type NativeBridge = {
   configuration(): Promise<{ platform: string; apiOrigin: string; identityLane?: NativeIdentityLane }>;
   readRefresh(): Promise<{ value: string | null }>;
+  purchasePublicSubscription?(input: NativeStoreOffer & { accessToken: string }): Promise<unknown>;
+  readPublicAppleOffers?(input: { accessToken: string; owner: string }): Promise<unknown>;
+  purchasePublicAppleSubscription?(input: NativeStoreOffer & { accessToken: string; owner: string; ticket: string }): Promise<unknown>;
+  invalidatePublicAppleCheckout?(): Promise<unknown>;
   readPublicRefresh?(): Promise<{ value: string | null }>;
   writePublicRefresh?(input: { value: string | null; expected?: string }): Promise<void>;
   writeRefresh(value: { value: string | null }): Promise<void>;
@@ -180,10 +190,13 @@ function publicTransport(
   prepareStorage?: PreparePublicStorage,
 ): PlatformTransport {
   const reviewer = nativeReviewerTransport(send);
+  const purchase = platform === "android" ? bridge.purchasePublicSubscription
+    : bridge.readPublicAppleOffers && bridge.purchasePublicAppleSubscription;
   let snapshot: PublicNativeAdmission | undefined;
   let ordinary: NativeTransport | undefined;
   const select = (current: PublicNativeAdmission) => {
     if (snapshot !== current) {
+      if (ordinary && platform === "ios") void bridge.invalidatePublicAppleCheckout?.().catch(() => undefined);
       ordinary?.cancelLoginTransfer();
       snapshot = current;
       ordinary = undefined;
@@ -196,8 +209,31 @@ function publicTransport(
       };
       ordinary = new NativeTransport({
         platform,
+        readAppleOffers: platform === "ios" && bridge.readPublicAppleOffers
+          ? async (accessToken, owner) => {
+              currentPolicy();
+              const terms = await bridge.readPublicAppleOffers!({ accessToken, owner });
+              currentPolicy();
+              return terms;
+            }
+          : undefined,
+        purchaseNative: purchase && (async (accessToken, owner, offer, ticket) => {
+          currentPolicy();
+          const input = { accessToken, interval: offer.interval, priceMicros: offer.priceMicros };
+          let response: unknown;
+          if (platform === "ios") {
+            if (!ticket) throw failure();
+            response = await bridge.purchasePublicAppleSubscription!({ ...input, owner, ticket });
+          } else {
+            response = await bridge.purchasePublicSubscription!(input);
+          }
+          currentPolicy();
+          if (!response || typeof response !== "object" || Object.keys(response).length !== 1 ||
+              !("status" in response) || (response.status !== "pending" && response.status !== "refused")) throw failure();
+          return response.status;
+        }),
         async onForget() {
-          await forgetReminderDevice();
+          await Promise.all([forgetReminderDevice(), platform === "ios" && bridge.invalidatePublicAppleCheckout?.()]);
         },
         async beforeAccount(user, freshLogin) {
           currentPolicy();
@@ -266,6 +302,28 @@ function publicTransport(
   };
   return {
     native: true,
+    get readNativeOffers(): NativeOfferReader | undefined {
+      const current = admission();
+      if (!purchase || current.mode !== "open" || !current.revision) return undefined;
+      const checkPolicy = () => { if (admission() !== current) throw failure(); };
+      return async (owner, signal) => {
+        checkPolicy();
+        const read = select(current)?.readNativeOffers;
+        if (!read) throw failure();
+        const plans = await read(owner, signal);
+        checkPolicy();
+        return plans && {
+          store: plans.store,
+          offers: plans.offers,
+          async purchase(offer) {
+            checkPolicy();
+            const outcome = await plans.purchase(offer);
+            checkPolicy();
+            return outcome;
+          },
+        };
+      };
+    },
     get completeServerLogout() {
       const current = admission();
       const complete = reviewer.completeServerLogout;
@@ -531,7 +589,7 @@ export async function initializeNativePlatform() {
   const { lane, origin } = config;
   const reviewerClient = lane === "public-app";
   let prepareStorage: PreparePublicStorage | undefined;
-  await installNativeIdentity(bridge, lane, reviewerClient);
+  await installNativeIdentity(bridge, lane, reviewerClient, platform);
   if (lane !== "public-app") {
     const stored = await runNativeStartupStep("storage", async () => {
       const stored = await bridge.readRefresh();
@@ -568,6 +626,8 @@ export async function initializeNativePlatform() {
         verifiedReminderRevision = revision;
       }
       if (current === previous) return;
+      if (previous?.mode === "open" && platform === "ios")
+        void bridge.invalidatePublicAppleCheckout?.().catch(() => undefined);
       previous = current;
       activePolicy.abort();
       activePolicy = new AbortController();

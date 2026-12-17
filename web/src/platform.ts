@@ -6,17 +6,40 @@ export type NativeCredentialStore = {
   write(refresh: string | null): Promise<void>;
   clearExact?(refresh: string): Promise<void>;
 };
+export type NativeStoreOffer = Readonly<{
+  interval: "monthly" | "annual";
+  priceMicros: number;
+}>;
+export type NativeCheckout = (offer: NativeStoreOffer) => Promise<"pending" | "refused">;
+export type NativeStoreOffers = Readonly<{
+  store: "apple" | "play";
+  offers: readonly NativeStoreOffer[];
+  purchase: NativeCheckout;
+}>;
+export type NativeOfferReader = (owner: string, signal?: AbortSignal) => Promise<NativeStoreOffers | null>;
+
+export function isNativeStoreOffer(value: unknown): value is NativeStoreOffer {
+  return typeof value === "object" && value !== null &&
+    "interval" in value && (value.interval === "monthly" || value.interval === "annual") &&
+    "priceMicros" in value && typeof value.priceMicros === "number" &&
+    Number.isInteger(value.priceMicros) && value.priceMicros >= 10_000 &&
+    value.priceMicros <= 2_147_483_647 && value.priceMicros % 10_000 === 0;
+}
+
 export type PlatformTransport = {
   readonly native: boolean;
   request(path: string, options?: RequestInit): Promise<Response>;
   forget(): Promise<void>;
   completeServerLogout?(): Promise<void>;
+  readonly readNativeOffers?: NativeOfferReader;
 };
 type NativeOptions = {
   platform: "ios" | "android";
   credentials: NativeCredentialStore;
   send(path: string, options: RequestInit): Promise<Response>;
   now?: () => number;
+  purchaseNative?(accessToken: string, owner: string, offer: NativeStoreOffer, ticket?: string): ReturnType<NativeCheckout>;
+  readAppleOffers?(accessToken: string, owner: string): Promise<unknown>;
   onForget?(): Promise<void>;
   beforeAccount?(
     user: unknown,
@@ -32,6 +55,26 @@ export function setPlatformTransport(value: PlatformTransport | null) {
 export const isNativeTransport = () => selected?.native === true;
 export function platformRequest(path: string, options: RequestInit = {}) {
   return selected ? selected.request(path, options) : fetch(path, options);
+}
+export function nativeOfferReader(): NativeOfferReader | undefined {
+  const transport = selected;
+  const read = transport?.readNativeOffers;
+  if (!read) return undefined;
+  return async (owner, signal) => {
+    if (selected !== transport) throw stale();
+    const result = await read(owner, signal);
+    if (selected !== transport) throw stale();
+    return result && {
+      store: result.store,
+      offers: result.offers,
+      async purchase(offer) {
+        if (selected !== transport) throw stale();
+        const outcome = await result.purchase(offer);
+        if (selected !== transport) throw stale();
+        return outcome;
+      },
+    };
+  };
 }
 export function forgetPlatformSession() {
   // Implementations fence old responses synchronously, before asynchronous
@@ -106,6 +149,9 @@ export class NativeTransport implements PlatformTransport {
   #loginTransfer: AbortController | null = null;
   #loginAttempt = 0;
   #passwordChange: Promise<Response> | null = null;
+  #accountChanges = 0;
+  #accountRevision = 0;
+  #purchaseInFlight = false;
   #storage: Promise<void> = Promise.resolve();
   #barrier: Promise<void> = Promise.resolve();
   #fault = false;
@@ -425,8 +471,95 @@ export class NativeTransport implements PlatformTransport {
       throw error;
     }
   }
+  get readNativeOffers(): NativeOfferReader | undefined {
+    const purchase = this.options.purchaseNative;
+    const readApple = this.options.readAppleOffers;
+    const store = this.options.platform === "ios" ? "apple" : "play";
+    if (!purchase || (store === "apple" && !readApple)) return undefined;
+    return async (owner, signal) => {
+      const epoch = this.#epoch;
+      const revision = this.#accountRevision;
+      const checkAccount = () => {
+        this.#check(epoch);
+        if (revision !== this.#accountRevision || this.#accountChanges) throw stale();
+      };
+      checkAccount();
+      if (signal?.aborted || !/^[1-9][0-9]{0,19}$/.test(owner) || this.#purchaseInFlight) throw stale();
+      await this.#credentials(epoch);
+      const access = this.#access;
+      const checkAccess = () => {
+        checkAccount();
+        if (!access || this.#access !== access || this.#deadline <= this.#now() ||
+            this.#fault || this.#work) throw stale();
+      };
+      checkAccess();
+      if (signal?.aborted || !access) throw stale();
+      let value: unknown;
+      let ticket: string | undefined;
+      if (store === "apple" && readApple) {
+        const response = await readApple(access, owner);
+        checkAccess();
+        if (signal?.aborted) throw stale();
+        if (!response || typeof response !== "object" || Object.keys(response).length !== 1 ||
+            !("terms" in response)) throw stale();
+        if (response.terms === null) return null;
+        value = response.terms;
+        if (!value || typeof value !== "object" || !("owner" in value) || value.owner !== owner ||
+            !("ticket" in value) || typeof value.ticket !== "string" ||
+            !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.ticket)) throw stale();
+        ticket = value.ticket;
+      } else {
+        const response = await this.#send("/api/native/v1/billing/play/offers", { signal }, access);
+        checkAccess();
+        if (signal?.aborted) throw stale();
+        if (response.status === 404) return null;
+        if (!response.ok || response.headers.get("X-MyChef-User") !== owner) throw stale();
+        value = await response.json();
+      }
+      checkAccess();
+      if (signal?.aborted || typeof value !== "object" || value === null ||
+          !("currency" in value) || value.currency !== "EUR" ||
+          !("offers" in value) || !Array.isArray(value.offers) ||
+          value.offers.length !== 2 || !value.offers.every(isNativeStoreOffer) ||
+          value.offers[0].interval !== "monthly" || value.offers[1].interval !== "annual") {
+        throw new Error("Premium plans are unavailable.");
+      }
+      const offers = Object.freeze(value.offers.map(({ interval, priceMicros }) => Object.freeze({ interval, priceMicros })));
+      let used = false;
+      return {
+        store,
+        offers,
+        purchase: async (offer) => {
+          checkAccess();
+          const chosen = offers.find((term) => term.interval === offer.interval && term.priceMicros === offer.priceMicros);
+          if (!chosen || used || this.#purchaseInFlight) throw new Error("Open Premium again to check availability.");
+          used = true;
+          this.#purchaseInFlight = true;
+          try {
+            const outcome = await purchase(access, owner, chosen, ticket);
+            checkAccess();
+            return outcome;
+          } finally {
+            this.#purchaseInFlight = false;
+          }
+        },
+      };
+    };
+  }
+
   request(path: string, options: RequestInit = {}) {
-    const request = this.#request(path, options, true);
+    const endpoint = path.split("?")[0];
+    const accountChange = this.options.purchaseNative &&
+      (mutations.has(endpoint) || endpoint === "/api/v1/logout" || endpoint === "/api/v1/account/deletion");
+    if (accountChange) {
+      this.#accountChanges++;
+      this.#accountRevision++;
+    }
+    const response = this.#request(path, options, true);
+    const request = accountChange ? response.finally(() => {
+      this.#accountChanges--;
+      this.#accountRevision++;
+    }) : response;
     if (path.split("?")[0] !== passwordPath) return request;
     const changing = request.finally(() => {
       if (this.#passwordChange === changing) this.#passwordChange = null;

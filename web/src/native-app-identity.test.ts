@@ -2,12 +2,16 @@ import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Welcome } from "./Account";
+import { NativeIdentityBoundary } from "./NativeIdentityBoundary";
 import {
   appOpeningLink,
   createIdentityAuthorization,
   installNativeIdentity,
   openNativeAppBrowserFallback,
   openNativeAppPrivacyPolicy,
+  openNativeSubscriptionManagement,
+  readNativeSubscriptionStatus,
+  restoreNativeSubscription,
   validAppOpeningLink,
 } from "./native-app-identity";
 
@@ -120,6 +124,128 @@ test("Preview needs no candidate status and keeps its offline behavior", async (
   authorization.suspend();
   expect(authorization.allowed()).toBe(true);
   expect(reads).toBe(0);
+});
+
+test("paused public builds can open store subscription management during a MyChef outage", async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: new EventTarget() });
+  const destinations: string[] = [];
+  let requests = 0;
+  const bridge = {
+    async request(): Promise<never> { requests++; throw new Error("offline"); },
+    async cancelRequest() {},
+    async openExternal({ url }: { url: string }) { destinations.push(url); },
+  };
+  try {
+    for (const [platform, expectedURL] of [
+      ["ios", "https://apps.apple.com/account/subscriptions"],
+      ["android", "https://play.google.com/store/account/subscriptions"],
+    ] as const) {
+      await installNativeIdentity(bridge, "public-app", true, platform);
+      const paused = renderToStaticMarkup(createElement(NativeIdentityBoundary, { children: "ordinary content" }));
+      expect(paused).toContain("Manage subscription");
+      expect(paused).toContain("MyChef must be available to check your subscription status or restore a purchase.");
+      expect(paused).not.toContain("ordinary content");
+      expect(paused).not.toContain("Checkout");
+      const before = requests;
+      await openNativeSubscriptionManagement();
+      expect(destinations.at(-1)).toBe(expectedURL);
+      expect(requests).toBe(before);
+    }
+    for (const lane of ["app", "preview"] as const) {
+      await installNativeIdentity(bridge, lane, false, "ios");
+      const page = renderToStaticMarkup(createElement(NativeIdentityBoundary, { children: "private content" }));
+      expect(page).not.toContain("Manage subscription");
+      await expect(openNativeSubscriptionManagement()).rejects.toThrow();
+    }
+    expect(destinations).toHaveLength(2);
+  } finally {
+    await installNativeIdentity(bridge, "preview");
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
+test("paused subscriber status uses public credentials once without a session or store reference", async () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: new EventTarget() });
+  const calls: { path: string; method: string; headers: Record<string, string>; body?: string }[] = [];
+  const bridge = {
+    async request(input: typeof calls[number]) {
+      calls.push(input);
+      return input.path.endsWith("identity-status")
+        ? { status: 200, headers: {}, body: btoa('{"active":false,"mode":"closed"}') }
+        : { status: 200, headers: {}, body: btoa('{"pending":true,"management":{"store":"apple","state":"pending_verification"}}') };
+    },
+    async cancelRequest() {},
+    async openExternal() {},
+  };
+  try {
+    await installNativeIdentity(bridge, "public-app", true, "ios");
+    const paused = renderToStaticMarkup(createElement(NativeIdentityBoundary, { children: "ordinary content" }));
+    expect(paused).toContain("Check subscription status");
+    expect(paused).not.toContain("ordinary content");
+    const email = "member@example.test", password = "synthetic-test&amp;123";
+    await expect(readNativeSubscriptionStatus(email, password)).resolves.toEqual({ state: "pending" });
+    const command = calls.at(-1)!;
+    expect(command.path).toBe("/api/native/v1/subscription/status");
+    expect(command.method).toBe("POST");
+    expect(command.headers).toEqual({ accept: "application/json", "content-type": "application/json" });
+    expect(JSON.parse(atob(command.body!))).toEqual({ email, password });
+    await installNativeIdentity(bridge, "app", false, "android");
+    const priorCalls = calls.length;
+    await expect(readNativeSubscriptionStatus(email, password)).rejects.toThrow();
+    expect(calls).toHaveLength(priorCalls);
+  } finally {
+    await installNativeIdentity(bridge, "preview");
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
+test.each([["ios", "App Store"], ["android", "Google Play"]] as const)(
+  "paused %s restore calls only the native store bridge with the supplied MyChef credentials", async (platform, store) => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: new EventTarget() });
+  const restoreCalls: { email: string; password: string }[] = [];
+  const apiPaths: string[] = [];
+  let answer: unknown = { restored: true };
+  const bridge = {
+    async request({ path }: { path: string }) {
+      apiPaths.push(path);
+      return { status: 200, headers: {}, body: btoa('{"active":false,"mode":"closed"}') };
+    },
+    async cancelRequest() {},
+    async openExternal() {},
+    async restorePublicSubscription(input: { email: string; password: string }) {
+      restoreCalls.push(input);
+      return answer;
+    },
+  };
+  try {
+    await installNativeIdentity(bridge, "public-app", true, platform);
+    const form = renderToStaticMarkup(createElement(NativeIdentityBoundary, { children: "ordinary content" }));
+    expect(form).toContain(`Restore ${store} purchase`);
+    expect(form).not.toContain("ordinary content");
+    const email = "member@example.test", password = "synthetic-sign-in-1";
+    await expect(restoreNativeSubscription(email, password)).resolves.toBe(true);
+    expect(restoreCalls).toEqual([{ email, password }]);
+    expect(apiPaths).toEqual(["/api/native/v1/identity-status"]);
+    answer = { restored: true, receipt: "unexpected" };
+    await expect(restoreNativeSubscription(email, password)).rejects.toThrow();
+    for (const lane of ["app", "preview"] as const) {
+      const before = restoreCalls.length;
+      await installNativeIdentity(bridge, lane, false, platform);
+      expect(renderToStaticMarkup(createElement(NativeIdentityBoundary, { children: "private app" })))
+        .not.toContain(`Restore ${store} purchase`);
+      await expect(restoreNativeSubscription(email, password)).rejects.toThrow();
+      expect(restoreCalls).toHaveLength(before);
+    }
+  } finally {
+    await installNativeIdentity(bridge, "preview");
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
 });
 
 test("the public reviewer form offers only sign-in and the privacy policy", async () => {

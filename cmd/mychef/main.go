@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/LowGok/my-chef/internal/analytics"
 	"github.com/LowGok/my-chef/internal/auth"
+	"github.com/LowGok/my-chef/internal/billing"
 	"github.com/LowGok/my-chef/internal/config"
 	"github.com/LowGok/my-chef/internal/email"
 	"github.com/LowGok/my-chef/internal/email/mailqueue"
@@ -420,9 +422,40 @@ func main() {
 		}
 		recoveryWorkers.Go(func() { runPushWorker(emailCtx, reminders, pushSender, logger) })
 	}
+	publicSubscriberStores, subscriberErr := loadPublicSubscriberStores(os.Getenv("MYCHEF_PUBLIC_SUBSCRIBER_CONFIG_FILE"),
+		os.Getenv("MYCHEF_PUBLIC_SUBSCRIBER_CONFIG_SHA256"), publicReviewerIngress)
+	var publicSubscriberBilling *httpapi.PublicSubscriberBilling
+	appleCheckoutUnavailable := errors.Is(subscriberErr, errPublicAppleCheckoutConfig)
+	playCheckoutUnavailable := errors.Is(subscriberErr, errPublicPlayCheckoutConfig)
+	if appleCheckoutUnavailable {
+		logger.Error("public Apple checkout configuration is unavailable")
+	}
+	if playCheckoutUnavailable {
+		logger.Error("public Play checkout configuration is unavailable")
+	}
+	if appleCheckoutUnavailable || playCheckoutUnavailable {
+		subscriberErr = nil
+	}
+	if subscriberErr == nil {
+		publicSubscriberBilling, subscriberErr = startPublicSubscriberRuntime(ctx, s, journal, publicSubscriberStores)
+	}
+	if subscriberErr != nil {
+		logger.Error("public subscriber recovery is unavailable")
+	}
+	playWorker, playWorkerErr := publicSubscriberBilling.PreparePlayReconciliation(ctx, func(health billing.PlayWorkerHealth) {
+		if health.Degraded {
+			logger.Warn("public Play reconciliation degraded", "stage", health.Stage, "outstanding", health.Outstanding)
+		} else {
+			logger.Info("public Play reconciliation recovered", "stage", health.Stage)
+		}
+	})
+	if playWorkerErr != nil {
+		logger.Error("public Play reconciliation is unavailable")
+	}
 	api := httpapi.New(s, service, httpapi.Config{
-		NativeAppIngress: nativeAppIngress,
-		Newsletter:       newsletterService, NewsletterSettings: newsletterSettings, NewsletterReady: func(ctx context.Context) bool {
+		NativeAppIngress:        nativeAppIngress,
+		PublicSubscriberBilling: publicSubscriberBilling,
+		Newsletter:              newsletterService, NewsletterSettings: newsletterSettings, NewsletterReady: func(ctx context.Context) bool {
 			return newsletterReady(newsletterSettings, !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil, mailService.Ready(ctx), proofKeys != nil && len(proofSettings.RateKey) == 32, newsletterFailed.Load())
 		},
 		NewsletterChecks: func(ctx context.Context) map[string]bool {
@@ -456,6 +489,25 @@ func main() {
 		os.Exit(1)
 	}
 	defer closePublicReviewer()
+	appleWorker, err := publicSubscriberBilling.PrepareAppleReconciliation(ctx, func(health billing.AppleWorkerHealth) {
+		if health.Degraded {
+			logger.Warn("public Apple reconciliation degraded", "stage", health.Stage, "outstanding", health.Outstanding)
+		} else {
+			logger.Info("public Apple reconciliation recovered", "stage", health.Stage)
+		}
+	})
+	if err != nil {
+		logger.Error("public Apple reconciliation is unavailable")
+	} else if appleWorker != nil {
+		recoveryWorkers.Go(func() { appleWorker.Run(emailCtx) })
+	}
+	if playWorker != nil {
+		recoveryWorkers.Go(func() { playWorker.Run(emailCtx) })
+	}
+	if checkout := publicSubscriberStores[billing.Play].PlayCheckout; publicSubscriberBilling != nil &&
+		checkout != nil && checkout.StatusCache != nil {
+		recoveryWorkers.Go(func() { checkout.StatusCache.Run(emailCtx) })
+	}
 	srv := &http.Server{Addr: cfg.Addr, Handler: api.Handler(webui.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	shutdownDone := make(chan struct{})
 	go func() {

@@ -62,6 +62,9 @@ public class MyChefNativePlugin extends Plugin {
         .callTimeout(20, TimeUnit.SECONDS).build();
     private ProtectedRefresh refresh;
     private ProtectedShopping shopping;
+    private PublicPlaySubscriberRecovery playRecovery;
+    private PublicPlayInstallation playInstallation;
+    private PublicPlayPurchase playPurchase;
     private URI origin;
 
     private String identityLane() {
@@ -199,7 +202,56 @@ public class MyChefNativePlugin extends Plugin {
                 getContext().getPackageName(), identityLane(), getConfig().getString("apiOrigin", ""));
         }
         catch (Exception ignored) { origin = null; }
+        if (origin != null && NativeAppIdentity.isPublic(identityLane())) {
+            playRecovery = new PublicPlaySubscriberRecovery(getContext(), reviewerHTTP);
+            playInstallation = new PublicPlayInstallation(reviewerHTTP);
+            playPurchase = new PublicPlayPurchase(getContext(), playInstallation);
+        }
     }
+    @PluginMethod public void restorePublicSubscription(PluginCall call) {
+        if (playRecovery != null) {
+            try {
+                playRecovery.restore(call.getString("email"), call.getString("password")).whenComplete((restored, error) -> {
+                    if (error == null) {
+                        JSObject result = new JSObject();
+                        result.put("restored", restored);
+                        reply(call, result);
+                    } else call.reject("Subscription restore is unavailable", "native_subscription");
+                });
+                return;
+            } catch (IllegalStateException ignored) { }
+        }
+        call.reject("Subscription restore is unavailable", "native_subscription");
+    }
+    @PluginMethod public void enrollPublicPlayInstallation(PluginCall call) {
+        if (playInstallation != null) {
+            try {
+                playInstallation.ensure(call.getString("accessToken")).whenComplete((ignored, error) -> {
+                    if (error == null) reply(call);
+                    else call.reject("Play enrollment unavailable", "native_subscription");
+                });
+                return;
+            } catch (IllegalStateException ignored) { }
+        }
+        call.reject("Play enrollment unavailable", "native_subscription");
+    }
+    @PluginMethod public void purchasePublicSubscription(PluginCall call) {
+        Object price = call.getData().opt("priceMicros");
+        if (playPurchase != null && price instanceof Integer) {
+            try {
+                playPurchase.purchase(getActivity(), call.getString("accessToken"), call.getString("interval"), (Integer) price).whenComplete((status, error) -> {
+                    if (error == null) {
+                        JSObject result = new JSObject();
+                        result.put("status", status);
+                        reply(call, result);
+                    } else call.reject("Play checkout unavailable", "native_subscription");
+                });
+                return;
+            } catch (IllegalStateException ignored) { }
+        }
+        call.reject("Play checkout unavailable", "native_subscription");
+    }
+
     @PluginMethod public void configuration(PluginCall call) {
         if (origin == null) { call.reject("Private API configuration is unavailable", "native_configuration"); return; }
         JSObject value = new JSObject(); value.put("platform", "android"); value.put("apiOrigin", origin.toString()); value.put("identityLane", getConfig().getString("identityLane", "preview")); reply(call, value);
@@ -215,7 +267,11 @@ public class MyChefNativePlugin extends Plugin {
         else call.reject("Protected device storage is unavailable", "native_storage");
     }
     @PluginMethod public void writePublicRefresh(PluginCall call) {
-        if (NativeAppIdentity.isPublic(identityLane())) writeRefreshValue(call);
+        if (NativeAppIdentity.isPublic(identityLane())) {
+            Runnable finish = beginPlayAccountTransition();
+            try { writeRefreshValue(call); }
+            finally { finish.run(); }
+        }
         else call.reject("Protected device storage is unavailable", "native_storage");
     }
     private void readRefreshValue(PluginCall call) {
@@ -428,30 +484,38 @@ public class MyChefNativePlugin extends Plugin {
             if (origin == null || !requestId.matches("[a-f0-9-]{36}") || calls.size() >= 32) throw new IllegalArgumentException();
             NativeBoundary.target(origin, path);
             boolean ordinary = path.startsWith(NativeAppIdentity.ORDINARY_PREFIX);
-            String routed = ordinary ? NativeAppIdentity.publicOrdinaryPath(identityLane(), method, path)
-                : NativeAppIdentity.apiPath(identityLane(), path);
+            boolean subscriber = path.startsWith(NativeAppIdentity.SUBSCRIBER_PREFIX);
+            String routed;
+            if (subscriber) routed = NativeAppIdentity.publicSubscriberStatusPath(identityLane(), method, path);
+            else if (ordinary) routed = NativeAppIdentity.publicOrdinaryPath(identityLane(), method, path);
+            else routed = NativeAppIdentity.apiPath(identityLane(), path);
+            boolean accountTransition = ordinary && "POST".equals(method)
+                && routed.matches("/api/native/app/v1/(?:login|logout|refresh|account/deletion)");
             URI target = new URI(origin + routed);
             if (!Arrays.asList("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE").contains(method)) throw new IllegalArgumentException();
             JSObject input = call.getObject("headers", new JSObject());
             Map<String, String> raw = new HashMap<>();
             for (Iterator<String> keys = input.keys(); keys.hasNext();) { String key = keys.next(); raw.put(key, input.getString(key)); }
-            if (NativeAppIdentity.isPublic(identityLane()) && !ordinary && !"/api/native/v1/identity-status".equals(path)) {
+            if (NativeAppIdentity.isPublic(identityLane()) && !ordinary && !subscriber && !"/api/native/v1/identity-status".equals(path)) {
                 reviewerRequest(call, requestId, path, method, raw);
                 return;
             }
             Map<String, String> headers = NativeBoundary.headers(raw);
             String encoded = call.getString("body", "");
-            if (!ordinary) NativeAppIdentity.requirePublicProbe(identityLane(), method, path, headers, encoded);
-            if (encoded.length() > NativeBoundary.MAX_REQUEST * 4 / 3 + 4) throw new IllegalArgumentException();
+            if (subscriber && (!raw.equals(Map.of("accept", "application/json", "content-type", "application/json"))
+                || encoded.isEmpty() || encoded.length() > 5464)) throw new IllegalArgumentException();
+            if (!ordinary && !subscriber) NativeAppIdentity.requirePublicProbe(identityLane(), method, path, headers, encoded);
+            int limit = subscriber ? 4096 : NativeBoundary.MAX_REQUEST;
+            if (encoded.length() > limit * 4 / 3 + 4) throw new IllegalArgumentException();
             byte[] bytes = Base64.decode(encoded, Base64.NO_WRAP);
-            if (bytes.length > NativeBoundary.MAX_REQUEST) throw new IllegalArgumentException();
+            if (bytes.length > limit) throw new IllegalArgumentException();
             boolean noBody = method.equals("GET") || method.equals("HEAD");
             if (noBody && bytes.length > 0) throw new IllegalArgumentException();
             Request.Builder builder = new Request.Builder().url(target.toString()).header("Cache-Control", "no-store");
             for (Map.Entry<String, String> header : headers.entrySet()) builder.header(header.getKey(), header.getValue());
             String contentType = headers.get("content-type");
             builder.method(method, noBody ? null : RequestBody.create(bytes, contentType == null ? null : MediaType.get(contentType)));
-            enqueue(call, builder.build(), requestId, false);
+            enqueue(call, builder.build(), requestId, false, accountTransition);
         } catch (Exception ignored) {
             traceNativeCheck(path, method, "rejected");
             call.reject("The private API request failed", "native_request");
@@ -522,15 +586,20 @@ public class MyChefNativePlugin extends Plugin {
         }
     }
 
-    private void enqueue(PluginCall call, Request request, String requestId, boolean image) {
+    private Runnable beginPlayAccountTransition() {
+        return playPurchase == null ? () -> {} : playPurchase.beginAccountTransition();
+    }
+
+    private void enqueue(PluginCall call, Request request, String requestId, boolean image, boolean accountTransition) {
         String path = request.url().encodedPath(), method = request.method();
         try {
             if (calls.size() >= 32) throw new IllegalArgumentException();
             final int limit = image ? 8 * 1024 * 1024 : NativeBoundary.MAX_RESPONSE;
             Call operation = http.newCall(request);
             if (calls.putIfAbsent(requestId, operation) != null) throw new IllegalArgumentException();
+            Runnable finish = accountTransition ? beginPlayAccountTransition() : () -> {};
             traceNativeCheck(path, method, "queued");
-            operation.enqueue(new Callback() {
+            Callback callback = new Callback() {
                 @Override public void onFailure(Call operation, IOException error) {
                     calls.remove(requestId, operation);
                     traceNativeCheck(path, method,
@@ -540,7 +609,8 @@ public class MyChefNativePlugin extends Plugin {
                         error instanceof java.io.EOFException ? "io-eof" :
                         error instanceof java.net.ProtocolException ? "io-protocol" :
                         error instanceof java.net.SocketException ? "io-socket" : "io-other");
-                    call.reject("The private API request failed", "native_request");
+                    try { call.reject("The private API request failed", "native_request"); }
+                    finally { finish.run(); }
                 }
                 @Override public void onResponse(Call operation, Response response) {
                     traceNativeCheck(path, method, "response");
@@ -570,9 +640,20 @@ public class MyChefNativePlugin extends Plugin {
                         traceNativeCheck(path, method, "response-rejected");
                         call.reject("The private API request failed", "native_request");
                     }
-                    finally { calls.remove(requestId, operation); }
+                    finally {
+                        calls.remove(requestId, operation);
+                        finish.run();
+                    }
                 }
-            });
+            };
+            try {
+                operation.enqueue(callback);
+            } catch (RuntimeException error) {
+                calls.remove(requestId, operation);
+                operation.cancel();
+                finish.run();
+                throw error;
+            }
         } catch (Exception ignored) {
             traceNativeCheck(path, method, "enqueue-failure");
             call.reject("The private API request failed", "native_request");
@@ -583,7 +664,7 @@ public class MyChefNativePlugin extends Plugin {
             URI uri = NativeBoundary.publicPhoto(call.getString("url", ""));
             Request request = new Request.Builder().url(uri.toString()).tag("media")
                 .header("Accept", "image/jpeg,image/png,image/webp").header("Cache-Control", "no-store").get().build();
-            enqueue(call, request, UUID.randomUUID().toString(), true);
+            enqueue(call, request, UUID.randomUUID().toString(), true, false);
         } catch (Exception ignored) { call.reject("The photo is unavailable", "native_media"); }
     }
     @PluginMethod public void openExternal(PluginCall call) {
@@ -688,6 +769,9 @@ public class MyChefNativePlugin extends Plugin {
         mediaEpoch++; clearExport(); mediaPending = null;
         for (Call call : calls.values()) call.cancel(); calls.clear();
         reviewer.close();
+        if (playRecovery != null) playRecovery.close();
+        if (playPurchase != null) playPurchase.close();
+        if (playInstallation != null) playInstallation.close();
         reviewerExecutor.shutdownNow();
         http.dispatcher().executorService().shutdown(); http.connectionPool().evictAll();
         super.handleOnDestroy();

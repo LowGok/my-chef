@@ -20,6 +20,10 @@ func CheckAppSandboxCompletionStorage(ctx context.Context, db *sql.DB, store Sto
 	default:
 		return ErrStoreUnavailable
 	}
+	return checkCompletionStorage(ctx, db, table, schema)
+}
+
+func checkCompletionStorage(ctx context.Context, db *sql.DB, table, schema string) error {
 	var definition string
 	if err := db.QueryRowContext(ctx, "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", table).Scan(&definition); err != nil {
 		return ErrStoreUnavailable
