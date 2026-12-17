@@ -81,6 +81,27 @@ The [provider operation guard](docs/reference/native-provider-operations.md)
 binds separately approved app-lane writes to their exact record, artifact and
 roster and preserves uncertain results for readback.
 
+### Native dependency checks
+
+[Native dependency checks](.github/workflows/native-dependency-compile.yml)
+run for Renovate PRs into `main`. To check an owner-authored dependency PR,
+use the title prefix `[native-deps] ` before opening it. Adding the prefix to
+an existing PR takes effect on its next head update, reopening or retarget
+into `main`.
+
+Gradle dependency changes select Android. Swift dependency changes select
+iOS Simulator. Shared Capacitor changes select both, including changes to
+Capacitor dependencies resolved by the web lockfile. Ordinary web changes
+use no native build runner.
+
+Check the platform jobs for the current PR head and main commit. The job
+log records the base, head and GitHub merge SHA used for compilation. If
+main or the PR head has moved, use a check for the new merge candidate.
+Require every applicable compile to pass before merging a dependency
+update. If the check reports stale Gradle locks or verification metadata,
+review and update the dependency resolution on the dependency PR before
+retrying. The workflow compiles without signing or publishing app binaries.
+
 ## Container
 
 Run `docker build -t my-chef:local .`. The image contains the app and
