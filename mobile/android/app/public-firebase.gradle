@@ -1,0 +1,90 @@
+import groovy.json.JsonSlurper
+import groovy.xml.XmlSlurper
+import java.nio.file.Files
+import java.security.MessageDigest
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.TaskAction
+import javax.inject.Inject
+import org.xml.sax.helpers.DefaultHandler
+
+ext.verifyPublicFirebaseResources = { File receipt, String receiptSha, Map bundle, String versionCode ->
+    def invalid = { -> throw new GradleException('Public Firebase input does not match the reviewed release receipt') }
+    def sha256 = { byte[] bytes -> MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() }
+    def readInput = { File input ->
+        if (input.canonicalFile != input.absoluteFile || !input.isFile() || input.length() > 16384) invalid()
+        Files.readAllBytes(input.toPath())
+    }
+    try {
+        def receiptBytes = readInput(receipt)
+        if (!(receiptSha ==~ /[a-f0-9]{64}/) || sha256(receiptBytes) != receiptSha) invalid()
+        def binding = new JsonSlurper().parse(receiptBytes)
+        if (!(binding instanceof Map) || binding.keySet() != [
+            'schema', 'lane', 'packageName', 'sourceCommit', 'bundleSha256', 'versionCode',
+            'projectId', 'projectNumber', 'appId', 'resourcesSha256'
+        ] as Set) invalid()
+        if (binding.schema != 1 || binding.lane != 'public-app' || binding.packageName != 'dev.mychef.app' ||
+                bundle.identityLane != 'public-app' || bundle.environment != 'production' ||
+                bundle.config?.appId != binding.packageName ||
+                bundle.config?.plugins?.MyChefNative?.apiOrigin != 'https://mychef.dev' ||
+                !(binding.sourceCommit ==~ /[a-f0-9]{40}/) || bundle.sourceCommit != binding.sourceCommit ||
+                !(binding.bundleSha256 ==~ /[a-f0-9]{64}/) || bundle.bundleSha256 != binding.bundleSha256 ||
+                !(versionCode ==~ /[1-9][0-9]{0,9}/) || !(binding.versionCode instanceof Integer) ||
+                binding.versionCode.toString() != versionCode ||
+                !(binding.projectId ==~ /[a-z][a-z0-9-]{4,28}[a-z0-9]/) ||
+                !(binding.projectNumber ==~ /[0-9]{1,20}/) ||
+                !(binding.appId instanceof String) ||
+                !binding.appId.startsWith("1:${binding.projectNumber}:android:") ||
+                !(binding.appId ==~ /1:[0-9]{1,20}:android:[a-f0-9]{16,64}/) ||
+                !(binding.resourcesSha256 ==~ /[a-f0-9]{64}/)) invalid()
+
+        def resources = new File(receipt.parentFile, 'firebase-res')
+        def values = new File(resources, 'values')
+        def xmlFile = new File(values, 'mychef-firebase.xml')
+        if (resources.list()?.toList() != ['values'] || values.list()?.toList() != ['mychef-firebase.xml']) invalid()
+        def xmlBytes = readInput(xmlFile)
+        if (sha256(xmlBytes) != binding.resourcesSha256) invalid()
+
+        def parser = new XmlSlurper(false, false, false)
+        parser.setErrorHandler(new DefaultHandler())
+        def xml = parser.parse(new ByteArrayInputStream(xmlBytes))
+        def names = xml.children().collect { it.@name.text() }
+        if (xml.name() != 'resources' || !xml.attributes().isEmpty() ||
+                names.size() != 4 || names.toSet() != ['google_app_id', 'project_id', 'gcm_defaultSenderId', 'google_api_key'] as Set ||
+                xml.children().any { it.name() != 'string' || it.children().size() != 0 ||
+                    it.attributes().keySet() != ['name', 'translatable'] as Set ||
+                    it.@translatable.text() != 'false' }) invalid()
+        def options = xml.children().collectEntries { [(it.@name.text()): it.text()] }
+        if (options.google_app_id != binding.appId || options.project_id != binding.projectId ||
+                options.gcm_defaultSenderId != binding.projectNumber || !(options.google_api_key ==~ /AIza[A-Za-z0-9_-]{35}/)) invalid()
+        return xmlBytes
+    } catch (Exception ignored) {
+        invalid()
+    }
+}
+
+abstract class PublicFirebaseResources extends DefaultTask {
+    @Input abstract Property<String> getEncodedXml()
+    @OutputDirectory abstract DirectoryProperty getResourceDirectory()
+    @Inject abstract FileSystemOperations getFileOperations()
+
+    @TaskAction void writeVerifiedResource() {
+        File destination = resourceDirectory.get().asFile
+        fileOperations.delete { delete destination }
+        def values = destination.toPath().resolve("values")
+        Files.createDirectories(values)
+        Files.write(values.resolve("mychef-firebase.xml"), encodedXml.get().decodeBase64())
+    }
+}
+
+ext.publicFirebaseResourceTask = { String variant, byte[] xmlBytes ->
+    tasks.register("stage${variant.capitalize()}PublicFirebase", PublicFirebaseResources) {
+        encodedXml.set(xmlBytes.encodeBase64().toString())
+        resourceDirectory.set(layout.buildDirectory.dir("generated/mychef-public-firebase/${variant}"))
+    }
+}

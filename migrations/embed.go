@@ -85,3 +85,27 @@ var NewsletterIdentityMinimisation string
 
 //go:embed 028_login_username_keys.sql
 var LoginUsernameKeys string
+
+//go:embed 029_native_identity_lanes.sql
+var NativeIdentityLanes string
+
+//go:embed 030_native_identity_policy.sql
+var NativeIdentityPolicy string
+
+//go:embed 031_notification_identity.sql
+var NotificationIdentity string
+
+//go:embed 032_planner_permissions.sql
+var PlannerPermissions string
+
+//go:embed 033_public_native_identity.sql
+var PublicNativeIdentity string
+
+//go:embed 034_public_browser_authority.sql
+var PublicBrowserAuthority string
+
+//go:embed 035_public_planner_authority.sql
+var PublicPlannerAuthority string
+
+//go:embed 036_public_notification_identity.sql
+var PublicNotificationIdentity string
