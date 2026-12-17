@@ -39,6 +39,9 @@ func (p *PlayProvider) VerifyReplacement(parent context.Context, token string) (
 		sub.OutOfApp != nil || !validPlayToken(sub.Linked) || sub.Linked == token || len(sub.Lines) != 1 {
 		return PlayReplacement{}, ErrPurchaseBinding
 	}
+	if err := observePlayDiscoveryBinding(ctx, sub.Account.Binding); err != nil {
+		return PlayReplacement{}, err
+	}
 	if sub.State != "SUBSCRIPTION_STATE_ACTIVE" && sub.State != "SUBSCRIPTION_STATE_CANCELED" ||
 		sub.Cancellation != nil && sub.Cancellation.Replacement != nil {
 		return PlayReplacement{}, ErrUnresolved

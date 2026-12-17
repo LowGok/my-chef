@@ -170,6 +170,12 @@ enum NativeAppIdentity {
         (lane == "app" || isPublic(lane)) && value == publicOrigin + "/app/open"
     }
     static let ordinaryPrefix = "/api/native/v1/ordinary/"
+    static let subscriberPrefix = "/api/native/v1/subscription/"
+
+    static func publicSubscriberStatusPath(lane: String, method: String, logicalPath: String) -> String? {
+        guard isPublic(lane), method == "POST", logicalPath == subscriberPrefix + "status" else { return nil }
+        return "/api/native/app/v1/subscription/status"
+    }
 
     static func publicOrdinaryPath(lane: String, method: String, logicalPath: String) -> String? {
         guard isPublic(lane), logicalPath.hasPrefix(ordinaryPrefix) else { return nil }

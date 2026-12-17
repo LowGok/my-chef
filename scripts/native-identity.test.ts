@@ -288,6 +288,15 @@ public class PublicBridgeContract {
     rejects(() -> NativeAppIdentity.requirePublicProbe(lane, "GET", "/api/native/v1/profile", Map.of(), ""));
     rejects(() -> NativeAppIdentity.requirePublicProbe(lane, "GET", status, Map.of("authorization", "fixture"), ""));
     rejects(() -> NativeAppIdentity.requirePublicProbe(lane, "GET", status, Map.of(), "eA=="));
+    String subscriber = NativeAppIdentity.SUBSCRIBER_PREFIX + "status";
+    if (!NativeAppIdentity.publicSubscriberStatusPath(lane, "POST", subscriber).equals("/api/native/app/v1/subscription/status"))
+      throw new AssertionError("Wrong subscriber status route");
+    rejects(() -> NativeAppIdentity.publicSubscriberStatusPath("app", "POST", subscriber));
+    rejects(() -> NativeAppIdentity.publicSubscriberStatusPath("preview", "POST", subscriber));
+    rejects(() -> NativeAppIdentity.publicSubscriberStatusPath(lane, "GET", subscriber));
+    rejects(() -> NativeAppIdentity.publicSubscriberStatusPath(lane, "POST", subscriber + "?account=2"));
+    rejects(() -> NativeAppIdentity.publicSubscriberStatusPath(lane, "POST", NativeAppIdentity.SUBSCRIBER_PREFIX + "restore"));
+    rejects(() -> NativeAppIdentity.publicSubscriberStatusPath(lane, "POST", NativeAppIdentity.SUBSCRIBER_PREFIX + "checkout"));
     NativeAppIdentity.requirePublicProbe("app", "POST", "/api/native/v1/profile", Map.of("authorization", "fixture"), "eA==");
     String ordinary = "/api/native/v1/ordinary/";
     if (!NativeAppIdentity.publicOrdinaryPath(lane, "POST", ordinary + "account/deletion").equals("/api/native/app/v1/account/deletion")) throw new AssertionError("Wrong deletion route");
@@ -344,6 +353,45 @@ public class PublicBridgeContract {
   expect(run.exitCode, run.stderr.toString()).toBe(0);
 });
 
+test("the public iOS subscriber probe is bound to the exact POST and JSON-only headers", async () => {
+  const swift = await readFile(join(import.meta.dir, "../mobile/ios/App/App/NativeRuntime.swift"), "utf8");
+  const route = swift.slice(swift.indexOf("static func publicSubscriberStatusPath"), swift.indexOf("static func publicOrdinaryPath"));
+  expect(route).toContain('guard isPublic(lane), method == "POST", logicalPath == subscriberPrefix + "status"');
+  expect(route).toContain('return "/api/native/app/v1/subscription/status"');
+  const bridge = await readFile(join(import.meta.dir, "../mobile/ios/App/App/MyChefNativePlugin.swift"), "utf8");
+  expect(bridge).toContain('guard headers.count == 2, headers["accept"] as? String == "application/json"');
+  expect(bridge).toContain('headers["content-type"] as? String == "application/json"');
+  expect(bridge).toContain('bytes.count <= (subscriber ? 4096 : 24 * 1024 * 1024)');
+});
+
+test("iOS App Store restore keeps the transaction native and finishes only after MyChef receipt confirmation", async () => {
+  const root = join(import.meta.dir, "../mobile/ios/App");
+  const project = await readFile(join(root, "App.xcodeproj/project.pbxproj"), "utf8");
+  expect(project.match(/^\s*A11100000000000000000001 \/\* PublicAppleSubscriberRecovery.swift in Sources \*\/ =/gm)).toHaveLength(1);
+  expect(project.match(/^\s*A11100000000000000000002 \/\* PublicAppleSubscriberRecovery.swift \*\/ =/gm)).toHaveLength(1);
+  const targetSources = project.slice(project.indexOf("/* Begin PBXSourcesBuildPhase section */"), project.indexOf("/* End PBXSourcesBuildPhase section */"));
+  expect(targetSources).toContain("A11100000000000000000001 /* PublicAppleSubscriberRecovery.swift in Sources */");
+  const plugin = await readFile(join(root, "App/MyChefNativePlugin.swift"), "utf8");
+  expect(plugin).toContain('CAPPluginMethod(name: "restorePublicSubscription"');
+  const restore = plugin.slice(plugin.indexOf("@objc func restorePublicSubscription"), plugin.indexOf("@objc func publicImage"));
+  expect(restore).toContain('NativeAppIdentity.isPublic(identityLane), origin == "https://mychef.dev"');
+  expect(restore).toContain('nativeReply(call, ["restored": restored])');
+  expect(restore).not.toContain('"receipt"');
+  const client = await readFile(join(root, "App/PublicAppleSubscriberRecovery.swift"), "utf8");
+  expect(client).toContain("try await AppStore.sync()");
+  expect(client).toContain("[(true, Transaction.unfinished), (false, Transaction.currentEntitlements)]");
+  expect(client).toContain("guard case .verified(let transaction) = entry, isProduction(transaction)");
+  expect(client).toContain('transaction.environmentStringRepresentation == "Production"');
+  expect(client).toContain('URL(string: "https://mychef.dev/api/native/app/v1/subscription/restore")');
+  expect(client).toContain("configuration.urlCredentialStorage = nil");
+  expect(client).toContain("delegate: NativeNoRedirectHTTPDelegate()");
+  expect(client).toContain("if response.statusCode == 404 { return nil }");
+  expect(client).toContain("guard confirmation.completeStoreTransaction else");
+  expect(client).toContain('subscription.store == "apple"');
+  expect(client).toMatch(/guard let confirmation = try await restoreWithMyChef[^\n]+\n\s*else \{ continue \}\n\s*if unfinished \{ await transaction\.finish\(\) \}\n\s*if confirmation\.hasActiveAppleSubscription \{ return true \}/);
+  expect(client).not.toContain(".purchase(");
+});
+
 test("installed probe package selection matches the requested lane and rejects unknown names", () => {
   for (const [lane, id] of [["preview",nativeIdentity("preview").appId],["app",nativeIdentity("app").appId]]) {
     const result = Bun.spawnSync(["python","-c","import sys; sys.path.insert(0,'scripts'); from native_identity import application_id; print(application_id())"], {cwd:join(import.meta.dir,".."),env:{...process.env,NATIVE_IDENTITY_LANE:lane}});
@@ -398,5 +446,46 @@ test("the Android reviewer exchange confines the proof and bearer to the native 
   const compile = Bun.spawnSync(["javac", "--release", "17", "-d", output, production, probe]);
   expect(compile.exitCode, compile.stderr.toString()).toBe(0);
   const run = Bun.spawnSync(["java", "-cp", output, "com.gkldevelopment.mychef.preview.PublicReviewerProbe"]);
+  expect(run.exitCode, run.stderr.toString()).toBe(0);
+});
+
+test("Android restore has a public-only Play dependency and an isolated native transport", async () => {
+  const project = join(import.meta.dir, "../mobile/android/app");
+  const relative = "java/com/gkldevelopment/mychef/preview/";
+  const [gradle, plugin, restore, stub] = await Promise.all([
+    readFile(join(project, "build.gradle"), "utf8"),
+    readFile(join(project, `src/main/${relative}MyChefNativePlugin.java`), "utf8"),
+    readFile(join(project, `src/publicIdentity/${relative}PublicPlaySubscriberRecovery.java`), "utf8"),
+    readFile(join(project, `src/noPublicBilling/${relative}PublicPlaySubscriberRecovery.java`), "utf8"),
+  ]);
+  expect(gradle).toContain("def publicBilling = identityLane == 'public-app'");
+  const publicBlocks = Array.from(gradle.matchAll(/if \(publicBilling\) \{([^{}]*)\}/g), (match) => match[1]);
+  for (const artifact of ["com.android.billingclient:billing:9.1.0", "com.google.android.play:integrity:1.6.0"]) {
+    const declaration = `implementation '${artifact}'`;
+    expect(gradle.split(declaration)).toHaveLength(2);
+    expect(publicBlocks.some((block) => block.includes(declaration))).toBe(true);
+  }
+  expect(gradle).toContain("src/noPublicBilling/java");
+  expect(stub).not.toContain("com.android.billingclient");
+  expect(plugin).toContain("origin != null && NativeAppIdentity.isPublic(identityLane())");
+  expect(plugin).toContain("new PublicPlaySubscriberRecovery(getContext(), reviewerHTTP)");
+  expect(plugin).toContain('result.put("restored", restored)');
+  expect(plugin).toContain("if (playRecovery != null) playRecovery.close()");
+  expect(restore).toContain('"https://mychef.dev/api/native/app/v1/subscription/restore"');
+  expect(restore).toContain("billing.queryPurchasesAsync");
+  expect(restore).toContain("billing.endConnection()");
+  expect(restore).toContain('Boolean.TRUE.equals(response.opt("serverCompletionScheduled"))');
+  expect(restore).toContain("!confirmation.serverScheduled && !purchase.isAcknowledged()");
+  expect(restore).not.toContain("launchBillingFlow");
+});
+
+test("the public Play permit records an invocation before the SDK boundary", async () => {
+  const output = await mkdtemp(join(tmpdir(), "mychef-public-play-permit-jvm-"));
+  temporary.push(output);
+  const production = join(import.meta.dir, "../mobile/android/app/src/publicIdentity/java/com/gkldevelopment/mychef/preview/PublicPlayLaunchPermit.java");
+  const fixture = join(import.meta.dir, "PublicPlayPermitContract.java");
+  const compile = Bun.spawnSync(["javac", "--release", "17", "-d", output, production, fixture]);
+  expect(compile.exitCode, compile.stderr.toString()).toBe(0);
+  const run = Bun.spawnSync(["java", "-cp", output, "com.gkldevelopment.mychef.preview.PublicPlayPermitContract"]);
   expect(run.exitCode, run.stderr.toString()).toBe(0);
 });

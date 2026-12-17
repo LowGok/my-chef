@@ -1,7 +1,20 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
+
+test("the disposable Android probe admits every literal native tap in its journeys", async () => {
+  const [journeys, probe] = await Promise.all([
+    readFile(resolve(import.meta.dir, "native-android-journeys.ts"), "utf8"),
+    readFile(resolve(import.meta.dir, "native-android/NativeJourneyProbe.java"), "utf8"),
+  ]);
+  const allowlist = probe.match(/if \(!Arrays\.asList\(([\s\S]*?)\)\.contains\(label\)\)/)?.[1];
+  const actions = [...journeys.matchAll(/\bactivate\("([^"]+)"\)/g)].map(([, label]) => label);
+  expect(allowlist).toBeDefined();
+  expect(actions.length).toBeGreaterThan(0);
+  const allowed = new Set([...(allowlist ?? "").matchAll(/"([^"]+)"/g)].map(([, label]) => label));
+  expect([...new Set(actions.filter((label) => !allowed.has(label)))]).toEqual([]);
+});
 
 test("Android boundary and credential encryption enforce the actual Java contract on JVM", async () => {
   const root = resolve(import.meta.dir, "..");

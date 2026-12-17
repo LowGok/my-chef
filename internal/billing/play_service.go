@@ -30,15 +30,88 @@ type PlayWorkerHealth struct {
 }
 
 type PlayService struct {
-	pull   func(context.Context) (int, error)
-	drain  func(context.Context) (ReconcileBatch, error)
-	known  func(context.Context) (ReconcileBatch, error)
-	report func(PlayWorkerHealth)
+	pull    func(context.Context) (int, error)
+	drain   func(context.Context) (ReconcileBatch, error)
+	known   func(context.Context) (ReconcileBatch, error)
+	report  func(PlayWorkerHealth)
+	restore func(context.Context, string, string, func(func() error) error) (CheckoutResult, error)
+}
+
+// Restore commits eligible public recovery to this service's work queue.
+func (s *PlayService) Restore(ctx context.Context, owner, token string, fence func(func() error) error) (CheckoutResult, error) {
+	if s == nil || s.restore == nil || fence == nil {
+		return CheckoutResult{}, ErrStoreUnavailable
+	}
+	return s.restore(ctx, owner, token, fence)
 }
 
 // NewPlayService keeps the worker disabled unless the deployment explicitly
 // supplies both the Play connection and an authenticated Pub/Sub pull source.
 func NewPlayService(pull *PlayPull, inbox *PlayInbox,
+	withOwner func(context.Context, string, func() error) error, beginAckOwner func(context.Context, string) (func(), error),
+	report func(PlayWorkerHealth)) (*PlayService, error) {
+	if inbox != nil && inbox.public {
+		return nil, ErrStoreUnavailable
+	}
+	return newPlayService(pull, inbox, withOwner, beginAckOwner, report)
+}
+
+// NewPublicPlayService uses the protected production runtime for the exact
+// Pub/Sub subscription and Publisher package. Admission does not depend on
+// new checkout, since an already-authorized purchase may arrive after a stop.
+func NewPublicPlayService(ctx context.Context, pull *PlayPull, inbox *PlayInbox,
+	withOwner func(context.Context, string, func() error) error, beginAckOwner func(context.Context, string) (func(), error),
+	admit func(context.Context) (func(), error), report func(PlayWorkerHealth)) (*PlayService, error) {
+	if inbox == nil || !inbox.public || inbox.env != Production || inbox.journal.generation == "" ||
+		pull == nil || pull.cfg.Package != AppSandboxBundle || withOwner == nil || beginAckOwner == nil || admit == nil {
+		return nil, ErrStoreUnavailable
+	}
+	if err := inbox.journal.CurrentRuntime(ctx); err != nil {
+		return nil, err
+	}
+	if err := checkCompletionStorage(ctx, inbox.journal.db, "billing_play_public_ack_windows", playPublicAckSchema); err != nil {
+		return nil, err
+	}
+	service, err := newPlayService(pull, inbox, withOwner, beginAckOwner, report)
+	if err != nil {
+		return nil, err
+	}
+	managed := *inbox
+	managed.completionMode = playWorkerCompletion
+	guard := func(ctx context.Context) context.Context {
+		return WithProviderSubmission(ctx, func(ctx context.Context) (func(), error) {
+			if err := inbox.journal.CurrentRuntime(ctx); err != nil {
+				return nil, err
+			}
+			return admit(ctx)
+		})
+	}
+	ownerProof := PlayReconciler{Inbox: inbox, beginAckOwner: beginAckOwner}
+	service.restore = func(ctx context.Context, owner, token string, fence func(func() error) error) (CheckoutResult, error) {
+		return managed.Restore(ownerProof.bindPublicProofOwner(guard(ctx), owner), owner, token, fence)
+	}
+	rawPull := service.pull
+	service.pull = func(ctx context.Context) (int, error) {
+		ctx = guard(ctx)
+		if err := admitProviderProof(ctx); err != nil {
+			return 0, err
+		}
+		return rawPull(ctx)
+	}
+	guardedBatch := func(run func(context.Context) (ReconcileBatch, error)) func(context.Context) (ReconcileBatch, error) {
+		return func(ctx context.Context) (ReconcileBatch, error) {
+			ctx = guard(ctx)
+			if err := admitProviderProof(ctx); err != nil {
+				return ReconcileBatch{}, err
+			}
+			return run(ctx)
+		}
+	}
+	service.drain, service.known = guardedBatch(service.drain), guardedBatch(service.known)
+	return service, nil
+}
+
+func newPlayService(pull *PlayPull, inbox *PlayInbox,
 	withOwner func(context.Context, string, func() error) error, beginAckOwner func(context.Context, string) (func(), error),
 	report func(PlayWorkerHealth)) (*PlayService, error) {
 	if inbox == nil && pull == nil {
@@ -59,12 +132,19 @@ func NewPlayService(pull *PlayPull, inbox *PlayInbox,
 			return nil, err
 		}
 	}
+	now := time.Now
+	if inbox.public {
+		now = provider.now
+	}
 	runner := PlayReconciler{Inbox: inbox, Acknowledge: provider.Acknowledge, AcknowledgeReplacement: provider.AcknowledgeReplacement,
-		WithLiveOwner: withOwner, beginAckOwner: beginAckOwner}
+		WithLiveOwner: withOwner, beginAckOwner: beginAckOwner, Now: now}
 	return &PlayService{
 		pull: func(ctx context.Context) (int, error) {
 			return pull.Poll(ctx, func(ctx context.Context, notice PlayNotice) error {
-				return inbox.Retain(ctx, notice, time.Now())
+				if inbox.public {
+					ctx = runner.bindPublicDiscovery(ctx, notice.Token)
+				}
+				return inbox.Retain(ctx, notice, now())
 			})
 		},
 		drain: runner.RunBatch, known: runner.PollKnown, report: report,

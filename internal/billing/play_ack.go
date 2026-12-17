@@ -29,7 +29,7 @@ func (p *PlayProvider) acknowledge(parent context.Context, token, binding, prede
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	defer cancel()
 	var submit providerSubmission
-	if p.cfg.Environment == Sandbox && p.cfg.Package == AppSandboxBundle {
+	if p.cfg.Package == AppSandboxBundle {
 		var ok bool
 		submit, ok = parent.Value(playAckSubmissionKey{}).(providerSubmission)
 		if !ok {
