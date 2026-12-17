@@ -54,15 +54,17 @@ test("generate and inspect the actual menu", async ({ page }) => {
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
   await page.getByLabel("Number of meals", { exact: true }).fill("1");
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
-  const submitted = page.waitForResponse(
-    (r) =>
-      r.url().endsWith("/api/v1/generations") &&
-      r.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
-  const post = await submitted;
-  const operation = await post.json();
-  expect(post.status()).toBe(202);
+  const [submitted] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.request().method() === "POST" &&
+      /^\/api\/v1\/planner-permissions\/[a-f0-9]{32}\/allow$/.test(
+        new URL(response.url()).pathname,
+      ),
+    ),
+    page.getByRole("button", { name: "Allow for this plan", exact: true }).click(),
+  ]);
+  expect(submitted.status()).toBe(202);
+  const { operation } = await submitted.json();
   await expect
     .poll(
       async () =>

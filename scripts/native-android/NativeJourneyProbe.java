@@ -77,7 +77,7 @@ public final class NativeJourneyProbe extends Instrumentation {
 
     private void activate(String label) throws Exception {
         if (!Arrays.asList("Save preferences", "Save password", "Send feedback", "Save rating", "Save", "Retry save",
-                "Review menu", "Plan my week", "Add extra", "Check page", "Read recipe pages",
+                "Review menu", "Allow for this plan", "Plan my week", "Add extra", "Check page", "Read recipe pages",
                 "Download ZIP", "Permanently delete account", "Current password",
                 "Choose recipe photo", "Recipe-page photos").contains(label))
             throw new IllegalStateException("native-control");
@@ -191,17 +191,20 @@ public final class NativeJourneyProbe extends Instrumentation {
         return null;
     }
 
-    private static boolean clickDocuments(AccessibilityNodeInfo node) {
+    private static boolean activateDocumentRow(AccessibilityNodeInfo node, boolean select) {
         for (int depth = 0; depth < 5 && documents(node); depth++, node = node.getParent()) {
-            if (node.isVisibleToUser() && node.isEnabled() && node.isClickable())
-                return node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            if (!node.isVisibleToUser() || !node.isEnabled()) continue;
+            if (select ? node.isLongClickable() : node.isClickable()) {
+                int action = select ? AccessibilityNodeInfo.ACTION_LONG_CLICK : AccessibilityNodeInfo.ACTION_CLICK;
+                if (node.performAction(action)) return true;
+            }
         }
         return false;
     }
 
     private static boolean tapDocument(UiAutomation automation, AccessibilityNodeInfo root, AccessibilityNodeInfo node) {
         if (!documents(node) || !node.isVisibleToUser() || !node.isEnabled()) return false;
-        return clickDocuments(node) || touchDocument(automation, root, node, 50);
+        return activateDocumentRow(node, false) || touchDocument(automation, root, node, 50);
     }
 
     private static boolean touchDocument(UiAutomation automation, AccessibilityNodeInfo root, AccessibilityNodeInfo node, int holdMillis) {
@@ -234,13 +237,38 @@ public final class NativeJourneyProbe extends Instrumentation {
 
     private static boolean confirmDocuments(UiAutomation automation, AccessibilityNodeInfo root) {
         String owner = String.valueOf(root.getPackageName());
-        for (AccessibilityNodeInfo control : root.findAccessibilityNodeInfosByViewId(owner + ":id/menu_open")) {
-            if (tapDocument(automation, root, control)) return true;
+        for (String id : new String[]{"action_menu_select", "dir_menu_open", "menu_open"}) {
+            for (AccessibilityNodeInfo control : root.findAccessibilityNodeInfosByViewId(owner + ":id/" + id)) {
+                if (tapDocument(automation, root, control)) return true;
+            }
         }
         for (String label : new String[]{"Open", "Select", "Done"}) {
             if (tapDocument(automation, root, named(root, label, false, 0))) return true;
         }
         return false;
+    }
+
+    private static boolean listDocuments(UiAutomation automation, AccessibilityNodeInfo root) {
+        String id = root.getPackageName() + ":id/option_menu_list";
+        for (AccessibilityNodeInfo control : root.findAccessibilityNodeInfosByViewId(id)) {
+            if (tapDocument(automation, root, control)) return true;
+        }
+        return tapDocument(automation, root, named(root, "List view", false, 0));
+    }
+
+    private String pickerWindow(UiAutomation automation) {
+        for (AccessibilityWindowInfo window : automation.getWindows()) {
+            if (!window.isFocused()) continue;
+            AccessibilityNodeInfo root = window.getRoot();
+            if (documents(root)) return "documents";
+            if (root == null) return "no-root";
+            String owner = String.valueOf(root.getPackageName());
+            if (owner.equals(getTargetContext().getPackageName())) return "app";
+            if (owner.equals("com.android.systemui") || owner.equals("android")) return "android-system";
+            if (owner.equals("com.google.android.apps.photos")) return "photos";
+            return "other";
+        }
+        return "no-focus";
     }
 
     private void selectSystemDocument(String target) {
@@ -249,6 +277,7 @@ public final class NativeJourneyProbe extends Instrumentation {
         boolean save = target.equals("SAVE"), page = target.equals("native-page.png");
         boolean sawPicker = false, sawTarget = false, selected = false, confirmed = false;
         boolean openedRoots = false, visitedDownloads = false;
+        boolean requestedList = false;
         int dishTaps = 0;
         long selectionTime = 0;
         while (SystemClock.uptimeMillis() < end) {
@@ -271,44 +300,74 @@ public final class NativeJourneyProbe extends Instrumentation {
                     && SystemClock.uptimeMillis() - selectionTime >= 2_500;
                 if (!selected || retryDish) {
                     AccessibilityNodeInfo file = save ? null : fileTitle(root, target, 0);
-                    if (file == null) file = named(root, target, false, 0);
+                    if (file == null && (save || page)) file = named(root, target, false, 0);
                     sawTarget |= file != null;
                     // In the multi-file picker, select the file with a long
                     // press and use the action bar to confirm the selection.
-                    boolean sent = save ? tapDocument(automation, root, file)
-                        : touchDocument(automation, root, file,
-                            page ? ViewConfiguration.getLongPressTimeout() + 150 : 50);
+                    // Tap the single-file title itself. Activating its container
+                    // can open a separate image preview instead of picking it.
+                    boolean sent;
+                    if (page) {
+                        sent = activateDocumentRow(file, true)
+                            || touchDocument(automation, root, file, ViewConfiguration.getLongPressTimeout() + 150);
+                    } else {
+                        sent = save ? tapDocument(automation, root, file)
+                            : touchDocument(automation, root, file, 50);
+                    }
                     if (sent) {
                         selected = true;
                         selectionTime = SystemClock.uptimeMillis();
                         if (!save && !page) dishTaps++;
                     }
                     if (!selected && file == null && !save) {
-                        if (!openedRoots) openedRoots = tapDocument(automation, root, named(root, "Show roots", false, 0));
-                        else if (!visitedDownloads) {
+                        // Image-only Recents can hide grid titles. Its List
+                        // view exposes the actual file name above the preview.
+                        if (!page && !requestedList && listDocuments(automation, root)) {
+                            requestedList = true;
+                        } else if (!openedRoots) {
+                            openedRoots = tapDocument(automation, root, named(root, "Show roots", false, 0));
+                        } else if (!visitedDownloads) {
                             AccessibilityNodeInfo downloads = named(root, "Downloads", false, 0);
                             if (downloads == null) downloads = named(root, "Download", false, 0);
                             visitedDownloads = tapDocument(automation, root, downloads);
+                            if (visitedDownloads) requestedList = false;
                         }
                     }
                 }
             }
             SystemClock.sleep(650);
         }
+        // Capture the window before the instrumentation process tears down the
+        // test activity. Shell focus after shutdown cannot identify the failure.
+        Bundle diagnostic = new Bundle();
+        diagnostic.putString("pickerWindow", pickerWindow(automation));
+        sendStatus(0, diagnostic);
         throw new IllegalStateException(selected ? page && !confirmed ? "picker-confirmation" : "picker-return" : sawTarget ? "picker-activation"
             : sawPicker ? "picker-target" : "picker-window");
     }
 
     private void checkAccessibility(String group) {
-        String[] labels = group.equals("nav") ? new String[]{"Meals", "Shopping list", "Profile"}
-            : new String[]{"Cancel", "Download ZIP"};
+        boolean reminder = group.startsWith("reminder-");
+        if (reminder) {
+            boolean[] scaled = {false};
+            runOnMainSync(() -> scaled[0] = Math.abs(web.getResources().getConfiguration().fontScale - 1.5f) < 0.01f
+                && web.getSettings().getTextZoom() >= 140);
+            if (!scaled[0]) throw new IllegalStateException("accessibility-controls");
+        }
+        String[] labels = switch (group) {
+            case "nav" -> new String[]{"Meals", "Shopping list", "Profile"};
+            case "reminder-opt-in" -> new String[]{"Monday reminder"};
+            case "reminder-save" -> new String[]{"Save reminder preferences"};
+            default -> new String[]{"Cancel", "Download ZIP"};
+        };
         long end = SystemClock.uptimeMillis() + 25_000;
         while (SystemClock.uptimeMillis() < end) {
             AccessibilityNodeInfo root = getUiAutomation().getRootInActiveWindow();
             boolean ready = root != null && getTargetContext().getPackageName().equals(String.valueOf(root.getPackageName()));
             for (String label : labels) {
                 if (!ready) break;
-                ready = named(root, label, true, 0) != null;
+                AccessibilityNodeInfo node = named(root, label, true, 0);
+                ready = node != null && (!group.equals("reminder-opt-in") || node.isCheckable() && node.isChecked());
             }
             if (ready) return;
             SystemClock.sleep(500);
@@ -358,7 +417,7 @@ public final class NativeJourneyProbe extends Instrumentation {
                         String[] parts = value.split(":", 3);
                         selectSystemDocument(parts[2]);
                         Files.write(done.toPath(), parts[1].getBytes(StandardCharsets.UTF_8));
-                    } else if (value.matches("accessibility:[1-9][0-9]{0,3}:(nav|export-dialog)")) {
+                    } else if (value.matches("accessibility:[1-9][0-9]{0,3}:(nav|export-dialog|reminder-opt-in|reminder-save)")) {
                         String[] parts = value.split(":", 3);
                         checkAccessibility(parts[2]);
                         Files.write(done.toPath(), parts[1].getBytes(StandardCharsets.UTF_8));

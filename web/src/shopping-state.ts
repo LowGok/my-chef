@@ -1,4 +1,5 @@
 import type { components } from "./api.generated";
+import { secureUUID } from "./secure-uuid";
 export type ShoppingList = components["schemas"]["ShoppingList"];
 export type ShoppingItem = components["schemas"]["ShoppingItem"];
 export type ShoppingState = ShoppingItem["state"];
@@ -51,6 +52,7 @@ export function editShopping(
 }
 
 export type QueuedShoppingEdit = {
+  analyticsRevision?: number | null;
   key: string;
   edit: ShoppingEdit;
   before?:
@@ -81,7 +83,7 @@ export function queueShoppingEdit(
             manual: item.manual,
           }
         : undefined;
-  return { key: crypto.randomUUID(), edit, before };
+  return { key: secureUUID(), edit, before };
 }
 export function replayShopping(
   list: ShoppingList,

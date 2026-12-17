@@ -76,7 +76,7 @@ func feedbackSchemaChecksum() string {
 }
 
 var schemaVersions = []func() string{schemaChecksum, shoppingSchemaChecksum, favoritesSchemaChecksum,
-	emailSchemaChecksum, emailIdentitySchemaChecksum, emailLimitsSchemaChecksum, signupSchemaChecksum, emailVerificationSchemaChecksum, emailChangeSchemaChecksum, passwordRecoverySchemaChecksum, feedbackSchemaChecksum, accountLifecycleSchemaChecksum, personalRecipeSchemaChecksum, personalPhotoSchemaChecksum, personalPlanningSchemaChecksum, recipeImportSchemaChecksum, nativeSchemaChecksum, entitlementSchemaChecksum}
+	emailSchemaChecksum, emailIdentitySchemaChecksum, emailLimitsSchemaChecksum, signupSchemaChecksum, emailVerificationSchemaChecksum, emailChangeSchemaChecksum, passwordRecoverySchemaChecksum, feedbackSchemaChecksum, accountLifecycleSchemaChecksum, personalRecipeSchemaChecksum, personalPhotoSchemaChecksum, personalPlanningSchemaChecksum, recipeImportSchemaChecksum, nativeSchemaChecksum, entitlementSchemaChecksum, analyticsSchemaChecksum, analyticsGenerationChecksum, analyticsInstallationChecksum, analyticsSignupSourceChecksum, analyticsGapsChecksum, newsletterSchemaChecksum, reminderSchemaChecksum, reminderDispatchExpirySchemaChecksum, newsletterIdentitySchemaChecksum, loginUsernameSchemaChecksum, nativeIdentitySchemaChecksum, nativeIdentityPolicySchemaChecksum, notificationIdentitySchemaChecksum, plannerPermissionSchemaChecksum, publicNativeIdentitySchemaChecksum, publicBrowserAuthoritySchemaChecksum, publicPlannerAuthoritySchemaChecksum, publicNotificationIdentitySchemaChecksum}
 
 func (s *Store) CheckSchema(ctx context.Context) error {
 	return s.checkSchema(ctx, false)
@@ -101,41 +101,56 @@ func (s *Store) checkSchema(ctx context.Context, allowPriorBackup bool) error {
 	return nil
 }
 
+// migrationStartVersion checks the migration marker without changing the file.
+func (s *Store) migrationStartVersion(ctx context.Context) (int, error) {
+	var hasMetadata bool
+	if err := s.SQL.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations')").Scan(&hasMetadata); err != nil {
+		return 0, err
+	}
+	if hasMetadata {
+		var count int
+		// Reference all required columns even when the marker table is empty.
+		if err := s.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM (SELECT version,checksum,dirty FROM schema_migrations)").Scan(&count); err != nil {
+			return 0, err
+		}
+		if count > 0 {
+			if count != 1 {
+				return 0, errors.New("invalid migration metadata")
+			}
+			var version int
+			var checksum string
+			var dirty bool
+			if err := s.SQL.QueryRowContext(ctx, "SELECT version,checksum,dirty FROM schema_migrations").Scan(&version, &checksum, &dirty); err != nil {
+				return 0, err
+			}
+			if dirty || version < 1 || version > len(schemaVersions) || checksum != schemaVersions[version-1]() {
+				return 0, errors.New("unknown, changed or dirty database migration")
+			}
+			return version, nil
+		}
+	}
+	// A bootstrap may have created only the empty marker table before stopping.
+	var hasObjects bool
+	if err := s.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+WHERE name NOT GLOB 'sqlite_*' AND (type != 'table' OR name != 'schema_migrations'))`).Scan(&hasObjects); err != nil {
+		return 0, err
+	}
+	if hasObjects {
+		return 0, errors.New("refusing an unversioned existing database")
+	}
+	return 0, nil
+}
+
 func (s *Store) Migrate(ctx context.Context) error {
-	var meta int
-	if err := s.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'").Scan(&meta); err != nil {
+	version, err := s.migrationStartVersion(ctx)
+	if err != nil {
 		return err
 	}
-	if meta == 0 {
-		var tables int
-		if err := s.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").Scan(&tables); err != nil {
-			return err
-		}
-		if tables != 0 {
-			return errors.New("refusing an unversioned existing database")
-		}
+	if version != 0 {
+		return s.migrateAfter(ctx, version)
 	}
 	if _, err := s.SQL.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY,checksum TEXT NOT NULL,dirty BOOLEAN NOT NULL)"); err != nil {
 		return err
-	}
-	var count int
-	if err := s.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
-		return err
-	}
-	if count > 0 {
-		var version int
-		var checksum string
-		var dirty bool
-		if count != 1 {
-			return errors.New("invalid migration metadata")
-		}
-		if err := s.SQL.QueryRowContext(ctx, "SELECT version,checksum,dirty FROM schema_migrations").Scan(&version, &checksum, &dirty); err != nil {
-			return err
-		}
-		if dirty || version < 1 || version > len(schemaVersions) || checksum != schemaVersions[version-1]() {
-			return errors.New("unknown, changed or dirty database migration")
-		}
-		return s.migrateAfter(ctx, version)
 	}
 	// The marker survives a failed migration and requires recovery rather than a blind retry.
 	if _, err := s.SQL.ExecContext(ctx, "INSERT INTO schema_migrations(version,checksum,dirty) VALUES(1,?,1)", schemaChecksum()); err != nil {
@@ -160,7 +175,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 func (s *Store) migrateAfter(ctx context.Context, version int) error {
 	steps := []func(context.Context) error{s.migrateShopping, s.migrateFavorites, s.migrateEmail,
-		s.migrateEmailIdentity, s.migrateEmailLimits, s.migrateSignUp, s.migrateEmailVerification, s.migrateEmailChange, s.migratePasswordRecovery, s.migrateFeedback, s.migrateAccountLifecycle, s.migratePersonalRecipes, s.migratePersonalPhotos, s.migratePersonalPlanning, s.migrateRecipeImports, s.migrateNativeSessions, s.migrateEntitlements}
+		s.migrateEmailIdentity, s.migrateEmailLimits, s.migrateSignUp, s.migrateEmailVerification, s.migrateEmailChange, s.migratePasswordRecovery, s.migrateFeedback, s.migrateAccountLifecycle, s.migratePersonalRecipes, s.migratePersonalPhotos, s.migratePersonalPlanning, s.migrateRecipeImports, s.migrateNativeSessions, s.migrateEntitlements, s.migrateAnalytics, s.migrateAnalyticsGeneration, s.migrateAnalyticsInstallation, s.migrateAnalyticsSignupSource, s.migrateAnalyticsGaps, s.migrateNewsletter, s.migrateWeeklyReminders, s.migrateReminderDispatchExpiry, s.migrateNewsletterIdentity, s.migrateLoginUsernameKeys, s.migrateNativeIdentity, s.migrateNativeIdentityPolicy, s.migrateNotificationIdentity, s.migratePlannerPermissions, s.migratePublicNativeIdentity, s.migratePublicBrowserAuthority, s.migratePublicPlannerAuthority, s.migratePublicNotificationIdentity}
 	for _, step := range steps[version-1:] {
 		if err := step(ctx); err != nil {
 			return err

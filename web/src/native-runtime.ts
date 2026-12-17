@@ -1,3 +1,5 @@
+import {validAppOpeningLink,nativeIdentityLane,reportNativeLinkFailure,suspendNativeIdentity,type NativeIdentityLane} from "./native-app-identity";
+import { captureReminderOpen } from "./reminder-device";
 import type { ProofEntry } from "./EmailVerification";
 import type { RecoveryEntry } from "./PasswordRecovery";
 export type NativeProof = ProofEntry | RecoveryEntry;
@@ -7,11 +9,15 @@ export type RuntimeSnapshot = {
   back: boolean;
   link?: string;
   invalidLink?: boolean;
+  reminder?: string;
+  textScale?: number;
 };
 export type NativeRuntimeBridge = { readRuntime(): Promise<RuntimeSnapshot> };
 type RuntimeEvent =
   | { type: "connection"; active: boolean; online: boolean }
+  | { type: "text-size"; percent: number }
   | { type: "proof"; entry: NativeProof }
+  | { type: "app-open" }
   | { type: "back" | "invalid-link" | "unavailable" };
 export function validateNativeProof(
   value: string,
@@ -42,11 +48,13 @@ export function createNativeRuntime(
   bridge: NativeRuntimeBridge,
   origin: string,
   publish: (event: RuntimeEvent) => void,
+  identityLane: NativeIdentityLane = "preview",
 ) {
   let stopped = false,
     work: Promise<void> | null = null,
     again = false;
   let last: Pick<RuntimeSnapshot, "active" | "online"> | null = null;
+  let lastTextSize: number | undefined;
   async function pull() {
     try {
       const value = await bridge.readRuntime();
@@ -64,13 +72,28 @@ export function createNativeRuntime(
           online: value.online,
         });
       last = { active: value.active, online: value.online };
+      const scale = value.textScale;
+      if (
+        typeof scale === "number" &&
+        Number.isFinite(scale) &&
+        scale >= 0.5 &&
+        scale <= 4
+      ) {
+        const percent = Math.round(scale * 100);
+        if (lastTextSize !== percent) {
+          lastTextSize = percent;
+          publish({ type: "text-size", percent });
+        }
+      }
       if (value.link !== undefined || value.invalidLink) {
         const entry =
           typeof value.link === "string"
             ? validateNativeProof(value.link, origin)
             : null;
-        publish(entry ? { type: "proof", entry } : { type: "invalid-link" });
+        if(validAppOpeningLink(value.link,identityLane))publish({type:"app-open"});
+        else publish(entry ? { type: "proof", entry } : { type: "invalid-link" });
       }
+      if (value.reminder !== undefined) captureReminderOpen(value.reminder);
       if (value.back) publish({ type: "back" });
     } catch {
       if (!stopped) publish({ type: "unavailable" });
@@ -99,6 +122,10 @@ export function createNativeRuntime(
   };
 }
 let proof: NativeProof | null = null;
+let appOpen=false;
+export const nativeAppOpenEvent="mychef-native-app-open";
+export const peekNativeAppOpen=()=>appOpen;
+export function takeNativeAppOpen(){const pending=appOpen;appOpen=false;return pending;}
 let active = true;
 export const nativeAppActive = () => active;
 export const peekNativeProof = () => proof;
@@ -121,20 +148,29 @@ export async function installNativeRuntime(
   let initialFailure = false;
   const runtime = createNativeRuntime(bridge, origin, (event) => {
     if (event.type === "unavailable") initialFailure = true;
-    if (event.type === "proof") {
+    if(event.type==="app-open"){appOpen=true;window.dispatchEvent(new Event(nativeAppOpenEvent));}
+    else if (event.type === "proof") {
       proof = event.entry;
       window.dispatchEvent(new Event(nativeProofEvent));
-    } else if (event.type === "invalid-link")
+    } else if (event.type === "invalid-link") {
+      reportNativeLinkFailure();
       window.dispatchEvent(new Event("mychef-native-link-error"));
+    }
     else if (event.type === "back")
       window.dispatchEvent(new Event(nativeBackEvent));
-    else if (event.type === "connection") {
+    else if (event.type === "text-size") {
+      document.documentElement.style.setProperty(
+        "--native-text-size",
+        `${event.percent}%`,
+      );
+    } else if (event.type === "connection") {
       active = event.active;
       if (active) {
+        suspendNativeIdentity();
         window.dispatchEvent(new Event(event.online ? "online" : "offline"));
       }
     }
-  });
+  },nativeIdentityLane());
   // Listener payloads are deliberately ignored. Pull through the nonce-bound
   // bridge so no proof can be delivered to an obsolete view's callback number.
   const listener = await subscribe(() => void runtime.wake());

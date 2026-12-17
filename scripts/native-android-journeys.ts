@@ -9,6 +9,7 @@ import {
   type Page,
 } from "../web/node_modules/@playwright/test";
 import { join } from "node:path";
+import { nativeIdentity } from "./native-identity";
 import { readFile, unlink, writeFile } from "node:fs/promises";
 import { safeJourneyError } from "./native-android-report";
 import { addDays, monday } from "../web/src/dates";
@@ -17,7 +18,8 @@ import {
   personalPhoto,
 } from "../web/tests/support/personal-recipes";
 
-const app = "com.gkldevelopment.mychef.preview";
+const identity = nativeIdentity(process.env.NATIVE_IDENTITY_LANE ?? "preview");
+const app = identity.appId;
 // Native requests and emulator UI work have the same bounded wait budget.
 const expect = playwrightExpect.configure({ timeout: 30_000 });
 const interruptedConnection =
@@ -31,7 +33,7 @@ if (
   (group !== "core" &&
     group !== "media" &&
     group !== "pages" &&
-    group !== "account") ||
+    group !== "account" && group !== "reminders" && group !== "reminder-text") ||
   !state ||
   !/^\/.*mychef-installed-[A-Za-z0-9_-]+$/.test(state)
 )
@@ -49,24 +51,41 @@ const adbBinary = join(
   process.env.ANDROID_HOME ?? "/missing",
   "platform-tools/adb",
 );
-const adb = (...args: string[]) => {
+const adbCommand = (timeout: number | undefined, ...args: string[]) => {
   const result = Bun.spawnSync([adbBinary, "-s", "emulator-5554", ...args], {
     stdout: "pipe",
     stderr: "pipe",
+    timeout,
+    killSignal: "SIGKILL",
   });
-  if (result.exitCode) throw new Error("Disposable Android control failed.");
+  if (result.exitCode !== 0)
+    throw new Error("Disposable Android control failed.");
   return result.stdout.toString().trim();
 };
+const adb = (...args: string[]) => adbCommand(undefined, ...args);
 let device: AndroidDevice | undefined;
 let page: Page;
+let finishProbe: ((relaunch: boolean) => Promise<void>) | undefined;
+let probeSequence = 0;
 let stage = "connect";
 const passed: string[] = [];
 const browserErrors: string[] = [];
+
+async function settleProbe(relaunch = false) {
+  const finish = finishProbe;
+  finishProbe = undefined;
+  if (!finish && relaunch)
+    throw new Error("Disposable instrumentation is missing before relaunch.");
+  await finish?.(relaunch);
+}
+
 async function connect() {
   stage = "wake disposable Android emulator";
   adb("shell", "input", "keyevent", "KEYCODE_WAKEUP");
   adb("shell", "wm", "dismiss-keyguard");
   stage = "start disposable instrumentation";
+  const probeRun = String(++probeSequence).padStart(3, "0");
+  const probeLog = join(state, `probe-${group}-${probeRun}-private.log`);
   const probe = Bun.spawn(
     [
       adbBinary,
@@ -76,21 +95,43 @@ async function connect() {
       "am",
       "instrument",
       "-w",
-      "com.gkldevelopment.mychef.preview.test/com.gkldevelopment.mychef.testing.NativeJourneyProbe",
+      `${app}.test/com.gkldevelopment.mychef.testing.NativeJourneyProbe`,
     ],
-    { stdout: Bun.file(join(state, "probe-private.log")), stderr: "ignore" },
+    { stdout: Bun.file(probeLog), stderr: "ignore" },
   );
+  const probeRunning = () => probe.exitCode === null && probe.signalCode === null;
+  const waitForExit = (millis: number) =>
+    Promise.race([probe.exited, Bun.sleep(millis).then(() => null)]);
+  finishProbe = async (relaunch) => {
+    try {
+      if (relaunch) {
+        if (!probeRunning())
+          throw new Error("Disposable instrumentation stopped before relaunch.");
+        adbCommand(5_000, "shell", "am", "force-stop", app);
+      } else if (probeRunning()) {
+        adbCommand(5_000, "shell", "run-as", app, "touch", "cache/native-check-finish");
+      }
+      const status = await waitForExit(5_000);
+      if (status === null)
+        throw new Error("Disposable instrumentation did not exit after stop.");
+      if (relaunch) return;
+      const log = await readFile(probeLog, "utf8");
+      if (status !== 0 || !/^INSTRUMENTATION_CODE: -1\s*$/m.test(log))
+        throw new Error("Disposable instrumentation did not finish normally.");
+    } finally {
+      if (probeRunning()) {
+        probe.kill("SIGKILL");
+        await waitForExit(2_000);
+      }
+    }
+  };
   await expect
     .poll(
       async () => {
-        const log = await readFile(
-          join(state, "probe-private.log"),
-          "utf8",
-        ).catch(() => "");
-        if (/INSTRUMENTATION_STATUS: probe=ready/.test(log)) return true;
-        if (probe.exitCode !== null)
+        if (!probeRunning())
           throw new Error("Disposable instrumentation stopped before ready.");
-        return false;
+        const log = await readFile(probeLog, "utf8").catch(() => "");
+        return /INSTRUMENTATION_STATUS: probe=ready/.test(log);
       },
       { timeout: 30_000 },
     )
@@ -125,7 +166,7 @@ const button = (name: string) =>
 let controlSequence = 0;
 function probeCommand(value: string) {
   if (
-    !/^(pinch|activate:[1-9][0-9]{0,3}:[A-Za-z -]{1,50}|document:[1-9][0-9]{0,3}:(?:SAVE|native-(?:dish|page)\.png)|accessibility:[1-9][0-9]{0,3}:(?:nav|export-dialog))$/.test(
+    !/^(pinch|activate:[1-9][0-9]{0,3}:[A-Za-z -]{1,50}|document:[1-9][0-9]{0,3}:(?:SAVE|native-(?:dish|page)\.png)|accessibility:[1-9][0-9]{0,3}:(?:nav|export-dialog|reminder-opt-in|reminder-save))$/.test(
       value,
     )
   )
@@ -394,10 +435,21 @@ async function extras(name: string) {
   await page.getByLabel("Extra item", { exact: true }).fill(name);
   await activate("Add extra");
 }
-async function reopenShopping(phase: string, first: string, second: string) {
-  adb("shell", "am", "force-stop", app);
+async function expectPausedIdentity() {
+  await expect(
+    page.getByRole("heading", { name: "This MyChef app is paused.", exact: true }),
+  ).toBeVisible();
+  await expect(button("Shopping list")).toBeHidden();
+}
+
+async function restartApp() {
+  await settleProbe(true);
   await device?.close().catch(() => undefined);
   await connect();
+}
+
+async function reopenShopping(phase: string, first: string, second: string) {
+  await restartApp();
   stage = phase;
   await button("Shopping list").click();
   await expect(page.locator(".shopping-heading")).toBeVisible();
@@ -511,7 +563,7 @@ async function coreJourneys() {
     await page.getByLabel("Number of meals", { exact: true }).fill("2");
     await activate("Review menu");
     try {
-      await expect(button("Plan my week")).toBeVisible();
+      await expect(button("Allow for this plan")).toBeVisible();
     } catch (error) {
       if (await page.getByText(interruptedConnection, { exact: true }).count())
         throw new Error("Planner review stopped on a connection interruption.");
@@ -521,7 +573,7 @@ async function coreJourneys() {
         );
       throw error;
     }
-    await activate("Plan my week");
+    await activate("Allow for this plan");
     const recipe = page
       .getByRole("button", { name: /^Open Lemon garden pasta$/ })
       .first();
@@ -548,7 +600,9 @@ async function coreJourneys() {
     ).toBeVisible();
   });
   await check(
-    "two shopping weeks survive offline process relaunch",
+    identity.lane === "app"
+      ? "new identity pauses offline and reloads both shopping weeks on reconnect"
+      : "two shopping weeks survive offline process relaunch",
     async () => {
       await button("Shopping list").click();
       await expect(page.getByText("Saved", { exact: true })).toBeVisible();
@@ -568,6 +622,44 @@ async function coreJourneys() {
       await expect.poll(shoppingWeek).toBe(first);
       await expect.poll(shoppingWeekInUrl).toBe(firstWeek);
       await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+      if (identity.lane === "app") {
+        const marker = join(state, "native-network-offline");
+        const coffee = "Native saved coffee";
+        const tea = "Native saved tea";
+        await extras(coffee);
+        await expect(page.getByText(coffee, { exact: true })).toBeVisible();
+        await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+        await button("Next shopping week").click();
+        await expect.poll(shoppingWeekInUrl).toBe(secondWeek);
+        await extras(tea);
+        await expect(page.getByText(tea, { exact: true })).toBeVisible();
+        await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+        await writeFile(marker, "offline");
+        try {
+          adb("shell", "svc", "wifi", "disable");
+          adb("shell", "svc", "data", "disable");
+          await restartApp();
+          stage = "new identity cold launch without authorization";
+          await expectPausedIdentity();
+        } finally {
+          await unlink(marker);
+          adb("shell", "svc", "wifi", "enable");
+          adb("shell", "svc", "data", "enable");
+        }
+        stage = "new identity restores signed-in shopping after reconnect";
+        adb("shell", "input", "keyevent", "3");
+        adb("shell", "am", "start", "-W", "-n", app + "/com.gkldevelopment.mychef.preview.MainActivity");
+        await button("Shopping list").click();
+        const restored = await shoppingWeek();
+        expect([first, second]).toContain(restored);
+        if (restored === second) await button("Previous shopping week").click();
+        await expect.poll(shoppingWeekInUrl).toBe(firstWeek);
+        await expect(page.getByText(coffee, { exact: true })).toBeVisible();
+        await button("Next shopping week").click();
+        await expect.poll(shoppingWeekInUrl).toBe(secondWeek);
+        await expect(page.getByText(tea, { exact: true })).toBeVisible();
+        return;
+      }
       adb("shell", "svc", "wifi", "disable");
       adb("shell", "svc", "data", "disable");
       await writeFile(join(state, "native-network-offline"), "offline");
@@ -600,7 +692,7 @@ async function coreJourneys() {
       adb("shell", "svc", "wifi", "enable");
       adb("shell", "svc", "data", "enable");
       adb("shell", "input", "keyevent", "3");
-      adb("shell", "am", "start", "-n", app + "/.MainActivity");
+      adb("shell", "am", "start", "-n", app + "/com.gkldevelopment.mychef.preview.MainActivity");
       await expect(
         page.getByRole("heading", { name: "Your profile.", exact: true }),
       ).toBeVisible();
@@ -726,14 +818,21 @@ async function coreJourneys() {
 }
 
 async function mediaJourneys() {
+  stage = "media sign-in";
   await login();
+  stage = "open Profile for media";
   await profile();
   await check("OS photo picker cancellation retains the draft", async () => {
     await openLibrary();
     await button("Create a recipe").click();
-    await fillPersonalDraft(page);
+    await fillPersonalDraft(page, (step) => {
+      stage = "prepare media recipe draft - " + step;
+    });
+    stage = "open dish photo picker before cancellation";
     await choosePhoto("Choose recipe photo");
+    stage = "dismiss the focused Android dish photo picker";
     await picker("CANCEL");
+    stage = "verify dish photo cancellation kept the draft";
     await expect(
       page.getByLabel("Choose recipe photo", { exact: true }),
     ).toHaveValue("Choose photos");
@@ -834,7 +933,7 @@ async function mediaJourneys() {
           .locator(".personal-version")
           .first(),
       ).toBeVisible();
-      await activate("Plan my week");
+      await activate("Allow for this plan");
       await expect(button("Open Carrot soup")).toBeVisible({ timeout: 60_000 });
       await button("Shopping list").click();
       await expect.poll(shoppingWeekInUrl).toBe(importedWeek);
@@ -852,32 +951,36 @@ async function mediaJourneys() {
       try {
         adb("shell", "svc", "wifi", "disable");
         adb("shell", "svc", "data", "disable");
-        await expect(
-          page.getByText(
-            "Offline · Keep this tab open until your changes are saved.",
-            { exact: true },
-          ),
-        ).toBeVisible();
-        await extras(extra);
-        await expect(page.getByText(extra, { exact: true })).toBeVisible();
-        await expect(
-          page.locator(".shopping-progress [role=status]"),
-        ).toHaveText("Pending sync · 1 change");
-        adb("shell", "am", "force-stop", app);
-        await device?.close().catch(() => undefined);
-        await connect();
-        stage = "imported shopping after offline relaunch";
-        await expect(
-          page.getByText(
-            "Connect to load your shopping list for the first time.",
-            {
-              exact: true,
-            },
-          ),
-        ).toBeVisible();
-        await expect(button("Shopping list")).toHaveCount(0);
-        await expect(stock()).toHaveCount(0);
-        await expect(page.getByText(extra, { exact: true })).toHaveCount(0);
+        if (identity.lane === "app") {
+          await restartApp();
+          stage = "imported shopping remains paused offline";
+          await expectPausedIdentity();
+        } else {
+          await expect(
+            page.getByText(
+              "Offline · Keep this tab open until your changes are saved.",
+              { exact: true },
+            ),
+          ).toBeVisible();
+          await extras(extra);
+          await expect(page.getByText(extra, { exact: true })).toBeVisible();
+          await expect(
+            page.locator(".shopping-progress [role=status]"),
+          ).toHaveText("Pending sync · 1 change");
+          await restartApp();
+          stage = "imported shopping after offline relaunch";
+          await expect(
+            page.getByText(
+              "Connect to load your shopping list for the first time.",
+              {
+                exact: true,
+              },
+            ),
+          ).toBeVisible();
+          await expect(button("Shopping list")).toHaveCount(0);
+          await expect(stock()).toHaveCount(0);
+          await expect(page.getByText(extra, { exact: true })).toHaveCount(0);
+        }
       } finally {
         await unlink(marker);
         adb("shell", "svc", "wifi", "enable");
@@ -885,7 +988,7 @@ async function mediaJourneys() {
       }
       stage = "imported shopping reloads only after reconnect";
       adb("shell", "input", "keyevent", "3");
-      adb("shell", "am", "start", "-n", app + "/.MainActivity");
+      adb("shell", "am", "start", "-n", app + "/com.gkldevelopment.mychef.preview.MainActivity");
       await button("Shopping list").click();
       await expect(page.locator(".shopping-heading")).toBeVisible();
       for (let step = 0; step < 3; step++) {
@@ -1057,11 +1160,43 @@ async function accountJourneys() {
     await dialog
       .getByLabel("Type DELETE to confirm", { exact: true })
       .fill("DELETE");
-    await activate("Permanently delete account");
-    await expect(
-      page.getByRole("heading", { name: "Welcome back.", exact: true }),
-    ).toBeVisible();
-    await expect(button("Profile")).toHaveCount(0);
+    const beforeDeletion = await page.evaluate(() => performance.timeOrigin);
+    // Arm the navigation event before tapping, including a replacement
+    // that happens to keep the current URL.
+    const [replacement] = await Promise.all([
+      page.waitForEvent("framenavigated", (frame) => {
+        if (frame !== page.mainFrame()) return false;
+        const url = new URL(frame.url());
+        return url.pathname === "/app/" && !url.search && !url.hash;
+      }),
+      activate("Permanently delete account"),
+    ]);
+    await replacement.waitForLoadState("domcontentloaded");
+    await expect.poll(() =>
+      page.evaluate((original) => {
+        const controls = Array.from(document.querySelectorAll("button"));
+        const label = (control: HTMLButtonElement) =>
+          control.getAttribute("aria-label") ?? control.textContent?.trim();
+        const visible = (element: HTMLElement) =>
+          getComputedStyle(element).visibility === "visible" &&
+          Array.from(element.getClientRects()).some((box) => box.width > 0 && box.height > 0);
+        const signedOutHeading = Array.from(document.querySelectorAll("h2")).some(
+          (heading) => heading.textContent?.trim() === "Welcome back." && visible(heading),
+        );
+        return {
+          loadedReplacement: performance.timeOrigin !== original &&
+            location.pathname === "/app/" && !location.search && !location.hash,
+          signedOutHeading,
+          canSignIn: controls.some((control) =>
+            label(control) === "Sign in to MyChef" && !control.disabled && visible(control),
+          ),
+          hasProfile: controls.some((control) => label(control) === "Profile"),
+        };
+      }, beforeDeletion),
+      { message: "Deleted account must leave the replaced app signed out" },
+    ).toEqual({
+      loadedReplacement: true, signedOutHeading: true, canSignIn: true, hasProfile: false,
+    });
   });
   await check("actual two-pointer pinch gesture", async () => {
     const before = await page.evaluate(() => visualViewport?.scale ?? 1);
@@ -1074,6 +1209,69 @@ async function accountJourneys() {
   });
 }
 
+async function openReminderSettings() {
+  await login();
+  await profile();
+  const group = page.locator(".planning-reminders");
+  await group.locator("summary").click();
+  return group;
+}
+
+async function reminderJourney() {
+  const group = await openReminderSettings();
+  await check("native reminders start disabled and require explicit consent", async () => {
+    await expect(group.getByText(/Monday at 17:00/)).toBeVisible();
+    await expect(group.getByRole("button", { name: "Turn on for this device" })).toBeDisabled();
+    await group.getByLabel("Time zone").fill("Europe/Brussels");
+    await group.getByLabel("Monday reminder").check();
+    await button("Save reminder preferences").click();
+    await expect(group.getByRole("status")).toHaveText("Reminder preferences saved.");
+    await expect(button("Turn on for this device")).toBeEnabled();
+  });
+  await check("installed app registers only after notification permission and removes on opt out", async () => {
+    await button("Turn on for this device").click();
+    const denyButton = /resource-id="com\.(?:google\.)?android\.permissioncontroller:id\/permission_deny_button"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/;
+    let denied = false;
+    await expect.poll(() => {
+      if (denied) return true;
+      adb("shell", "uiautomator", "dump", "/data/local/tmp/mychef-reminder-dialog.xml");
+      const match = adb("shell", "cat", "/data/local/tmp/mychef-reminder-dialog.xml").match(denyButton);
+      if (!match) return false;
+      const [, x1, y1, x2, y2] = match.map(Number);
+      adb("shell", "input", "tap", String(Math.floor((x1 + x2) / 2)), String(Math.floor((y1 + y2) / 2)));
+      denied = true;
+      return true;
+    }).toBe(true);
+    await expect(button("Open notification settings")).toBeVisible();
+    adb("shell", "pm", "grant", app, "android.permission.POST_NOTIFICATIONS");
+    await button("Turn on for this device").click();
+    await expect(group.getByText("Reminders are on for this device.")).toBeVisible();
+    await button("Turn off on this device").click();
+    await expect(button("Turn on for this device")).toBeEnabled();
+    await expect(group.getByText("Reminders are on for this device.")).toHaveCount(0);
+  });
+}
+
+async function reminderTextJourney() {
+  const group = await openReminderSettings();
+  await check("Android system large text and reminder accessibility nodes", async () => {
+    const optIn = group.getByRole("checkbox", { name: "Monday reminder", exact: true });
+    await optIn.check();
+    await expect(optIn).toBeChecked();
+    await optIn.scrollIntoViewIfNeeded();
+    await probeAction("accessibility", "reminder-opt-in");
+    const save = button("Save reminder preferences");
+    await save.scrollIntoViewIfNeeded();
+    await probeAction("accessibility", "reminder-save");
+    expect(await group.evaluate((element) => {
+      const canvas = document.documentElement;
+      const bounds = element.getBoundingClientRect();
+      return canvas.scrollWidth <= window.innerWidth + 1 && bounds.left >= 0 &&
+        bounds.right <= window.innerWidth + 1 && element.scrollWidth <= element.clientWidth + 1;
+    })).toBe(true);
+  });
+}
+
 try {
   await connect();
   await {
@@ -1081,7 +1279,13 @@ try {
     media: mediaJourneys,
     pages: pageImportJourney,
     account: accountJourneys,
+    reminders: reminderJourney,
+    "reminder-text": reminderTextJourney,
   }[group]();
+  // The next group clears and relaunches the same package. Keep its process
+  // separate from the previous instrumentation shutdown.
+  stage = "retire disposable instrumentation";
+  await settleProbe();
   await writeFile(
     join(state, `native-android-journeys-${group}.json`),
     JSON.stringify(
@@ -1097,8 +1301,6 @@ try {
   for (const browserError of browserErrors) console.error(browserError);
   throw new Error(safeJourneyError(error, stage, privateValues));
 } finally {
-  try {
-    adb("shell", "run-as", app, "touch", "cache/native-check-finish");
-  } catch {}
+  await settleProbe().catch(() => undefined);
   await device?.close().catch(() => undefined);
 }

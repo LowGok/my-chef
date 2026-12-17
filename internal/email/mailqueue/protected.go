@@ -24,6 +24,12 @@ const SignUpProofTemplate = "signup-proof/v1"
 const EmailVerificationTemplate = "email-verification/v1"
 const EmailChangeCurrentTemplate = "email-change-current/v1"
 const EmailChangeProposedTemplate = "email-change-proposed/v1"
+const NewsletterENTemplate = "newsletter-confirmation-en/v1"
+const NewsletterFRTemplate = "newsletter-confirmation-fr/v1"
+const NewsletterNLTemplate = "newsletter-confirmation-nl/v1"
+const NewsletterWithdrawalENTemplate = "newsletter-withdrawal-en/v1"
+const NewsletterWithdrawalFRTemplate = "newsletter-withdrawal-fr/v1"
+const NewsletterWithdrawalNLTemplate = "newsletter-withdrawal-nl/v1"
 
 var ErrProofUnavailable = errors.New("protected email proof unavailable")
 var ErrProofExpired = errors.New("email proof expired")
@@ -136,6 +142,10 @@ func proofLinkFields(name string) []string {
 		return []string{"link"}
 	case EmailChangeCurrentTemplate:
 		return []string{"approve", "cancel"}
+	case NewsletterENTemplate, NewsletterFRTemplate, NewsletterNLTemplate:
+		return []string{"confirm", "unsubscribe"}
+	case NewsletterWithdrawalENTemplate, NewsletterWithdrawalFRTemplate, NewsletterWithdrawalNLTemplate:
+		return []string{"unsubscribe"}
 	default:
 		return nil
 	}
@@ -183,13 +193,18 @@ func linkBinding(row Record, field string, expiry int64) string {
 		Key, Recipient, Template, Field string
 		Expires                         int64
 	}{row.Key, row.Recipient, row.Template, field, expiry})
+	if row.PublicBrowserRevision != nil {
+		return string(value) + ":public-browser:" + strconv.FormatInt(*row.PublicBrowserRevision, 10)
+	}
 	return string(value)
 }
 
 // EnqueueProtected keeps the first ciphertext for a logical message, including
 // when the caller retries a transaction after a key rotation.
 func EnqueueProtected(ctx context.Context, s *store.Store, tx *gorm.DB, at, expires time.Time, keys *ProofKeys, req Request) (int64, error) {
-	if !validRequest(req) || !validProofFields(req.Template, req.Fields, 0) {
+	if !validRequest(req) || !validProofFields(req.Template, req.Fields, 0) ||
+		req.PublicBrowserRevision != nil && (*req.PublicBrowserRevision <= 0 ||
+			req.Template != SignUpProofTemplate && req.Template != RecoveryProofTemplate) {
 		return 0, ErrProofUnavailable
 	}
 	raw, _ := json.Marshal(req.Fields)
@@ -199,13 +214,15 @@ func EnqueueProtected(ctx context.Context, s *store.Store, tx *gorm.DB, at, expi
 		value.ExpiresNS = expires.UnixNano()
 	}
 	row := Record{Key: req.Key, Recipient: req.Recipient, Template: req.Template, State: "queued",
-		NextAt: at.Unix(), CreatedAt: at.Unix(), UpdatedAt: at.Unix()}
+		NextAt: at.Unix(), CreatedAt: at.Unix(), UpdatedAt: at.Unix(), PublicBrowserRevision: req.PublicBrowserRevision}
 	save := func(db *gorm.DB) error {
 		var old Record
 		err := db.Where("key = ?", req.Key).Take(&old).Error
 		if err == nil {
 			var saved protectedData
 			if old.Template != row.Template || old.Recipient != row.Recipient ||
+				(old.PublicBrowserRevision == nil) != (row.PublicBrowserRevision == nil) ||
+				old.PublicBrowserRevision != nil && *old.PublicBrowserRevision != *row.PublicBrowserRevision ||
 				json.Unmarshal([]byte(old.Data), &saved) != nil || saved.Digest != value.Digest || saved.Expires != value.Expires || saved.ExpiresNS != value.ExpiresNS {
 				return ErrKeyConflict
 			}

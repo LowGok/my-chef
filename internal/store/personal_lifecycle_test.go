@@ -346,7 +346,8 @@ func TestPersonalRestoreUpgradesPriorSnapshotBeforeReconcilingPrivateAssets(t *t
 	if err := s.DB.First(&user, 1).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DB.Create(&Session{Hash: "prior-snapshot-session", UserID: Ptr(int64(1)), ExpiresUnix: now.Add(time.Hour).Unix()}).Error; err != nil {
+	if _, err := s.SQL.ExecContext(ctx, "INSERT INTO sessions(hash,user_id,expires_unix) VALUES(?,?,?)",
+		"prior-snapshot-session", 1, now.Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)
 	}
 	// This is an untouched schema-14 snapshot, as produced by the previous binary.
@@ -369,7 +370,9 @@ func TestPersonalRestoreUpgradesPriorSnapshotBeforeReconcilingPrivateAssets(t *t
 	if err := s.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	j, err := s.OpenLifecycleJournal(ctx, journalPath)
+	// Upgrade the current authoritative journal explicitly; the SQL backup
+	// above remains the untouched historical schema-14 snapshot.
+	j, err := s.InitializeLifecycleJournal(ctx, journalPath)
 	if err != nil {
 		t.Fatal(err)
 	}

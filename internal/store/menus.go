@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LowGok/my-chef/internal/analytics"
 	"github.com/LowGok/my-chef/internal/domain"
 	"gorm.io/gorm"
 )
@@ -63,6 +64,17 @@ func (g Generation) Operation() domain.Operation {
 }
 
 func (s *Store) SaveMenu(ctx context.Context, userID, operationID int64, input domain.MenuInput, recipes []domain.RecipeContent, readers ...PersonalEntitlementReader) (domain.Menu, error) {
+	return s.saveMenu(ctx, userID, operationID, input, recipes, nil, readers...)
+}
+
+func (s *Store) SavePermittedMenu(ctx context.Context, userID, operationID int64, input domain.MenuInput, recipes []domain.RecipeContent, final func(*gorm.DB) error, readers ...PersonalEntitlementReader) (domain.Menu, error) {
+	if final == nil {
+		return domain.Menu{}, ErrPlannerPermission
+	}
+	return s.saveMenu(ctx, userID, operationID, input, recipes, final, readers...)
+}
+
+func (s *Store) saveMenu(ctx context.Context, userID, operationID int64, input domain.MenuInput, recipes []domain.RecipeContent, final func(*gorm.DB) error, readers ...PersonalEntitlementReader) (domain.Menu, error) {
 	if err := input.Validate(); err != nil {
 		return domain.Menu{}, err
 	}
@@ -70,6 +82,9 @@ func (s *Store) SaveMenu(ctx context.Context, userID, operationID int64, input d
 		if err := r.Validate(input, domain.EmptyPreferences()); err != nil {
 			return domain.Menu{}, err
 		}
+	}
+	if s.Analytics != nil {
+		ctx = s.Analytics.GenerationContext(ctx, operationID, userID)
 	}
 	menu := MenuRecord{UserID: userID, CreatedUnix: time.Now().UTC().Unix()}
 	saved := []domain.Recipe{}
@@ -163,6 +178,12 @@ func (s *Store) SaveMenu(ctx context.Context, userID, operationID int64, input d
 		if result.RowsAffected != 1 {
 			return errors.New("generation changed while saving")
 		}
+		if err := analytics.CaptureEvent(ctx, tx, userID, "meal_plan_saved", analytics.OperationReceipt("generation", operationID)); err != nil {
+			return err
+		}
+		if final != nil {
+			return final(tx)
+		}
 		return nil
 	})
 	if err != nil {
@@ -228,7 +249,19 @@ func (s *Store) GetRecipe(ctx context.Context, userID, id int64) (domain.Recipe,
 }
 func (s *Store) History(ctx context.Context, userID int64, from, to string, limit, offset int) (domain.RecipePage, error) {
 	var rows []Meal
-	err := s.DB.WithContext(ctx).Where("creator_id = ? AND creationdate >= ? AND creationdate < ?", userID, from, to).Order("creationdate ASC, meal_id ASC").Limit(limit+1).Offset(offset).Preload("Ingredients", func(db *gorm.DB) *gorm.DB { return db.Order("pk_ingredients") }).Find(&rows).Error
+	db := s.DB.WithContext(ctx)
+	read := func(tx *gorm.DB) error {
+		if err := publicReviewerAuthority(tx, userID); err != nil {
+			return err
+		}
+		return tx.Where("creator_id = ? AND creationdate >= ? AND creationdate < ?", userID, from, to).Order("creationdate ASC, meal_id ASC").Limit(limit+1).Offset(offset).Preload("Ingredients", func(db *gorm.DB) *gorm.DB { return db.Order("pk_ingredients") }).Find(&rows).Error
+	}
+	var err error
+	if _, scoped := ctx.Value(publicReviewerKey{}).(publicReviewerIdentity); scoped {
+		err = db.Transaction(read)
+	} else {
+		err = read(db)
+	}
 	out := domain.RecipePage{Recipes: []domain.Recipe{}}
 	if len(rows) > limit {
 		rows = rows[:limit]

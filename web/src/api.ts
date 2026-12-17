@@ -1,4 +1,9 @@
 import {
+  analyticsRevision,
+  clearAnalyticsRevision,
+  rememberAnalyticsRevision,
+} from "./analytics-state";
+import {
   cachedOwner,
   clearPrivateShoppingCache,
   localShoppingSignOut,
@@ -13,6 +18,7 @@ import type { components, DeleteAccountData } from "./api.generated";
 import {
   platformRequest,
   forgetPlatformSession,
+  completeExplicitPlatformLogout,
   isNativeTransport,
   PlatformStorageError,
 } from "./platform";
@@ -22,10 +28,15 @@ import {
   NativeMediaError,
 } from "./platform-media";
 
+export type AnalyticsPreference = components["schemas"]["AnalyticsPreference"];
 export type Profile = components["schemas"]["Profile"];
 export type Session = components["schemas"]["Session"];
 export type Recipe = components["schemas"]["Recipe"];
 export type MenuInput = components["schemas"]["MenuInput"];
+export type PlannerIntent = components["schemas"]["PlannerIntent"];
+export type PlannerAllow = components["schemas"]["PlannerAllow"];
+export type PlannerNotice = components["schemas"]["PlannerNotice"];
+export type PlannerRequestStatus = components["schemas"]["PlannerRequestStatus"];
 export type Operation = components["schemas"]["Generation"];
 export type Menu = components["schemas"]["Menu"];
 export type RecipePage = components["schemas"]["RecipePage"];
@@ -160,6 +171,11 @@ export const isStale = (error: unknown): boolean =>
 export function forgetSession(): void {
   clearPlatformMedia();
   forgetPlatformSession();
+  clearSessionAuthority();
+}
+
+export function clearSessionAuthority(): void {
+  clearAnalyticsRevision();
   clearPrivateShoppingCache();
   clearOtherFeedbackPointers(null);
   feedbackDraft = null;
@@ -206,6 +222,7 @@ export function acceptSession(value: Session, rotated = false): void {
     restricted !== verificationRequired
   ) {
     epoch++;
+    clearAnalyticsRevision();
     clearPlatformMedia();
     feedbackDraft = null;
   }
@@ -266,6 +283,7 @@ const publicProofPaths = [
   "/email/change/inspect",
   "/email/change/decision",
 ];
+const publicInfoPaths = ["/analytics/notice"];
 const verifyPath = "/email/verification/confirm";
 const sessionPaths = ["/session", "/logout", "/login", "/register"];
 
@@ -274,7 +292,10 @@ export async function api<T>(
   options: RequestInit = {},
   responseKind: "json" | "download" = "json",
 ): Promise<T> {
-  if (signedOut() && ![...sessionPaths, ...publicProofPaths].includes(path))
+  if (
+    signedOut() &&
+    ![...sessionPaths, ...publicProofPaths, ...publicInfoPaths].includes(path)
+  )
     throw new APIError("Please sign in.", "unauthenticated", 401);
   if (
     logoutPending() &&
@@ -292,6 +313,13 @@ export async function api<T>(
     headers.set("Content-Type", "application/json");
   if (options.method && options.method !== "GET")
     headers.set("X-CSRF-Token", csrf);
+  if (
+    options.method &&
+    !["GET", "HEAD"].includes(options.method) &&
+    !headers.has("X-MyChef-Analytics-Revision") &&
+    analyticsRevision() !== null
+  )
+    headers.set("X-MyChef-Analytics-Revision", String(analyticsRevision()));
   let response: Response;
   try {
     response = await platformRequest(`/api/v1${path}`, {
@@ -302,6 +330,7 @@ export async function api<T>(
     });
   } catch (error) {
     if (started !== epoch) throw new APIError("", "stale_session", 409);
+    if (error instanceof APIError) throw error;
     if (
       error instanceof PlatformStorageError ||
       error instanceof ShoppingStorageError ||
@@ -332,6 +361,7 @@ export async function api<T>(
   const authEndpoint = [
     ...sessionPaths,
     ...publicProofPaths,
+    ...publicInfoPaths,
     verifyPath,
   ].includes(path);
   const responseOwner = response.headers.get("X-MyChef-User");
@@ -377,6 +407,7 @@ export async function api<T>(
 async function readSessionInLock(): Promise<Session> {
   const value = await api<Session>("/session");
   acceptSession(value);
+  await refreshAnalyticsPreference().catch(() => undefined);
   return value;
 }
 
@@ -400,14 +431,16 @@ async function finishLogoutInLock(): Promise<void> {
     intent;
     intent = pendingLogoutIntent()
   ) {
-    const value = await readSessionInLock();
-    // A newer shared intent supersedes the old one.
-    if (pendingLogoutIntent() !== intent) continue;
-    if (value.user || value.verificationRequired) {
-      try {
-        await api<void>("/logout", { method: "POST", body: "{}" });
-      } catch (err) {
-        if (!(err instanceof APIError) || err.status !== 401) throw err;
+    if (!await completeExplicitPlatformLogout()) {
+      const value = await readSessionInLock();
+      // A newer shared intent supersedes the old one.
+      if (pendingLogoutIntent() !== intent) continue;
+      if (value.user || value.verificationRequired) {
+        try {
+          await api<void>("/logout", { method: "POST", body: "{}" });
+        } catch (err) {
+          if (!(err instanceof APIError) || err.status !== 401) throw err;
+        }
       }
     }
     forgetSession();
@@ -448,6 +481,7 @@ export function signIn(body: string): Promise<Session> {
       acceptSession(value, isNativeTransport());
       explicitShoppingSignIn(value.verificationRequired);
     }
+    await refreshAnalyticsPreference().catch(() => undefined);
     notifyBrowserSignIn();
     return value;
   });
@@ -762,3 +796,41 @@ export const importApi = {
       signal,
     }),
 };
+
+export async function refreshAnalyticsPreference(): Promise<
+  AnalyticsPreference | undefined
+> {
+  if (!identity || restricted) {
+    clearAnalyticsRevision();
+    return undefined;
+  }
+  const started = epoch;
+  try {
+    const p = await api<AnalyticsPreference>("/analytics/preferences");
+    if (started === epoch) {
+      if (p.enabled) rememberAnalyticsRevision(p.revision);
+      else clearAnalyticsRevision();
+    }
+    return p;
+  } catch (e) {
+    if (started === epoch) clearAnalyticsRevision();
+    throw e;
+  }
+}
+export async function saveAnalyticsPreference(
+  enabled: boolean,
+  current: AnalyticsPreference,
+): Promise<AnalyticsPreference> {
+  if (!enabled) clearAnalyticsRevision();
+  const p = await api<AnalyticsPreference>("/analytics/preferences", {
+    method: "PUT",
+    body: JSON.stringify({
+      enabled,
+      noticeVersion: current.noticeVersion,
+      expectedRevision: current.revision,
+    }),
+  });
+  if (p.enabled) rememberAnalyticsRevision(p.revision);
+  else clearAnalyticsRevision();
+  return p;
+}

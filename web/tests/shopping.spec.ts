@@ -54,7 +54,11 @@ test("saved meals become a persistent, accessible shopping list", async ({
   page.on("pageerror", (err) => errors.push(err.message));
   let generations = 0;
   page.on("request", (r) => {
-    if (r.url().includes("/generations") && r.method() === "POST")
+    if (
+      (r.url().includes("/generations") ||
+        /\/planner-permissions\/.+\/allow$/.test(new URL(r.url()).pathname)) &&
+      r.method() === "POST"
+    )
       generations++;
   });
   await page

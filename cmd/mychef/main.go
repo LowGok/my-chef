@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -13,13 +14,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/LowGok/my-chef/internal/analytics"
 	"github.com/LowGok/my-chef/internal/auth"
+	"github.com/LowGok/my-chef/internal/billing"
 	"github.com/LowGok/my-chef/internal/config"
 	"github.com/LowGok/my-chef/internal/email"
 	"github.com/LowGok/my-chef/internal/email/mailqueue"
 	httpapi "github.com/LowGok/my-chef/internal/http"
 	"github.com/LowGok/my-chef/internal/imports"
 	"github.com/LowGok/my-chef/internal/menus"
+	"github.com/LowGok/my-chef/internal/newsletter"
 	"github.com/LowGok/my-chef/internal/providers"
 	"github.com/LowGok/my-chef/internal/store"
 	webui "github.com/LowGok/my-chef/web"
@@ -37,6 +41,8 @@ func main() {
 			return
 		case "account-cleanup":
 			os.Exit(runAccountCleanupStatus(os.Args[2:]))
+		case "newsletter":
+			os.Exit(runNewsletter(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 		case "import-photo-normalize":
 			os.Exit(runImportPhotoNormalize(os.Args[2:]))
 		case "photo-normalize":
@@ -79,9 +85,24 @@ func main() {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
 	}
+	publicReviewerIngress, err := config.LoadPublicReviewerIngress()
+	if err != nil {
+		logger.Error("invalid public reviewer ingress configuration")
+		os.Exit(1)
+	}
+	nativeAppIngress, err := nativeIdentityIngress(os.Getenv("MYCHEF_NATIVE_APP_INGRESS"))
+	if err != nil {
+		logger.Error("invalid native identity configuration")
+		os.Exit(1)
+	}
 	emailCfg, err := config.LoadEmail()
 	if err != nil {
 		logger.Error("invalid email configuration", "error", err)
+		os.Exit(1)
+	}
+	newsletterSettings, err := config.LoadNewsletter(cfg, emailCfg)
+	if err != nil {
+		logger.Error("invalid newsletter configuration")
 		os.Exit(1)
 	}
 	inboxSettings, err := config.LoadFixtureInbox(cfg, emailCfg, time.Now())
@@ -132,6 +153,10 @@ func main() {
 		logger.Error("database schema is not ready")
 		os.Exit(1)
 	}
+	if err = configureNativeIdentityFixture(context.Background(), s, cfg, os.Getenv("MYCHEF_E2E"), nativeAppIngress, os.Getenv("MYCHEF_NATIVE_IDENTITY_FIXTURE")); err != nil {
+		logger.Error("invalid native identity fixture configuration")
+		os.Exit(1)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	journal, err := s.OpenLifecycleJournal(ctx, cfg.LifecycleDatabase)
@@ -146,6 +171,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer unlockJournal()
+	if err := s.ClosePublicNativeIdentityOnStartup(ctx); err != nil {
+		logger.Error("public app admission could not be closed before startup")
+		os.Exit(1)
+	}
 	accountManager := auth.New(s)
 	accountManager.RecoveryRateKey = proofSettings.RateKey
 	deletion := store.AccountDeletionOptions{Cleanup: func(tx *gorm.DB, u store.User) error {
@@ -161,6 +190,11 @@ func main() {
 		logger.Error("account notice cleanup unavailable")
 		os.Exit(1)
 	}
+	closeAnalytics, analyticsErr := openAnalytics(ctx, s, os.Getenv("MYCHEF_ANALYTICS_CONFIG"))
+	if analyticsErr != nil {
+		logger.Error("analytics privacy unavailable; collection and reporting disabled", "code", "analytics_unavailable")
+	}
+	defer closeAnalytics()
 	var cleaner store.AccountAssetCleaner
 	var personalPhotos interface {
 		menus.PersonalPhotoUploader
@@ -191,7 +225,7 @@ func main() {
 			logger.Error("provider credentials are unavailable")
 			os.Exit(1)
 		}
-		remote, e := providers.NewRemote(credentials, providers.RemoteOptions{TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), Logger: logger, TraceRetention: cfg.TraceRetention})
+		remote, e := providers.NewRemote(credentials, providers.RemoteOptions{RequirePlannerDispatch: true, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), Logger: logger, TraceRetention: cfg.TraceRetention})
 		if e != nil {
 			logger.Error("provider configuration is incomplete")
 			os.Exit(1)
@@ -257,21 +291,29 @@ func main() {
 		defer recipeImports.Close()
 	}
 	personalRecipes := menus.NewPersonalRecipes(s, journal, personalReader, providers.NewPersonalPhotoNormalizer(executable), personalPhotos)
-	service, err := menus.New(s, generator, images, menus.Options{Logger: logger, Model: model, Lifecycle: journal, AssetProvider: assetBinding, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), PersonalEntitlements: personalReader})
+	service, err := menus.New(s, generator, images, menus.Options{RequirePlannerPermission: cfg.Provider != "fixture", Logger: logger, Model: model, Lifecycle: journal, AssetProvider: assetBinding, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), PersonalEntitlements: personalReader})
 	if err != nil {
 		logger.Error("generation service unavailable")
 		os.Exit(1)
 	}
 	defer service.Close()
 	signUp := &auth.SignUp{Store: s, Keys: proofKeys, RateKey: proofSettings.RateKey, Origin: cfg.Origin,
-		AllowLoopbackLink: inboxSettings != nil && inboxSettings.AllowLoopbackLinks}
+		AllowLoopbackLink: inboxSettings != nil && inboxSettings.AllowLoopbackLinks, Lifecycle: journal}
 	recoveryWork := &store.RecoveryWork{}
 	recovery := &auth.Recovery{SignUp: signUp, Work: recoveryWork}
 	if err := recovery.Sweep(ctx); err != nil {
 		logger.Error("password recovery startup cleanup failed")
 		os.Exit(1)
 	}
-	mailService := email.NewWithFixtureInbox(email.Queue{Store: s, ProofKeys: proofKeys, RecoveryWork: recoveryWork}, emailCfg, fixtureInbox)
+	mailService := email.NewWithFixtureInbox(email.Queue{Store: s, ProofKeys: proofKeys, RecoveryWork: recoveryWork, Lifecycle: journal}, emailCfg, fixtureInbox)
+	var newsletterService *newsletter.Service
+	if newsletterSettings.Mode != "disabled" {
+		newsletterService = &newsletter.Service{Store: s, Keys: proofKeys, RateKey: proofSettings.RateKey, Origin: newsletterSettings.Origin, ConsentVersion: newsletterSettings.ConsentVersion, Lifecycle: journal}
+	}
+	signUp.Newsletter = newsletterService
+	if signUp.Newsletter == nil {
+		signUp.Newsletter = &newsletter.Service{Store: s, Keys: proofKeys, RateKey: proofSettings.RateKey, Origin: "https://mychef.dev", ConsentVersion: "newsletter-v1", Lifecycle: journal}
+	}
 	emailCtx, cancelEmail := context.WithCancel(ctx)
 	emailDone := make(chan struct{})
 	go func() {
@@ -308,6 +350,15 @@ func main() {
 		startRecovery("password recovery worker stopped", recovery.Run)
 	}
 	startRecovery("password recovery cleanup stopped", recovery.RunSweep)
+	if s.Analytics != nil {
+		recoveryWorkers.Go(func() {
+			_ = s.Analytics.Run(emailCtx, func(h analytics.Health) {
+				if h.Code != "healthy" {
+					logger.Error("analytics worker unavailable", "code", h.Code, "queued", h.Queued, "oldestSeconds", h.OldestSeconds)
+				}
+			})
+		})
+	}
 	var lifecycleFailed atomic.Bool
 	startLifecycle := func(name string, run func(context.Context) error) {
 		recoveryWorkers.Go(func() {
@@ -332,27 +383,131 @@ func main() {
 			}
 		})
 	}
+	var newsletterFailed atomic.Bool
+	if newsletterService != nil && proofKeys != nil && len(proofSettings.RateKey) == 32 {
+		for _, run := range []func(context.Context) error{newsletterService.Run, func(ctx context.Context) error {
+			return newsletterService.RunSweep(ctx, journal, newsletterSettings.PendingDays, newsletterSettings.WithdrawnDays, deletion)
+		}} {
+			recoveryWorkers.Go(func() {
+				if err := run(emailCtx); err != nil && emailCtx.Err() == nil {
+					newsletterFailed.Store(true)
+					logger.Error("newsletter worker stopped")
+				}
+			})
+		}
+	}
 	defer func() {
 		cancelEmail()
 		<-emailDone
 		<-signUpDone
 		recoveryWorkers.Wait()
 	}()
+	reminders, pushSender, appleReminderVerifier, err := configurePush(s, personalReader, inboxSettings != nil)
+	if err != nil {
+		logger.Error("invalid private push configuration")
+		os.Exit(1)
+	}
+	if reminders != nil {
+		if appleReminderVerifier != nil {
+			backfillCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := reminders.BackfillAppleReminderCallbacks(backfillCtx)
+			cancel()
+			if err != nil {
+				logger.Warn("fresh Apple reminder enrollment unavailable")
+			}
+		}
+		if err := reminders.RecoverReminderDispatches(ctx); err != nil {
+			logger.Error("planning reminder recovery unavailable")
+			os.Exit(1)
+		}
+		recoveryWorkers.Go(func() { runPushWorker(emailCtx, reminders, pushSender, logger) })
+	}
+	publicSubscriberStores, subscriberErr := loadPublicSubscriberStores(os.Getenv("MYCHEF_PUBLIC_SUBSCRIBER_CONFIG_FILE"),
+		os.Getenv("MYCHEF_PUBLIC_SUBSCRIBER_CONFIG_SHA256"), publicReviewerIngress)
+	var publicSubscriberBilling *httpapi.PublicSubscriberBilling
+	appleCheckoutUnavailable := errors.Is(subscriberErr, errPublicAppleCheckoutConfig)
+	playCheckoutUnavailable := errors.Is(subscriberErr, errPublicPlayCheckoutConfig)
+	if appleCheckoutUnavailable {
+		logger.Error("public Apple checkout configuration is unavailable")
+	}
+	if playCheckoutUnavailable {
+		logger.Error("public Play checkout configuration is unavailable")
+	}
+	if appleCheckoutUnavailable || playCheckoutUnavailable {
+		subscriberErr = nil
+	}
+	if subscriberErr == nil {
+		publicSubscriberBilling, subscriberErr = startPublicSubscriberRuntime(ctx, s, journal, publicSubscriberStores)
+	}
+	if subscriberErr != nil {
+		logger.Error("public subscriber recovery is unavailable")
+	}
+	playWorker, playWorkerErr := publicSubscriberBilling.PreparePlayReconciliation(ctx, func(health billing.PlayWorkerHealth) {
+		if health.Degraded {
+			logger.Warn("public Play reconciliation degraded", "stage", health.Stage, "outstanding", health.Outstanding)
+		} else {
+			logger.Info("public Play reconciliation recovered", "stage", health.Stage)
+		}
+	})
+	if playWorkerErr != nil {
+		logger.Error("public Play reconciliation is unavailable")
+	}
 	api := httpapi.New(s, service, httpapi.Config{
+		NativeAppIngress:        nativeAppIngress,
+		PublicSubscriberBilling: publicSubscriberBilling,
+		Newsletter:              newsletterService, NewsletterSettings: newsletterSettings, NewsletterReady: func(ctx context.Context) bool {
+			return newsletterReady(newsletterSettings, !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil, mailService.Ready(ctx), proofKeys != nil && len(proofSettings.RateKey) == 32, newsletterFailed.Load())
+		},
+		NewsletterChecks: func(ctx context.Context) map[string]bool {
+			return newsletterChecks(newsletterSettings, !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil, mailService.Ready(ctx), proofKeys != nil && len(proofSettings.RateKey) == 32, newsletterFailed.Load())
+		},
 		Origin: cfg.Origin, Secure: cfg.Secure, Version: version,
 		Lifecycle: journal, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), AccountMail: !emailCfg.Disabled,
-		AccountReady: func(ctx context.Context) bool { return !lifecycleFailed.Load() && journal.CheckAvailable(ctx) == nil },
+		AccountReady: func(ctx context.Context) bool { return !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil },
 		EmailWebhook: mailService.Webhook(), EmailReady: func(ctx context.Context) bool {
-			return !lifecycleFailed.Load() && journal.CheckAvailable(ctx) == nil && !signUpFailed.Load() && !recoveryFailed.Load() && mailService.Ready(ctx)
+			return !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && !signUpFailed.Load() && !recoveryFailed.Load() && mailService.Ready(ctx)
 		},
 		FixtureInbox: mailService.FixtureInbox(), TrustedProxies: cfg.TrustedProxies, EmailRateKey: proofSettings.RateKey, SignUp: signUp,
 		Verification:    &auth.EmailVerification{SignUp: signUp},
 		EmailChange:     &auth.EmailChange{SignUp: signUp},
 		Recovery:        recovery,
 		FeedbackTo:      config.LoadFeedbackRecipient(),
-		PersonalFixture: personalFixture, PersonalEntitlements: personalReader,
-		PersonalRecipes: personalRecipes, PersonalPhotos: personalPhotos, RecipeImports: recipeImports,
+		PersonalFixture: personalFixture, PersonalEntitlements: personalReader, Reminders: reminders,
+		AppleReminderVerifier: appleReminderVerifier,
+		PersonalRecipes:       personalRecipes, PersonalPhotos: personalPhotos, RecipeImports: recipeImports,
 	}, logger)
+	closeNativeControl, err := startNativeIdentityControl(s, os.Getenv("MYCHEF_NATIVE_IDENTITY_CONTROL_SOCKET"), nativeAppIngress, logger)
+	if err != nil {
+		logger.Error("invalid native identity operator socket")
+		os.Exit(1)
+	}
+	defer closeNativeControl()
+	closePublicReviewer, err := startPublicReviewerIngress(ctx, api, publicReviewerIngress, logger)
+	if err != nil {
+		closeNativeControl()
+		logger.Error("public reviewer listener could not start")
+		os.Exit(1)
+	}
+	defer closePublicReviewer()
+	appleWorker, err := publicSubscriberBilling.PrepareAppleReconciliation(ctx, func(health billing.AppleWorkerHealth) {
+		if health.Degraded {
+			logger.Warn("public Apple reconciliation degraded", "stage", health.Stage, "outstanding", health.Outstanding)
+		} else {
+			logger.Info("public Apple reconciliation recovered", "stage", health.Stage)
+		}
+	})
+	if err != nil {
+		logger.Error("public Apple reconciliation is unavailable")
+	} else if appleWorker != nil {
+		recoveryWorkers.Go(func() { appleWorker.Run(emailCtx) })
+	}
+	if playWorker != nil {
+		recoveryWorkers.Go(func() { playWorker.Run(emailCtx) })
+	}
+	if checkout := publicSubscriberStores[billing.Play].PlayCheckout; publicSubscriberBilling != nil &&
+		checkout != nil && checkout.StatusCache != nil {
+		recoveryWorkers.Go(func() { checkout.StatusCache.Run(emailCtx) })
+	}
 	srv := &http.Server{Addr: cfg.Addr, Handler: api.Handler(webui.Handler()), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -364,6 +519,7 @@ func main() {
 	}()
 	logger.Info("mychef starting", "address", cfg.Addr, "version", version)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		closeNativeControl()
 		logger.Error("server stopped", "error", err)
 		os.Exit(1)
 	}

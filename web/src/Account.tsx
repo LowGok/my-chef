@@ -1,4 +1,19 @@
+import { AppPrivacyLink } from "./AppPrivacyLink";
 import {
+  nativeIdentityLane,
+  openNativeAppBrowserFallback,
+  openNativeSubscriptionManagement,
+  publicNativeAdmission,
+} from "./native-app-identity";
+import { NativeSubscriptionStatus } from "./NativeIdentityBoundary";
+import { nativeOfferReader, type NativeStoreOffer, type NativeStoreOffers } from "./platform";
+import {
+  SignupAnalytics,
+  AnalyticsPreferences,
+  type SignupAnalyticsChoice,
+} from "./AnalyticsPreferences";
+import {
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -26,6 +41,7 @@ import { AllergenPicker } from "./Choices";
 import { today } from "./dates";
 import { effortLevels } from "./effort";
 import { focusContentTop } from "./scroll";
+import { PlanningReminders } from "./PlanningReminders";
 import { PasswordChange } from "./PasswordChange";
 import { EmailChangeForm } from "./EmailVerification";
 
@@ -38,6 +54,11 @@ export function Welcome({
   onSession: (value: Session) => void;
   onForgotPassword: () => void;
 }) {
+  const publicNative = nativeIdentityLane() === "public-app";
+  const ordinaryPublic = publicNative && publicNativeAdmission().mode === "open";
+  const [analyticsChoice, setAnalyticsChoice] = useState<SignupAnalyticsChoice>(
+    { analyticsEnabled: false, analyticsNoticeVersion: "" },
+  );
   const [register, setRegister] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -51,6 +72,7 @@ export function Welcome({
     try {
       if (register) {
         await requestSignUp({
+          ...analyticsChoice,
           firstName: get("firstName"),
           lastName: get("lastName"),
           username: get("username"),
@@ -76,34 +98,37 @@ export function Welcome({
         <div className="auth-card">
           <Brand />
           <p className="auth-tagline">Saved recipes and shopping lists</p>
+          <AppPrivacyLink />
           <h2>{register ? "Let’s get started." : "Welcome back."}</h2>
-          <div className="auth-tabs">
-            <button
-              className={!register ? "active" : ""}
-              aria-pressed={!register}
-              disabled={busy}
-              onClick={() => {
-                setRegister(false);
-                setRequested(false);
-                setError("");
-              }}
-            >
-              Sign in
-            </button>
-            <button
-              className={register ? "active" : ""}
-              aria-label="Create an account"
-              aria-pressed={register}
-              disabled={busy}
-              onClick={() => {
-                setRegister(true);
-                setRequested(false);
-                setError("");
-              }}
-            >
-              Sign up
-            </button>
-          </div>
+          {!publicNative && (
+            <div className="auth-tabs">
+              <button
+                className={!register ? "active" : ""}
+                aria-pressed={!register}
+                disabled={busy}
+                onClick={() => {
+                  setRegister(false);
+                  setRequested(false);
+                  setError("");
+                }}
+              >
+                Sign in
+              </button>
+              <button
+                className={register ? "active" : ""}
+                aria-label="Create an account"
+                aria-pressed={register}
+                disabled={busy}
+                onClick={() => {
+                  setRegister(true);
+                  setRequested(false);
+                  setError("");
+                }}
+              >
+                Sign up
+              </button>
+            </div>
+          )}
           {error && <Alert>{error}</Alert>}
           {register && requested ? (
             <div role="status">
@@ -170,6 +195,7 @@ export function Welcome({
                   />
                 </Field>
               )}
+              {register && <SignupAnalytics onChoice={setAnalyticsChoice} />}
               <button
                 className="button primary full"
                 disabled={busy}
@@ -186,7 +212,14 @@ export function Welcome({
               </button>
             </form>
           )}
-          {!register && (
+          {ordinaryPublic && (
+            <button type="button" onClick={() => void openNativeAppBrowserFallback().catch(() => {
+              setError("Open mychef.dev/app/ in your browser to create an account or reset your password.");
+            })}>
+              Create an account or reset your password
+            </button>
+          )}
+          {!register && !publicNative && (
             <RecoveryLink
               href={recoveryRequestURL}
               onNavigate={onForgotPassword}
@@ -197,6 +230,89 @@ export function Welcome({
         </div>
       </section>
     </main>
+  );
+}
+
+function ProfilePremium({ owner }: { owner: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [plan, setPlan] = useState<{ value: NativeStoreOffers; epoch: number } | null>(null);
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [availabilityCheck, setAvailabilityCheck] = useState(0);
+  const purchaseInFlight = useRef(false);
+  const canReadPlans = nativeOfferReader() !== undefined;
+  useEffect(() => {
+    const read = nativeOfferReader();
+    if (!expanded || !read || purchaseInFlight.current) return;
+    const controller = new AbortController();
+    const epoch = sessionEpoch();
+    const current = () => !controller.signal.aborted && sessionEpoch() === epoch;
+    setPlan(null);
+    setNotice("Checking Premium plans…");
+    void read(owner, controller.signal).then((value) => {
+      if (!current()) return;
+      setPlan(value ? { value, epoch } : null);
+      setNotice(value ? "" : "New Premium plans are unavailable. You can still manage or restore a purchase.");
+    }).catch(() => {
+      if (current()) setNotice("Could not check Premium plans. Try checking availability again.");
+    });
+    return () => controller.abort();
+  }, [expanded, canReadPlans, owner, availabilityCheck]);
+
+  async function purchase(offer: NativeStoreOffer) {
+    if (!plan || plan.epoch !== sessionEpoch() || purchaseInFlight.current) return;
+    purchaseInFlight.current = true;
+    setBusy(true);
+    setPlan(null);
+    const store = plan.value.store === "apple" ? "the App Store" : "Google Play";
+    setNotice(`Opening ${store}…`);
+    try {
+      const result = await plan.value.purchase(offer).catch(() => "pending");
+      if (sessionEpoch() !== plan.epoch) return;
+      setNotice(result === "refused" ? `Could not open ${store}. Check availability before trying again.`
+        : `MyChef is checking the result. Check ${store} or restore your purchase before trying again.`);
+    } finally {
+      purchaseInFlight.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <details className="account-details" onToggle={(event) => {
+      const open = event.currentTarget.open;
+      if (!open) setPlan(null);
+      setExpanded(open);
+    }}>
+      <summary>Premium</summary>
+      {expanded && (
+        <>
+          {plan && !busy && (
+            <>
+              <p>Prices include tax. Plans renew through {plan.value.store === "apple" ? "the App Store" : "Google Play"} until you cancel.</p>
+              {plan.value.offers.map((offer) => {
+                const price = new Intl.NumberFormat(undefined, { style: "currency", currency: "EUR" }).format(offer.priceMicros / 1_000_000);
+                return (
+                  <button className="button" type="button" key={offer.interval} onClick={() => void purchase(offer)}>
+                    {offer.interval === "monthly" ? "Monthly" : "Annual"} · {price}
+                  </button>
+                );
+              })}
+            </>
+          )}
+          {canReadPlans && !plan && !busy && (
+            <button type="button" className="button" onClick={() => setAvailabilityCheck((value) => value + 1)}>
+              Check plan availability
+            </button>
+          )}
+          <button type="button" className="button" onClick={() => void openNativeSubscriptionManagement()
+            .catch(() => setNotice("Open subscriptions in your app store to manage your plan."))}>
+            Manage subscription
+          </button>
+          <NativeSubscriptionStatus />
+          {notice && <p role="status">{notice}</p>}
+        </>
+      )}
+    </details>
   );
 }
 
@@ -299,6 +415,9 @@ export function ProfileForm({
       </div>
       <section className="panel profile-panel" aria-label="Profile settings">
         {error && <Alert>{error}</Alert>}
+        {active && nativeIdentityLane() === "public-app" && publicNativeAdmission().mode === "open" && (
+          <ProfilePremium key={`${user.id}/${user.accountInstance ?? ""}`} owner={user.id} />
+        )}
         <details
           className="account-details"
           onToggle={(event) => setDetailsOpen(event.currentTarget.open)}
@@ -361,6 +480,11 @@ export function ProfileForm({
               })
             }
           />
+          <AnalyticsPreferences
+            active={active && detailsOpen}
+            scope={`${user.id}/${user.accountInstance ?? ""}`}
+          />
+          <AppPrivacyLink />
           <AccountLifecycle
             active={active && detailsOpen}
             onDeleted={onDeleted}
@@ -422,8 +546,7 @@ export function ProfileForm({
             </select>
           </Field>
           <p className="advisory">
-            Always review ingredients and product labels before cooking. AI
-            suggestions cannot guarantee allergy safety.
+            Review ingredients and product labels for allergens before cooking.
           </p>
           <button
             type="submit"
@@ -434,6 +557,9 @@ export function ProfileForm({
             {busy ? "Saving…" : "Save preferences"}
           </button>
         </details>
+        {(nativeIdentityLane() !== "public-app" || publicNativeAdmission().mode === "open") && (
+          <PlanningReminders key={user.accountInstance} />
+        )}
         {favorites}
         {personalRecipes}
       </section>
@@ -455,7 +581,6 @@ export function ProfileForm({
             About
           </summary>
           <p>MyChef organizes recipes and shopping lists.</p>
-          
         </details>
       </section>
       <div className="profile-actions">
