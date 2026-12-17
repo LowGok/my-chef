@@ -194,6 +194,9 @@ func TestPlannerPermissionLoopbackDispatch(t *testing.T) {
 
 func TestPlannerCorrectionPermissionPreservesFreeAllowance(t *testing.T) {
 	api, _, account, token := lifecycleHTTPFixture(t)
+	if err := api.Store.DB.Model(&account).Update("email_verified_at", time.Now().Unix()).Error; err != nil {
+		t.Fatal(err)
+	}
 	ctx := t.Context()
 	policy := &store.PlanningPolicy{
 		HouseholdZone: store.ConfirmedPlanningZone,

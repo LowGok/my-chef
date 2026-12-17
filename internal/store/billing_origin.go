@@ -51,13 +51,9 @@ func (j *LifecycleJournal) CheckServing(ctx context.Context) error {
 	return j.unresolvedDeletion(ctx)
 }
 
-// A short SQLite checkpoint stabilizes the primary file. Hash it without
-// holding the database connection or the account-work lock. The digest is an
-// audit baseline; it cannot clear a prepared intent after a process restart.
-func (j *LifecycleJournal) checkpointDeletionOrigin(ctx context.Context, op, inc string, opts AccountDeletionOptions) (deletionOrigin, error) {
-	if err := j.CheckServing(ctx); err != nil {
-		return deletionOrigin{}, err
-	}
+// Stabilize the primary file while holding only the short account read fence.
+// This query returns its connection before the full-file audit hash is read.
+func (j *LifecycleJournal) checkpointDeletionOrigin(ctx context.Context) (deletionOrigin, error) {
 	provisioned, err := hasBillingStorage(ctx, j.store.SQL)
 	if err != nil || !provisioned {
 		return deletionOrigin{}, err
@@ -77,13 +73,26 @@ func (j *LifecycleJournal) checkpointDeletionOrigin(ctx context.Context, op, inc
 	if err := j.app.SQL.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &log, &done); err != nil || busy != 0 || log != 0 || done != 0 {
 		return deletionOrigin{}, ErrLifecycleUncertain
 	}
+	checkpoint, err := os.Stat(j.app.Path)
+	if err != nil || !os.SameFile(current, checkpoint) {
+		return deletionOrigin{}, ErrLifecycleUncertain
+	}
+	return deletionOrigin{device: dev, inode: ino, checkpoint: checkpoint}, nil
+}
+
+// Read the checkpointed file without the account-work fence or a SQLite
+// connection. This digest is for audit. It cannot resolve a prepared intent.
+func (j *LifecycleJournal) hashDeletionOrigin(ctx context.Context, op, inc string, origin deletionOrigin, opts AccountDeletionOptions) (deletionOrigin, error) {
+	if origin.checkpoint == nil {
+		return origin, nil
+	}
 	file, err := os.Open(j.app.Path)
 	if err != nil {
 		return deletionOrigin{}, ErrLifecycleUncertain
 	}
 	defer func() { _ = file.Close() }()
 	opened, err := file.Stat()
-	if err != nil || !os.SameFile(current, opened) {
+	if err != nil || !origin.matchesCheckpoint(opened) {
 		return deletionOrigin{}, ErrLifecycleUncertain
 	}
 	key, err := j.deletionOriginKey(ctx)
@@ -91,20 +100,25 @@ func (j *LifecycleJournal) checkpointDeletionOrigin(ctx context.Context, op, inc
 		return deletionOrigin{}, err
 	}
 	defer clear(key)
-	scope := deletionPathScope(key, j.app.Path)
+	origin.pathScope = deletionPathScope(key, j.app.Path)
 	digest := hmac.New(sha256.New, key)
-	_, _ = fmt.Fprintf(digest, "mychef/deletion/baseline/v1\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00", j.binding, dev, ino, scope, op, inc)
+	_, _ = fmt.Fprintf(digest, "mychef/deletion/baseline/v1\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00", j.binding, origin.device, origin.inode, origin.pathScope, op, inc)
 	if err := deletionFault(opts, "baseline"); err != nil {
 		return deletionOrigin{}, ErrLifecycleUncertain
 	}
 	if _, err := io.Copy(digest, deletionBaselineReader{ctx: ctx, file: file}); err != nil || ctx.Err() != nil {
 		return deletionOrigin{}, ErrLifecycleUncertain
 	}
-	origin := deletionOrigin{device: dev, inode: ino, pathScope: scope, baseline: digest.Sum(nil), checkpoint: opened}
+	origin.baseline = digest.Sum(nil)
 	if err := j.verifyDeletionBaseline(origin); err != nil {
 		return deletionOrigin{}, err
 	}
 	return origin, nil
+}
+
+func (origin deletionOrigin) matchesCheckpoint(file os.FileInfo) bool {
+	return os.SameFile(origin.checkpoint, file) && file.Size() == origin.checkpoint.Size() &&
+		file.ModTime() == origin.checkpoint.ModTime()
 }
 
 func (j *LifecycleJournal) verifyDeletionBaseline(origin deletionOrigin) error {
@@ -112,8 +126,7 @@ func (j *LifecycleJournal) verifyDeletionBaseline(origin deletionOrigin) error {
 		return nil
 	}
 	current, err := os.Stat(j.app.Path)
-	if err != nil || !os.SameFile(origin.checkpoint, current) || current.Size() != origin.checkpoint.Size() ||
-		current.ModTime() != origin.checkpoint.ModTime() {
+	if err != nil || !origin.matchesCheckpoint(current) {
 		return ErrLifecycleUncertain
 	}
 	return nil

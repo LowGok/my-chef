@@ -117,21 +117,15 @@ func (j *LifecycleJournal) DeleteAccount(ctx context.Context, actor AccountActor
 }
 
 func (j *LifecycleJournal) deleteAccount(ctx context.Context, userID int64, operation string, now time.Time, opts AccountDeletionOptions, authorize func(*gorm.DB) error) (AccountDeletion, error) {
-	if err := j.CheckReady(ctx); err != nil {
-		return AccountDeletion{}, err
-	}
-	var progress accountDeletionProgress
-	primary := j.app.DB.WithContext(ctx)
-	if err := authorize(primary); err != nil {
-		return AccountDeletion{}, err
-	}
-	if err := primary.Raw("SELECT incarnation FROM account_incarnations WHERE user_id=?", userID).Row().Scan(&progress.incarnation); err != nil {
-		return AccountDeletion{}, ErrAccountDeletion
-	}
-	origin, err := j.checkpointDeletionOrigin(ctx, operation, progress.incarnation, opts)
+	incarnation, checkpoint, err := j.deletionCheckpoint(ctx, userID, authorize)
 	if err != nil {
 		return AccountDeletion{}, err
 	}
+	origin, err := j.hashDeletionOrigin(ctx, operation, incarnation, checkpoint, opts)
+	if err != nil {
+		return AccountDeletion{}, err
+	}
+	progress := accountDeletionProgress{incarnation: incarnation}
 	j.app.AccountWork.Lock()
 	defer j.app.AccountWork.Unlock()
 	if err := j.CheckReady(ctx); err != nil {
@@ -161,12 +155,27 @@ func (j *LifecycleJournal) deleteAccount(ctx context.Context, userID int64, oper
 	}
 	return j.deleteAccountLocked(ctx, userID, operation, now, opts, authorize, origin, &progress)
 }
+func (j *LifecycleJournal) deletionCheckpoint(ctx context.Context, userID int64, authorize func(*gorm.DB) error) (string, deletionOrigin, error) {
+	j.app.AccountWork.RLock()
+	defer j.app.AccountWork.RUnlock()
+	if err := j.CheckReady(ctx); err != nil {
+		return "", deletionOrigin{}, err
+	}
+	primary := j.app.DB.WithContext(ctx)
+	if err := authorize(primary); err != nil {
+		return "", deletionOrigin{}, err
+	}
+	var incarnation string
+	if err := primary.Raw("SELECT incarnation FROM account_incarnations WHERE user_id=?", userID).Row().Scan(&incarnation); err != nil {
+		return "", deletionOrigin{}, ErrAccountDeletion
+	}
+	checkpoint, err := j.checkpointDeletionOrigin(ctx)
+	return incarnation, checkpoint, err
+}
+
 func (j *LifecycleJournal) deleteAccountLocked(ctx context.Context, userID int64, operation string, now time.Time, opts AccountDeletionOptions, authorize func(*gorm.DB) error, origin deletionOrigin, progress *accountDeletionProgress) (AccountDeletion, error) {
 	if j.app.newsletterJournalRequired.Load() {
 		ctx = j.app.newsletterTransactionContext(ctx)
-	}
-	if err := j.verifyDeletionBaseline(origin); err != nil {
-		return AccountDeletion{}, err
 	}
 	err := j.purgeAccountTransaction(ctx, userID, operation, now, opts, authorize, origin, progress)
 	if err != nil {
@@ -216,6 +225,9 @@ func (j *LifecycleJournal) purgeAccountTransaction(ctx context.Context, userID i
 		}
 	}()
 	if err := authorize(tx); err != nil {
+		return err
+	}
+	if err := j.verifyDeletionBaseline(origin); err != nil {
 		return err
 	}
 	var user User

@@ -121,6 +121,9 @@ func TestPlanningCorrectionRequiresOwnedMealOnBothTransports(t *testing.T) {
 
 func TestPlanningZoneOnlyChangesOnExplicitConfirmation(t *testing.T) {
 	a, _, web, token := lifecycleHTTPFixture(t)
+	if err := a.Store.DB.Model(&web).Update("email_verified_at", time.Now().Unix()).Error; err != nil {
+		t.Fatal(err)
+	}
 	now := time.Date(2026, 11, 15, 23, 30, 0, 0, time.UTC)
 	a.Config.Planning = &store.PlanningPolicy{Now: func() time.Time { return now }, HouseholdZone: store.ConfirmedPlanningZone}
 	h := a.Handler(nil)
@@ -151,6 +154,10 @@ func TestPlanningZoneOnlyChangesOnExplicitConfirmation(t *testing.T) {
 	}
 
 	native := nativeFixtureLogin(t, a, h)
+	verified := a.Store.DB.Model(&store.User{}).Where("email=?", "native-http@example.test").Update("email_verified_at", time.Now().Unix())
+	if verified.Error != nil || verified.RowsAffected != 1 {
+		t.Fatalf("could not verify the native fixture account: %v", verified.Error)
+	}
 	if w := callNative(h, "GET", "/planning", "", native.AccessToken); w.Code != 200 || strings.Contains(w.Body.String(), "Brussels") {
 		t.Fatalf("planning zone leaked to another account: %d %s", w.Code, w.Body)
 	}
