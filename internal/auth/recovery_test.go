@@ -667,3 +667,81 @@ BEGIN SELECT RAISE(ABORT, 'injected failure'); END`); err != nil {
 		})
 	}
 }
+
+func TestPublicRecoveryIssuancePreservesPrivateProof(t *testing.T) {
+	r, now, owner := recoveryFixture(t)
+	private := t.Context()
+	privateProof := issueRecoveryFixture(t, r, *now, owner.Email)
+	if _, err := r.Store.SetPublicNativeIdentityPolicy(private, 0, true, 0, *now); err != nil {
+		t.Fatal(err)
+	}
+	public := WithPublicBrowserPolicy(private, 1)
+	if wait, err := r.Request(public, "192.0.2.33", owner.Email); err != nil || wait != 0 {
+		t.Fatalf("public recovery request returned wait %d, error %v", wait, err)
+	}
+	if worked, err := r.Step(private); err != nil || !worked {
+		t.Fatalf("public recovery worker returned %v, %v", worked, err)
+	}
+	privateHash, err := signUpProofHash(privateProof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.readRecoveryProof(r.Store.DB.WithContext(private), privateHash, *now); err != nil {
+		t.Fatalf("issuing a public link invalidated the prior private link: %v", err)
+	}
+	var publicProof store.RecoveryProof
+	if err := r.Store.DB.Where("public_browser_revision=1").Take(&publicProof).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.readRecoveryProof(r.Store.DB.WithContext(public), publicProof.Hash, *now); err != nil {
+		t.Fatal("public recovery proof is unavailable in its own lane")
+	}
+	anonymous, err := New(r.Store).Rotate(private, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Complete(private, anonymous, privateProof, "fixture password after private recovery"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.readRecoveryProof(r.Store.DB.WithContext(public), publicProof.Hash, *now); !errors.Is(err, ErrRecoveryProof) {
+		t.Fatal("actual password rotation did not retire the other lane's proof")
+	}
+}
+
+func TestPublicBrowserStartupClosesOnlyOrdinaryAuthority(t *testing.T) {
+	r, now, owner := recoveryFixture(t)
+	private := t.Context()
+	policy, err := r.Store.SetPublicNativeIdentityPolicy(private, 0, true, 0, *now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := New(r.Store)
+	privateToken, err := manager.Rotate(private, &owner.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := WithPublicBrowserPolicy(private, policy.Revision)
+	publicToken, err := manager.Rotate(public, &owner.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := store.Open(r.Store.Path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	if err := restarted.ClosePublicNativeIdentityOnStartup(private); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := restarted.PublicNativeIdentityPolicy(private)
+	if err != nil || closed.Active || closed.SyncUntil != 0 || closed.Revision <= policy.Revision {
+		t.Fatal("restart did not establish a newer closed ordinary policy", err)
+	}
+	manager = New(restarted)
+	if _, err := manager.Load(public, publicToken); !errors.Is(err, ErrSession) {
+		t.Fatal("restart kept the prior public browser credential active")
+	}
+	if session, err := manager.Load(private, privateToken); err != nil || session.UserID == nil || *session.UserID != owner.ID {
+		t.Fatal("public restart fence revoked the original private browser credential")
+	}
+}

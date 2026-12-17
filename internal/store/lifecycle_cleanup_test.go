@@ -258,3 +258,90 @@ func TestLifecycleCleanupAttemptAndTimeBudgets(t *testing.T) {
 		})
 	}
 }
+
+func TestLifecycleCleanupReconcilesUnpublishedPlannerImage(t *testing.T) {
+	for _, mode := range []string{"abandoned", "worker exit after publish"} {
+		t.Run(mode, func(t *testing.T) {
+			s, j, actor := recipeImageFixture(t)
+			ctx := t.Context()
+			work, err := j.ReserveRecipeImage(ctx, actor.UserID, 27, "fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if j.CheckPlannerImageUpload(ctx, work.ID, work.Target) == nil {
+				t.Fatal("an upload that had not started was eligible for publication")
+			}
+			if err := j.BeginPlannerImageUpload(ctx, work.ID, work.Target); err != nil {
+				t.Fatal(err)
+			}
+			if j.CheckPlannerImageUpload(ctx, work.ID, "mychef/other") == nil || j.CheckPlannerImageUpload(ctx, work.ID, work.Target) != nil {
+				t.Fatal("upload did not bind the exact started reservation")
+			}
+			cleaner := &fakeAssetCleaner{binding: "fixture"}
+			if did, err := j.CleanupStep(ctx, cleaner, time.Now()); err != nil || did {
+				t.Fatal("in-flight image was eligible for cleanup", err)
+			}
+			if mode == "abandoned" {
+				if err := j.AbandonPlannerImageUpload(ctx, work.ID, true); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := s.DB.Model(&Meal{}).Where("meal_id=27").Updates(map[string]any{
+				"cloudinary_public_id": work.Target, "image_status": "ready",
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if did, err := j.CleanupStep(ctx, cleaner, time.Now().Add(3*time.Minute)); err != nil || !did {
+				t.Fatal("disposable cleanup step did not run", err)
+			}
+			if mode == "abandoned" && (len(cleaner.calls) != 1 || cleaner.calls[0] != work.Target) ||
+				mode == "worker exit after publish" && len(cleaner.calls) != 0 {
+				t.Fatal("unexpected cleanup target")
+			}
+		})
+	}
+}
+
+func TestLifecycleCleanupRetriesLatePlannerProviderOutcome(t *testing.T) {
+	_, journal, actor := recipeImageFixture(t)
+	ctx := t.Context()
+	work, err := journal.ReserveRecipeImage(ctx, actor.UserID, 27, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.BeginPlannerImageUpload(ctx, work.ID, work.Target); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.AbandonPlannerImageUpload(ctx, work.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	cleaner := &fakeAssetCleaner{binding: "fixture", missing: true}
+	if did, err := journal.CleanupStep(ctx, cleaner, now); err != nil || did {
+		t.Fatal("an uncertain upload lost its initial provider lease", err)
+	}
+	if did, err := journal.CleanupStep(ctx, cleaner, now.Add(3*time.Minute)); err != nil || !did {
+		t.Fatal("cleanup did not attempt the now-due reservation", err)
+	}
+	if did, err := journal.CleanupStep(ctx, cleaner, now.Add(3*time.Minute+time.Second)); err != nil || did {
+		t.Fatal("missing response skipped the retry backoff", err)
+	}
+	cleaner.missing = false
+	if did, err := journal.CleanupStep(ctx, cleaner, now.Add(4*time.Minute)); err != nil || !did {
+		t.Fatal("a late completed upload became ineligible for cleanup", err)
+	}
+	if len(cleaner.calls) != 2 || cleaner.calls[0] != work.Target || cleaner.calls[1] != work.Target {
+		t.Fatal("retry did not use only the original reservation")
+	}
+	state, err := journal.WorkFor(ctx, work.Incarnation)
+	if err != nil || len(state) != 1 || state[0].Attempts != 2 || state[0].Code != "planner_cleanup_retry" {
+		t.Fatal("an uncertain provider outcome lost its bounded reconciliation state", err)
+	}
+
+	if did, err := journal.CleanupStep(ctx, cleaner, now.Add(24*time.Hour)); err != nil || !did {
+		t.Fatal("uncertain upload did not reach a bounded review outcome", err)
+	}
+	state, err = journal.WorkFor(ctx, work.Incarnation)
+	if err != nil || len(state) != 1 || state[0].State != "review" || state[0].Code != "cleanup_exhausted" || len(cleaner.calls) != 2 {
+		t.Fatal("provider cleanup exceeded its reconciliation window", err)
+	}
+}

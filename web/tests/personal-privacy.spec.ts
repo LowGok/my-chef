@@ -331,7 +331,7 @@ test("only ordinary shopping fields persist and another account cannot read pers
   await page.getByLabel("First meal date", { exact: true }).fill(week);
   await page.getByLabel("Number of meals", { exact: true }).fill("1");
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page.getByRole("button", { name: "Allow for this plan", exact: true }).click();
   await expect(page.locator(".recipe-card")).toHaveCount(1);
   await page.goto("/app/?view=shopping&week=" + week);
   await expect.poll(async () => (await storageFlags()).shopping).toBe(true);

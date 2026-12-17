@@ -11,6 +11,7 @@ func (a *API) reminderRoutes(mux *http.ServeMux) {
 	if a.Config.Reminders == nil {
 		return
 	}
+	a.registerAppleReminderExchange(mux)
 	mux.HandleFunc("POST /api/v1/planning-reminders/open", a.guardVerified(a.reminderOpen))
 	mux.HandleFunc("GET /api/v1/planning-reminders", a.guardVerified(a.reminderPreferences))
 	mux.HandleFunc("PUT /api/v1/planning-reminders", a.guardVerified(a.reminderPreferences))
@@ -79,6 +80,10 @@ func (a *API) reminderInstallation(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete {
 		err = s.Unregister(r.Context(), personalActor(r), actor.Family, actor.Platform)
 	} else {
+		if actor.Platform == "ios" && actor.NativeLane == store.PublicNativeLane {
+			a.reminderError(w, r, store.ErrReminderPermission)
+			return
+		}
 		var input struct {
 			Token     string `json:"token"`
 			OSAllowed bool   `json:"osAllowed"`
