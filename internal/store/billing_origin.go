@@ -118,7 +118,7 @@ func (j *LifecycleJournal) hashDeletionOrigin(ctx context.Context, op, inc strin
 
 func (origin deletionOrigin) matchesCheckpoint(file os.FileInfo) bool {
 	return os.SameFile(origin.checkpoint, file) && file.Size() == origin.checkpoint.Size() &&
-		file.ModTime() == origin.checkpoint.ModTime()
+		file.ModTime().Equal(origin.checkpoint.ModTime())
 }
 
 func (j *LifecycleJournal) verifyDeletionBaseline(origin deletionOrigin) error {
