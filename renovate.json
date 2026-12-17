@@ -6,6 +6,7 @@
   ],
   "pinDigests": true,
   "automerge": false,
+  "dependencyDashboardApproval": true,
   "packageRules": [
     {
       "matchManagers": ["gomod"],
