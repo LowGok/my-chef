@@ -14,6 +14,10 @@ import {
   type PlatformTransport,
 } from "./platform";
 import { encodeNativeBytes, decodeNativeBytes } from "./native-bytes";
+import {
+  setNativeBillingStore,
+  type NativeBillingBridge,
+} from "./native-billing-client";
 import { secureUUID } from "./secure-uuid";
 import { isolateNativeBridge, type RawNativeBridge } from "./native-bridge";
 import {
@@ -149,6 +153,7 @@ function transportForConfiguration(
     return admission ? publicTransport(bridge, platform, send, admission, prepareStorage) : nativeReviewerTransport(send);
   return new NativeTransport({
     platform,
+    previewBilling: lane === "preview",
     onForget() {
       return Promise.all([clearPlatformMedia(), forgetShoppingDevice(), forgetReminderDevice()]).then(
         () => undefined,
@@ -581,7 +586,8 @@ export async function initializeNativePlatform() {
       PublicNativeShoppingBridge &
       NativeMediaBridge &
       NativeRuntimeBridge &
-      NativeReminderBridge
+      NativeReminderBridge &
+      NativeBillingBridge
   >(raw);
   const config = await runNativeStartupStep("configuration", () =>
     readNativeConfiguration(bridge, platform),
@@ -716,7 +722,15 @@ export async function initializeNativePlatform() {
     window.addEventListener(nativeIdentityEvent, syncPublicMode);
     window.addEventListener(nativeIdentitySettledEvent, syncPublicMode);
   }
-  setPlatformTransport(transportForConfiguration(bridge, config, publicNativeAdmission, prepareStorage));
+  const transport = transportForConfiguration(bridge, config, publicNativeAdmission, prepareStorage);
+  setPlatformTransport(transport);
+  if (lane === "preview" && transport instanceof NativeTransport) {
+    setNativeBillingStore(
+      platform,
+      bridge,
+      platform === "ios" ? (operation) => transport.authorizeAppleBilling(operation) : undefined,
+    );
+  }
   await runNativeStartupStep("device", async () =>
     installNativeRuntime(
       bridge,

@@ -34,6 +34,12 @@ const methods = [
   "purchasePublicAppleSubscription",
   "invalidatePublicAppleCheckout",
   "cancelMedia",
+  "billingQuotes",
+  "billingPrepare",
+  "billingPurchase",
+  "billingUnfinished",
+  "billingRestore",
+  "billingFinish",
 ];
 
 // Capacitor callback numbers restart on page load. A cryptographic nonce also

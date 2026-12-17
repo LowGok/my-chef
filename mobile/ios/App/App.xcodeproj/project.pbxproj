@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		A10300000000000000000001 /* NativeMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10300000000000000000002 /* NativeMedia.swift */; };
+		A10B00000000000000000001 /* NativeSubscriptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10B00000000000000000002 /* NativeSubscriptions.swift */; };
 		A10800000000000000000001 /* AppleReminderProof.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10800000000000000000002 /* AppleReminderProof.swift */; };
 		A10900000000000000000001 /* AppleReminderExchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10900000000000000000002 /* AppleReminderExchange.swift */; };
 		A11100000000000000000001 /* PublicAppleSubscriberRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11100000000000000000002 /* PublicAppleSubscriberRecovery.swift */; };
@@ -31,6 +32,7 @@
 
 /* Begin PBXFileReference section */
 		A10300000000000000000002 /* NativeMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMedia.swift; sourceTree = "<group>"; };
+		A10B00000000000000000002 /* NativeSubscriptions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSubscriptions.swift; sourceTree = "<group>"; };
 		A10800000000000000000002 /* AppleReminderProof.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleReminderProof.swift; sourceTree = "<group>"; };
 		A10900000000000000000002 /* AppleReminderExchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleReminderExchange.swift; sourceTree = "<group>"; };
 		A11100000000000000000002 /* PublicAppleSubscriberRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicAppleSubscriberRecovery.swift; sourceTree = "<group>"; };
@@ -87,6 +89,7 @@
 			isa = PBXGroup;
 			children = (
 				A10300000000000000000002 /* NativeMedia.swift */,
+				A10B00000000000000000002 /* NativeSubscriptions.swift */,
 				A10800000000000000000002 /* AppleReminderProof.swift */,
 				A10900000000000000000002 /* AppleReminderExchange.swift */,
 				A11100000000000000000002 /* PublicAppleSubscriberRecovery.swift */,
@@ -193,6 +196,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10300000000000000000001 /* NativeMedia.swift in Sources */,
+				A10B00000000000000000001 /* NativeSubscriptions.swift in Sources */,
 				A10800000000000000000001 /* AppleReminderProof.swift in Sources */,
 				A10900000000000000000001 /* AppleReminderExchange.swift in Sources */,
 				A11100000000000000000001 /* PublicAppleSubscriberRecovery.swift in Sources */,

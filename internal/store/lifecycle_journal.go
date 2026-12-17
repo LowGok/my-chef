@@ -25,14 +25,16 @@ var (
 // LifecycleJournal is independent of application snapshots. Startup opens an
 // existing binding; only an explicit migration may initialize it.
 type LifecycleJournal struct {
-	identity  os.FileInfo
-	binding   string
-	cleanupMu sync.Mutex
-	workMu    sync.Mutex
-	active    map[string]map[string]context.CancelFunc
-	store     *Store
-	app       *Store
-	Path      string
+	identity       os.FileInfo
+	binding        string
+	cleanupMu      sync.Mutex
+	workMu         sync.Mutex
+	billingMu      sync.Mutex
+	billingRuntime *billing.Journal
+	active         map[string]map[string]context.CancelFunc
+	store          *Store
+	app            *Store
+	Path           string
 }
 
 type lifecycleDeletion struct {
@@ -438,16 +440,89 @@ func (j *LifecycleJournal) CheckAvailable(ctx context.Context) error {
 	return nil
 }
 
+// Billing starts the same runtime used by the public subscriber service.
+func (j *LifecycleJournal) Billing(ctx context.Context) (*billing.Journal, error) {
+	if j == nil {
+		return nil, ErrLifecycleJournal
+	}
+	return j.StartPremiumRuntime(ctx, j.app)
+}
+
 // StartPremiumRuntime binds configured subscribers to this application's
 // protected journal. The startup caller owns the primary and journal locks.
 func (j *LifecycleJournal) StartPremiumRuntime(ctx context.Context, primary *Store) (*billing.Journal, error) {
 	if j == nil || primary == nil || j.app != primary {
 		return nil, ErrLifecycleJournal
 	}
+	j.billingMu.Lock()
+	defer j.billingMu.Unlock()
 	if err := j.CheckReady(ctx); err != nil {
 		return nil, err
 	}
-	return billing.StartRuntime(ctx, j.store.SQL)
+	if j.billingRuntime != nil {
+		if err := j.billingRuntime.CurrentRuntime(ctx); err != nil {
+			return nil, err
+		}
+		return j.billingRuntime, nil
+	}
+	runtime, err := billing.StartRuntime(ctx, j.store.SQL)
+	if err != nil {
+		return nil, err
+	}
+	j.billingRuntime = runtime
+	return runtime, nil
+}
+
+// WithLiveBillingOwner checks the original application's authority before a commit.
+func (j *LifecycleJournal) WithLiveBillingOwner(ctx context.Context, inc string, commit func() error) error {
+	return j.withLiveBillingOwner(ctx, inc, commit, false)
+}
+
+// WithLiveSandboxBillingOwner restricts this authority to verified fixture accounts.
+func (j *LifecycleJournal) WithLiveSandboxBillingOwner(ctx context.Context, inc string, commit func() error) error {
+	return j.withLiveBillingOwner(ctx, inc, commit, true)
+}
+
+func (j *LifecycleJournal) withLiveBillingOwner(ctx context.Context, inc string, commit func() error, syntheticOnly bool) error {
+	if commit == nil {
+		return billing.ErrPurchaseBinding
+	}
+	release, err := j.BeginPremiumAccount(ctx, inc)
+	if errors.Is(err, ErrAccountAccess) {
+		return billing.ErrPurchaseBinding
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
+	current, err := os.Stat(j.app.Path)
+	if err != nil {
+		return ErrLifecycleUncertain
+	}
+	if _, _, err := j.app.originalFile(current); err != nil {
+		return err
+	}
+	j.billingMu.Lock()
+	runtime := j.billingRuntime
+	j.billingMu.Unlock()
+	if runtime == nil {
+		return ErrLifecycleJournal
+	}
+	if err := runtime.CurrentRuntime(ctx); err != nil {
+		return err
+	}
+	if syntheticOnly {
+		var email string
+		err := j.app.SQL.QueryRowContext(ctx, `SELECT u.email FROM account_incarnations a JOIN users u ON u.user_id=a.user_id
+WHERE a.incarnation=? AND u.email_verified_at>0 AND u.isNewsletterOnly=0`, inc).Scan(&email)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !IsSyntheticFixtureEmail(email) {
+			return billing.ErrPurchaseBinding
+		}
+		if err != nil {
+			return ErrLifecycleJournal
+		}
+	}
+	return commit()
 }
 
 // BeginPremiumAccount protects the original account across a worker commit or
@@ -539,6 +614,47 @@ func (j *LifecycleJournal) PrepareDeletion(ctx context.Context, operation, incar
 	})
 }
 
+func (j *LifecycleJournal) prepareDeletion(ctx context.Context, operation, incarnation string, origin deletionOrigin) error {
+	if err := j.CheckAvailable(ctx); err != nil {
+		return err
+	}
+	if origin.baseline == nil {
+		return j.PrepareDeletion(ctx, operation, incarnation)
+	}
+	if !opaqueLifecycleID(operation) || !opaqueLifecycleID(incarnation) {
+		return ErrLifecycleConflict
+	}
+	return j.store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var pending bool
+		if err := tx.Raw("SELECT EXISTS(SELECT 1 FROM lifecycle_deletions WHERE state='prepared')").Row().Scan(&pending); err != nil {
+			return ErrLifecycleJournal
+		}
+		if pending {
+			return ErrLifecycleUncertain
+		}
+		generation, err := randomLifecycleID()
+		if err != nil {
+			return err
+		}
+		if err := tx.Exec(`INSERT INTO billing_app_origins(device,inode,lifecycle_binding,path_scope,generation) VALUES(?,?,?,?,?)
+ ON CONFLICT(device,inode,lifecycle_binding,path_scope) DO NOTHING`, origin.device, origin.inode, j.binding, origin.pathScope, generation).Error; err != nil {
+			return ErrLifecycleJournal
+		}
+		if err := tx.Raw(`SELECT generation FROM billing_app_origins WHERE device=? AND inode=? AND lifecycle_binding=? AND path_scope=?`,
+			origin.device, origin.inode, j.binding, origin.pathScope).Row().Scan(&generation); err != nil {
+			return ErrLifecycleJournal
+		}
+		row := lifecycleDeletion{Operation: operation, Incarnation: incarnation, State: "prepared", CreatedNS: time.Now().UnixNano()}
+		if err = tx.Create(&row).Error; err != nil {
+			return ErrLifecycleConflict
+		}
+		if err := tx.Exec(`INSERT INTO billing_deletion_origins(operation,generation,baseline) VALUES(?,?,?)`, operation, generation, origin.baseline).Error; err != nil {
+			return ErrLifecycleJournal
+		}
+		return nil
+	})
+}
+
 func (j *LifecycleJournal) deletionProof(ctx context.Context, operation, incarnation string) (bool, error) {
 	var saved string
 	err := j.app.SQL.QueryRowContext(ctx, "SELECT incarnation FROM lifecycle_operations WHERE operation=?", operation).Scan(&saved)
@@ -564,6 +680,23 @@ func (j *LifecycleJournal) finishDeletion(ctx context.Context, operation, state 
 	if row.State != "prepared" {
 		return ErrLifecycleConflict
 	}
+	hasBilling, err := hasBillingStorage(ctx, j.store.SQL)
+	if err != nil {
+		return err
+	}
+	if hasBilling {
+		var bound bool
+		err := j.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM billing_deletion_origins WHERE operation=?)`,
+			operation).Scan(&bound)
+		if err != nil {
+			return ErrLifecycleJournal
+		}
+		if bound {
+			if err := j.deletionOriginMatches(ctx, operation); err != nil {
+				return err
+			}
+		}
+	}
 	proof, err := j.deletionProof(ctx, operation, row.Incarnation)
 	if err != nil {
 		return err
@@ -576,15 +709,9 @@ func (j *LifecycleJournal) finishDeletion(ctx context.Context, operation, state 
 		return ErrLifecycleJournal
 	}
 	defer func() { _ = tx.Rollback() }()
-	if state == "committed" {
-		hasBilling, err := hasBillingStorage(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if hasBilling {
-			if err := billing.PurgeForDeletion(ctx, tx, operation, row.Incarnation); err != nil {
-				return ErrLifecycleJournal
-			}
+	if state == "committed" && hasBilling {
+		if err := billing.PurgeForDeletion(ctx, tx, operation, row.Incarnation); err != nil {
+			return ErrLifecycleJournal
 		}
 	}
 	result, err := tx.ExecContext(ctx, "UPDATE lifecycle_deletions SET state=? WHERE operation=? AND state='prepared'", state, operation)
@@ -593,6 +720,11 @@ func (j *LifecycleJournal) finishDeletion(ctx context.Context, operation, state 
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return ErrLifecycleConflict
+	}
+	if hasBilling {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM billing_deletion_origins WHERE operation=?`, operation); err != nil {
+			return ErrLifecycleJournal
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return ErrLifecycleJournal
@@ -613,7 +745,10 @@ func hasBillingStorage(ctx context.Context, db interface {
 func (j *LifecycleJournal) CommitDeletion(ctx context.Context, operation string) error {
 	return j.finishDeletion(ctx, operation, "committed")
 }
-func (j *LifecycleJournal) CancelDeletion(ctx context.Context, operation string) error {
+
+// cancelRolledBackDeletion is only used after this process successfully rolls
+// back the original open app transaction. Startup never infers cancellation.
+func (j *LifecycleJournal) cancelRolledBackDeletion(ctx context.Context, operation string) error {
 	return j.finishDeletion(ctx, operation, "cancelled")
 }
 func (j *LifecycleJournal) ReconcileIntents(ctx context.Context) error {

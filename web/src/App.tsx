@@ -1,4 +1,9 @@
-import {nativeIdentityEvent,refreshNativeIdentity,nativeIdentityLane} from "./native-app-identity";
+import {
+  nativeIdentityEvent,
+  nativeIdentityLane,
+  publicNativeAdmission,
+  refreshNativeIdentity,
+} from "./native-app-identity";
 import { enableReminderDevice, hasReminderBridge, listenForReminderOpen, reminderDeviceActive } from "./reminder-device";
 import {
   takeNativeProof,
@@ -7,6 +12,9 @@ import {
   nativeProofEvent,
   nativeBackEvent,
   nativeResumeEvent,
+  nativePurchaseEvent,
+  nativeStoreForegroundEvent,
+  nativeStoreReachable,
   nativeAppOpenEvent,peekNativeAppOpen,takeNativeAppOpen,
 } from "./native-runtime";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -23,11 +31,13 @@ refreshAnalyticsPreference,
   isStale,
   sessionEpoch,
   sessionHasAccount,
+  personalAccountReady,
   SESSION_LOST,
   message,
   type Menu,
   type MenuInput,
   type Operation,
+  type PlanningStatus,
   type PlannerAllow,
   type PlannerRequestStatus,
   type Profile,
@@ -52,6 +62,8 @@ import {
 } from "./components";
 import { addDays, dateLabel, monday, today } from "./dates";
 import { Planner } from "./Planner";
+import { PlannerPermission } from "./PlannerPermission";
+import { confirmedCalendar, PlanningZoneForm } from "./PlanningZone";
 import { PlannerImageSuppression } from "./RecipeImage";
 import { plannerPath, readPlannerPointer, type PlannerPointer } from "./planner-permission";
 import { PasswordRecovery, readRecoveryProof } from "./PasswordRecovery";
@@ -75,6 +87,10 @@ import {
   shoppingLogoutIntentKey,
 } from "./shopping-cache";
 import { Shopping, BackgroundShoppingSync } from "./Shopping";
+import {
+  billingVerifiedEvent,
+  nativeBillingFlow,
+} from "./native-billing-client";
 import { validDate } from "./validation";
 
 const readProofEntry = () =>
@@ -141,10 +157,146 @@ export function App() {
   const plannerAction = useRef(0);
   const openedPlannerMenu = useRef("");
   const plannerReviewInput = useRef<MenuInput | null>(null);
+  const [correctionReviewId, setCorrectionReviewId] = useState<string | null>(null);
   const [nextOffset, setNextOffset] = useState<number | null>(null),
     [reload, setReload] = useState(0),
     [imagePolls, setImagePolls] = useState(0);
   const [planningInput, setPlanningInput] = useState<MenuInput | null>(null);
+  const [planningStatus, setPlanningStatus] = useState<
+    PlanningStatus | null | undefined
+  >(undefined);
+  const [calendarError, setCalendarError] = useState("");
+  const [refreshCalendar, setRefreshCalendar] = useState(0);
+  const calendarRead = useRef(0);
+  const calendar = confirmedCalendar(planningStatus);
+  const canBrowse = offlineOnly || planningStatus === null || !!calendar;
+
+  const billingEpoch = sessionEpoch();
+  useEffect(() => {
+    if (
+      !isNativeTransport() ||
+      !user ||
+      offlineOnly ||
+      proofEntry ||
+      verificationRequired ||
+      !personalAccountReady()
+    )
+      return;
+    const flow = nativeBillingFlow();
+    if (!flow) return;
+    let current = true;
+    let checking = false;
+    let again = false;
+    const check = async () => {
+      if (
+        !current ||
+        !nativeStoreReachable() ||
+        sessionEpoch() !== billingEpoch ||
+        !personalAccountReady() ||
+        signedOut()
+      )
+        return;
+      if (checking) {
+        again = true;
+        return;
+      }
+      checking = true;
+      try {
+        if (
+          (await flow.discover()) === "verified" &&
+          current &&
+          sessionEpoch() === billingEpoch
+        ) {
+          window.dispatchEvent(new Event(billingVerifiedEvent));
+        }
+      } catch {
+        // No purchase is assumed complete. The next foreground or explicit
+        // restore can retry after the store or private server is reachable.
+      } finally {
+        checking = false;
+        if (again) {
+          again = false;
+          void check();
+        }
+      }
+    };
+    const wake = () => void check();
+    const verified = () => {
+      if (current && sessionEpoch() === billingEpoch && personalAccountReady())
+        setRefreshCalendar((revision) => revision + 1);
+    };
+    window.addEventListener(billingVerifiedEvent, verified);
+    window.addEventListener(nativeStoreForegroundEvent, wake);
+    window.addEventListener(nativePurchaseEvent, wake);
+    wake();
+    return () => {
+      current = false;
+      window.removeEventListener(billingVerifiedEvent, verified);
+      window.removeEventListener(nativeStoreForegroundEvent, wake);
+      window.removeEventListener(nativePurchaseEvent, wake);
+    };
+  }, [
+    billingEpoch,
+    user?.id,
+    user?.accountInstance,
+    offlineOnly,
+    proofEntry,
+    verificationRequired,
+  ]);
+
+  useEffect(() => {
+    if (!user || offlineOnly) return;
+    if (nativeIdentityLane() === "public-app" && publicNativeAdmission().mode === "reviewer") {
+      setPlanningStatus(null);
+      setCalendarError("");
+      return;
+    }
+    let active = true;
+    const owner = user.id;
+    const started = sessionEpoch();
+    const loadCalendar = async () => {
+      const read = ++calendarRead.current;
+      const current = () =>
+        active &&
+        activeAccount.current?.id === owner &&
+        started === sessionEpoch() &&
+        read === calendarRead.current;
+      try {
+        const value = await api<PlanningStatus>("/planning");
+        if (current()) {
+          setPlanningStatus(value);
+          setCalendarError("");
+        }
+      } catch (err) {
+        if (!current() || isStale(err)) return;
+        if (err instanceof APIError && err.status === 404) {
+          setPlanningStatus(null);
+          setCalendarError("");
+        } else {
+          setCalendarError(message(err));
+        }
+      }
+    };
+    void loadCalendar();
+    const timer = setInterval(loadCalendar, 60_000);
+    window.addEventListener("focus", loadCalendar);
+    window.addEventListener("online", loadCalendar);
+    window.addEventListener(nativeResumeEvent, loadCalendar);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", loadCalendar);
+      window.removeEventListener("online", loadCalendar);
+      window.removeEventListener(nativeResumeEvent, loadCalendar);
+    };
+  }, [user?.id, user?.accountInstance, offlineOnly, refreshCalendar]);
+
+  function acceptCalendar(value: PlanningStatus) {
+    ++calendarRead.current;
+    setPlanningStatus(value);
+    setCalendarError("");
+    setReload((v) => v + 1);
+  }
   const signOutDialog = useRef<HTMLDialogElement>(null);
   const draftBackDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -188,9 +340,17 @@ export function App() {
     window.addEventListener("storage", onSignIn);
     return () => window.removeEventListener("storage", onSignIn);
   }, [recoveryView]);
-  const week = validDate(search.get("week") ?? "")
-      ? search.get("week")!
-      : monday(today()),
+  const requestedWeek = search.get("week") ?? "";
+  const defaultWeek =
+    !offlineOnly && calendar ? calendar.firstWeek : monday(today());
+  const week = validDate(requestedWeek)
+      ? !offlineOnly && calendar
+        ? monday(requestedWeek) >= calendar.firstWeek &&
+          monday(requestedWeek) <= calendar.lastWeek
+          ? monday(requestedWeek)
+          : defaultWeek
+        : requestedWeek
+      : defaultWeek,
     shoppingView = search.get("view") === "shopping",
     feedbackView = search.get("view") === "feedback",
     personalView = search.get("view") === "my-recipes",
@@ -310,11 +470,15 @@ export function App() {
     setPending(null);
     setPlanning(false);
     setPlanningInput(null);
+    ++calendarRead.current;
+    setPlanningStatus(undefined);
+    setCalendarError("");
     setProviderFree(false);
     setShowCatalogueUnavailable(false);
     setCancellingPlanner(false);
     plannerAction.current++;
     plannerReviewInput.current = null;
+    setCorrectionReviewId(null);
     setNextOffset(null);
     resumed.current = "";
     sending.current = false;
@@ -630,10 +794,15 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
     if (status.operation?.status === "succeeded" && status.operation.menuId &&
         openedPlannerMenu.current !== status.operation.menuId) {
       openedPlannerMenu.current = status.operation.menuId;
-      navigate({ menu: status.operation.menuId, week: value.week });
+      if (calendar || value.correction) setReload((v) => v + 1);
+      navigate({ menu: calendar || value.correction ? undefined : status.operation.menuId, week: value.week });
     }
     const terminal = ["cancelled", "expired", "completed", "interrupted"].includes(status.state);
     if (terminal) {
+      if (value.correction && status.operation?.status === "failed") {
+        setError(status.operation.errorMessage ?? "The dinner could not be corrected.");
+        setOperation(null);
+      }
       sessionStorage.removeItem(key);
       setPending(null);
       setPollPaused(false);
@@ -646,10 +815,12 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
     return terminal;
   }
 
-  async function submitPlanner(handle: string, value: PlannerAllow) {
+  async function submitPlanner(handle: string, value: PlannerAllow, correctionDate?: string) {
     if (!user || offlineOnly || sending.current || pending) return;
     const owner = user.accountInstance || user.id;
-    const pointer = { key: handle, week: monday(value.input.dates[0]), owner };
+    const day = value.input?.dates[0] ?? correctionDate;
+    if (!day || !validDate(day)) return;
+    const pointer: PlannerPointer = { key: handle, week: monday(day), owner, correction: value.correctionMealId ? true : undefined };
     const started = sessionEpoch();
     const action = ++plannerAction.current;
     try {
@@ -658,7 +829,7 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
       setError("Request recovery storage is unavailable. Try again after storage is restored.");
       return;
     }
-    plannerReviewInput.current = value.input;
+    plannerReviewInput.current = value.input ?? null;
     sending.current = true;
     setSubmitting(true);
     setPollPaused(false);
@@ -667,6 +838,7 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
     setShowCatalogueUnavailable(false);
     setOperation(null);
     setPlanning(false);
+    setCorrectionReviewId(null);
     setPending(pointer);
     const reply = new AbortController();
     const timeout = setTimeout(() => reply.abort(), 12_000);
@@ -681,13 +853,15 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
     } catch (failure) {
       if (started === sessionEpoch() && action === plannerAction.current && !isStale(failure)) {
         if (failure instanceof APIError && ([400, 429].includes(failure.status) ||
-            ["menu_exists", "favorite_conflict", "favorite_input"].includes(failure.code))) {
-          if (failure.code === "menu_exists") reviewPlannerConflict(value.input);
+            ["menu_exists", "favorite_conflict", "favorite_input", "meal_not_found", "correction_unavailable"].includes(failure.code))) {
+          if (failure.code === "menu_exists" && value.input) reviewPlannerConflict(value.input);
           else {
             sessionStorage.removeItem(key);
             setPending(null);
-            setPlanningInput(value.input);
-            setPlanning(true);
+            if (value.input) {
+              setPlanningInput(value.input);
+              setPlanning(true);
+            }
             setError(message(failure));
           }
         } else {
@@ -757,7 +931,8 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
   }, [user?.id, pending?.key, offlineOnly, submitting, cancellingPlanner, pollPaused, pollEpoch]);
 
   useEffect(() => {
-    if (!user || offlineOnly || profileView || shoppingView) return;
+    if (!user || offlineOnly || !canBrowse || profileView || shoppingView)
+      return;
     let active = true;
     setLoading(true);
     setError("");
@@ -796,7 +971,7 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
     return () => {
       active = false;
     };
-  }, [user?.id, search.toString(), reload]);
+  }, [user?.id, search.toString(), week, canBrowse, reload]);
   useEffect(() => {
     if (
       !user ||
@@ -1156,6 +1331,14 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                   onDeleted={deletedAccount}
                   onLogout={() => void logout()}
                   onFeedback={() => navigate({ view: "feedback", week })}
+                  planningSettings={
+                    planningStatus && (
+                      <PlanningZoneForm
+                        zone={planningStatus.zone}
+                        onSaved={acceptCalendar}
+                      />
+                    )
+                  }
                   personalRecipes={
                     <MyRecipesSection
                       onOpen={() => navigate({ view: "my-recipes", week })}
@@ -1163,6 +1346,8 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                   }
                   favorites={
                     <Favorites
+                      calendar={calendar}
+                      canPlan={canBrowse}
                       key={`${user.id}/${favoriteRevision}`}
                       onOpen={(r) =>
                         navigate({ recipe: r.id, return: "profile", week })
@@ -1176,16 +1361,46 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                 />
               </div>
             )}
-          {shoppingView ? (
+          {!profileView && !canBrowse ? (
+            <section className="panel">
+              {!planningStatus ? (
+                calendarError ? (
+                  <>
+                    <Alert>{calendarError}</Alert>
+                    <button
+                      className="button secondary"
+                      onClick={() => setRefreshCalendar((n) => n + 1)}
+                    >
+                      Retry loading calendar
+                    </button>
+                  </>
+                ) : (
+                  <p role="status">Loading your planning calendar…</p>
+                )
+              ) : (
+                <>
+                  <h2>Confirm your household time zone</h2>
+                  <PlanningZoneForm
+                    zone={planningStatus.zone}
+                    onSaved={acceptCalendar}
+                  />
+                </>
+              )}
+            </section>
+          ) : shoppingView ? (
             <Shopping
               key={`${user.id}/${user.accountInstance}/${week}`}
               profile={user}
               offlineOnly={offlineOnly}
+              firstWeek={offlineOnly ? undefined : calendar?.firstWeek}
+              lastWeek={offlineOnly ? undefined : calendar?.lastWeek}
               week={week}
               onWeek={(next) => navigate({ view: "shopping", week: next })}
             />
           ) : personalView && !offlineOnly ? (
             <PersonalRecipes
+              calendar={calendar}
+              canPlan={canBrowse}
               key={`${user.id}/${sessionEpoch()}/${viewEpoch.current}`}
               copySource={search.get("copy") ?? undefined}
               onCopyResolved={() => {
@@ -1239,6 +1454,41 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                     navigate({ view: "my-recipes", copy: detail.id, week })
                   }
                 />
+              }
+              correctionAction={
+                calendar &&
+                /^[1-9][0-9]{0,18}$/.test(detail.id) &&
+                validDate(detail.date) &&
+                monday(detail.date) >= calendar.firstWeek &&
+                monday(detail.date) <= calendar.lastWeek && (
+                  <div className="recipe-report">
+                    <p className="muted">
+                      If this dinner has a verified issue or conflicts with your
+                      saved exclusions, MyChef can replace it without using a
+                      regular replacement.
+                    </p>
+                    {correctionReviewId === detail.id ? (
+                      <PlannerPermission
+                        key={detail.id}
+                        correctionMealId={detail.id}
+                        onEdit={() => setCorrectionReviewId(null)}
+                        onDecline={() => setCorrectionReviewId(null)}
+                        onAllow={(handle, value) => void submitPlanner(handle, value, detail.date)}
+                      />
+                    ) : (
+                      <button
+                        className="text-button"
+                        disabled={working || !!pending || offlineOnly}
+                        onClick={() => {
+                          setError("");
+                          setCorrectionReviewId(detail.id);
+                        }}
+                      >
+                        Check for a correction
+                      </button>
+                    )}
+                  </div>
+                )
               }
               onReport={() =>
                 navigate({
@@ -1344,6 +1594,9 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
               )}
               {planning && (
                 <Planner
+                  key={week + "/" + String(calendar?.premium)}
+                  calendar={calendar}
+                  week={week}
                   preferences={user.preferences}
                   initialInput={planningInput}
                   onCancel={() => setPlanning(false)}
@@ -1378,6 +1631,7 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                   <div className="week-picker">
                     <button
                       aria-label="Previous week"
+                      disabled={!!calendar && week <= calendar.firstWeek}
                       onClick={() => navigate({ week: addDays(week, -7) })}
                     >
                       ←
@@ -1386,6 +1640,10 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                       <input
                         type="date"
                         value={week}
+                        min={calendar?.firstWeek}
+                        max={
+                          calendar ? addDays(calendar.lastWeek, 6) : undefined
+                        }
                         onChange={(e) => {
                           if (validDate(e.target.value))
                             navigate({ week: monday(e.target.value) });
@@ -1394,6 +1652,7 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                     </Field>
                     <button
                       aria-label="Next week"
+                      disabled={!!calendar && week >= calendar.lastWeek}
                       onClick={() => navigate({ week: addDays(week, 7) })}
                     >
                       →
@@ -1418,6 +1677,13 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                         <RecipeCard
                           key={recipe.id}
                           recipe={recipe}
+                          todayHighlight={
+                            calendar
+                              ? calendar.premium
+                                ? calendar.today
+                                : null
+                              : undefined
+                          }
                           onOpen={() => {
                             setProviderFree(false);
                             setShowCatalogueUnavailable(false);
@@ -1467,9 +1733,7 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
               </PlannerImageSuppression.Provider>
             </>
           )}
-          <footer className="app-footer">
-            
-          </footer>
+          <footer className="app-footer"></footer>
         </main>
       </div>
     </>
