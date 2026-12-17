@@ -28,18 +28,25 @@ jobs:
        (github.event.pull_request.head.ref == 'feat/weekly-reminders' &&
         vars.NATIVE_REMINDER_PR != '' &&
         github.event.pull_request.number == fromJSON(vars.NATIVE_REMINDER_PR) &&
-        github.event.label.name == 'native-reminder-fixture'))
+        github.event.label.name == 'native-reminder-fixture') ||
+       (github.event.pull_request.head.ref == 'feat/native-app-identity' &&
+        vars.NATIVE_IDENTITY_PR != '' &&
+        github.event.pull_request.number == fromJSON(vars.NATIVE_IDENTITY_PR) &&
+        contains(fromJSON('["native-identity-compile","native-identity-installed","native-identity-installed-android"]'), github.event.label.name)))
     strategy:
       fail-fast: false
-      max-parallel: ${{ contains(fromJSON('["native-installed","native-reminder-fixture"]'), github.event.label.name) && 2 || 1 }}
+      max-parallel: ${{ contains(fromJSON('["native-installed","native-reminder-fixture","native-identity-installed","native-identity-installed-android"]'), github.event.label.name) && 2 || 1 }}
       matrix:
-        platform: ${{ fromJSON(contains(fromJSON('["native-installed","native-reminder-fixture"]'), github.event.label.name) && '["android","ios-simulator"]' || github.event.label.name == 'native-installed-android' && '["android"]' || github.event.label.name == 'native-installed-ios-simulator' && '["ios-simulator"]' || '["android","ios-simulator","ios-device"]') }}
+        identityLane: ${{ fromJSON(startsWith(github.event.label.name, 'native-identity-') && '["preview","app"]' || '["preview"]') }}
+        platform: ${{ fromJSON(contains(fromJSON('["native-installed","native-reminder-fixture","native-identity-installed"]'), github.event.label.name) && '["android","ios-simulator"]' || contains(fromJSON('["native-installed-android","native-identity-installed-android"]'), github.event.label.name) && '["android"]' || github.event.label.name == 'native-installed-ios-simulator' && '["ios-simulator"]' || '["android","ios-simulator","ios-device"]') }}
     runs-on: ${{ matrix.platform == 'android' && 'ubuntu-24.04' || matrix.platform == 'ios-simulator' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 25
     env:
       CI: "1"
       NATIVE_VERIFICATION_PR: ${{ vars.NATIVE_VERIFICATION_PR }}
       NATIVE_REMINDER_PR: ${{ vars.NATIVE_REMINDER_PR }}
+      NATIVE_IDENTITY_PR: ${{ vars.NATIVE_IDENTITY_PR }}
+      NATIVE_IDENTITY_LANE: ${{ matrix.identityLane }}
       NATIVE_PLATFORM: ${{ matrix.platform }}
       NATIVE_ANDROID_JOURNEYS: "1"
     steps:
@@ -52,23 +59,58 @@ jobs:
         with:
           bun-version-file: mobile/package.json
           no-cache: true
+      - name: Restore locked Android dependencies
+        id: gradle_cache
+        if: matrix.platform == 'android' && startsWith(github.event.label.name, 'native-identity-')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-2.*
+          key: native-identity-gradle-modules-v1-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.identityLane }}
       - name: Compile without tests or distribution
         run: bun scripts/mobile-compile.ts
+      - name: Check Android dependency cache size
+        id: gradle_cache_size
+        if: >-
+          matrix.platform == 'android' && github.event.label.name == 'native-identity-compile' &&
+          steps.gradle_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          modules="$HOME/.gradle/caches/modules-2"
+          metadata=("$modules"/metadata-2.*)
+          if [[ -d "$modules/files-2.1" && ${#metadata[@]} -gt 0 ]]; then
+            bytes=$(du -sbc "$modules/files-2.1" "${metadata[@]}" | tail -n 1 | cut -f 1)
+            if (( bytes > 0 && bytes <= 1073741824 )); then
+              echo 'within_limit=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Save locked Android dependencies
+        if: >-
+          matrix.platform == 'android' && github.event.label.name == 'native-identity-compile' &&
+          steps.gradle_cache_size.outputs.within_limit == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-2.*
+          key: ${{ steps.gradle_cache.outputs.cache-primary-key }}
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: startsWith(github.event.label.name, 'native-installed') || github.event.label.name == 'native-reminder-fixture'
+        if: startsWith(github.event.label.name, 'native-installed') || (github.event.label.name == 'native-reminder-fixture' || startsWith(github.event.label.name, 'native-identity-installed'))
         with:
           go-version-file: go.mod
           cache: false
       - name: Prepare locked Android fixture tools
-        if: matrix.platform == 'android' && (startsWith(github.event.label.name, 'native-installed') || github.event.label.name == 'native-reminder-fixture')
+        if: matrix.platform == 'android' && (startsWith(github.event.label.name, 'native-installed') || github.event.label.name == 'native-reminder-fixture' || startsWith(github.event.label.name, 'native-identity-installed'))
         run: python3 scripts/rewrite.py bootstrap
       - name: Verify installed native session and relaunch
-        if: startsWith(github.event.label.name, 'native-installed') || github.event.label.name == 'native-reminder-fixture'
+        if: startsWith(github.event.label.name, 'native-installed') || (github.event.label.name == 'native-reminder-fixture' || startsWith(github.event.label.name, 'native-identity-installed'))
         run: python3 scripts/test_native_installed.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: native-compile-${{ matrix.platform }}-${{ github.event.pull_request.head.sha }}
+          name: native-compile-${{ matrix.identityLane }}-${{ matrix.platform }}-${{ github.event.pull_request.head.sha }}
           path: |
             mobile/.generated/artifacts/compilation.json
             mobile/.generated/artifacts/installed-smoke.json

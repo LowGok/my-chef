@@ -1,4 +1,8 @@
-import { ShoppingStorageError, type ShoppingStorage } from "./shopping-cache";
+import {
+  ShoppingStorageError,
+  type ShoppingCache,
+  type ShoppingStorage,
+} from "./shopping-cache";
 
 export type NativeShoppingSnapshot = {
   version: 1;
@@ -17,10 +21,30 @@ export type NativeShoppingBridge = {
   }): Promise<void>;
   clearShopping(): Promise<{ generation: string }>;
 };
+type ShoppingOwner = Pick<
+  NativeShoppingSnapshot,
+  "accountId" | "accountInstance"
+>;
+type PilotShoppingRecovery = {
+  owner: ShoppingOwner;
+  source: NativeShoppingSnapshot | null;
+  receipt: string;
+  assertCurrent(): void;
+  commit(input: {
+    generation: string;
+    expected: NativeShoppingSnapshot | null;
+    value: NativeShoppingSnapshot;
+  }): Promise<{ generation: string }>;
+  retire(receipt: string): Promise<void>;
+};
 const prefix = "mychef.shopping.";
 const failed = () => new ShoppingStorageError();
 const generationValid = (value: unknown): value is string =>
   typeof value === "string" && /^[a-f0-9-]{36}$/.test(value);
+const receiptValid = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+const operationKeyValid = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(value);
 
 function validate(value: NativeShoppingSnapshot) {
   if (
@@ -43,29 +67,138 @@ function validate(value: NativeShoppingSnapshot) {
   const owner = JSON.parse(entries.get(prefix + "owner") ?? "null");
   if (
     owner?.profile?.id !== value.accountId ||
-    owner.profile.accountInstance !== value.accountInstance
+    owner.profile.accountInstance !== value.accountInstance ||
+    typeof owner.week !== "string"
   )
     throw failed();
   for (const [key, raw] of entries) {
     if (typeof raw !== "string") throw failed();
     if (key === prefix + "owner" || key === prefix + "suspended") continue;
-    if (
-      !key.startsWith(prefix + `list.${value.accountId}.`) ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(
-        key.slice((prefix + `list.${value.accountId}.`).length),
-      )
-    )
+    const ownerPrefix = prefix + `list.${value.accountId}.`;
+    const week = key.slice(ownerPrefix.length);
+    if (!key.startsWith(ownerPrefix) || !/^\d{4}-\d{2}-\d{2}$/.test(week))
       throw failed();
     const packet = JSON.parse(raw);
     if (
-      packet.privateImports ||
-      packet.base?.privateImports ||
+      (packet.privateImports !== undefined &&
+        packet.privateImports !== false) ||
+      (packet.base?.privateImports !== undefined &&
+        packet.base.privateImports !== false) ||
+      packet.base?.week !== week ||
       !Array.isArray(packet.base?.items) ||
+      !Array.isArray(packet.base?.meals) ||
+      typeof packet.base?.sourceVersion !== "string" ||
+      !Number.isSafeInteger(packet.base?.revision) ||
+      packet.base.revision < 0 ||
       !Array.isArray(packet.queue)
     )
       throw failed();
   }
-  return entries;
+  return { entries };
+}
+
+function owns(value: NativeShoppingSnapshot, owner: ShoppingOwner) {
+  return (
+    value.accountId === owner.accountId &&
+    value.accountInstance === owner.accountInstance
+  );
+}
+
+async function recoverPilot(
+  generation: string,
+  current: NativeShoppingSnapshot | null,
+  recovery: PilotShoppingRecovery,
+): Promise<{
+  value: NativeShoppingSnapshot | null;
+  generation: string;
+} | null> {
+  recovery.assertCurrent();
+  const { owner, source, receipt } = recovery;
+  const unchanged = { value: current, generation };
+  if (source && !owns(source, owner)) return unchanged;
+  if (!receiptValid(receipt) || (current && !owns(current, owner)))
+    throw failed();
+
+  const retire = async () => {
+    recovery.assertCurrent();
+    await recovery.retire(receipt);
+    recovery.assertCurrent();
+  };
+  if (!source) {
+    await retire();
+    return null;
+  }
+
+  const previous = validate(source);
+  const destination = current ? validate(current) : null;
+  const entries = destination?.entries ?? new Map<string, string>();
+  let hasPending = false;
+  for (const [key, raw] of previous.entries) {
+    if (!key.startsWith(prefix + "list.")) continue;
+    const pilot = JSON.parse(raw) as ShoppingCache;
+    if (pilot.queue.length === 0) continue;
+    hasPending = true;
+    const publicEntry = entries.get(key);
+    const existing = publicEntry
+      ? (JSON.parse(publicEntry) as ShoppingCache)
+      : null;
+    const publicOperations = new Map(
+      (existing?.queue ?? []).map((operation) => [operation.key, operation]),
+    );
+    const pending = pilot.queue
+      .filter((operation) => {
+        if (!operationKeyValid(operation.key)) throw failed();
+        const alreadyQueued = publicOperations.get(operation.key);
+        if (
+          alreadyQueued &&
+          JSON.stringify([alreadyQueued.edit, alreadyQueued.before]) !==
+            JSON.stringify([operation.edit, operation.before])
+        )
+          throw failed();
+        return !alreadyQueued;
+      })
+      .map((operation) => ({ ...operation, analyticsRevision: null }));
+    if (pending.length > 0) {
+      entries.set(
+        key,
+        JSON.stringify({
+          ...(existing ?? pilot),
+          queue: [...pending, ...(existing?.queue ?? [])],
+        }),
+      );
+    }
+  }
+  if (!hasPending) return unchanged;
+  if (!destination) {
+    const saved = JSON.parse(previous.entries.get(prefix + "owner")!);
+    entries.set(
+      prefix + "owner",
+      JSON.stringify({ profile: saved.profile, week: saved.week }),
+    );
+    entries.set(prefix + "suspended", "1");
+  }
+  const result: NativeShoppingSnapshot = {
+    version: 1,
+    ...owner,
+    payload: JSON.stringify({
+      version: 1,
+      entries: Object.fromEntries(entries),
+    }),
+  };
+  validate(result);
+  recovery.assertCurrent();
+  const committed = await recovery.commit({
+    value: result,
+    generation,
+    expected: current,
+  });
+  if (
+    !generationValid(committed.generation) ||
+    committed.generation === generation
+  )
+    throw failed();
+  await retire();
+  return null;
 }
 
 class NativeShoppingStorage implements ShoppingStorage {
@@ -82,7 +215,8 @@ class NativeShoppingStorage implements ShoppingStorage {
     private generation: string,
     value: NativeShoppingSnapshot | null,
   ) {
-    this.#values = value ? validate(value) : new Map();
+    const decoded = value ? validate(value) : null;
+    this.#values = decoded?.entries ?? new Map();
   }
   get length() {
     return this.#values.size;
@@ -128,7 +262,10 @@ class NativeShoppingStorage implements ShoppingStorage {
       version: 1,
       accountId: owner.profile.id,
       accountInstance: owner.profile.accountInstance,
-      payload: JSON.stringify({ version: 1, entries }),
+      payload: JSON.stringify({
+        version: 1,
+        entries,
+      }),
     };
     validate(snapshot);
     return snapshot;
@@ -200,11 +337,34 @@ class NativeShoppingStorage implements ShoppingStorage {
 
 export async function openNativeShoppingStorage(
   bridge: NativeShoppingBridge,
+  recovery?: PilotShoppingRecovery,
 ): Promise<ShoppingStorage> {
   try {
     const { value, generation } = await bridge.readShopping();
     if (!generationValid(generation)) throw failed();
-    return new NativeShoppingStorage(bridge, generation, value);
+    const migrated = recovery
+      ? await recoverPilot(generation, value, recovery)
+      : { value, generation };
+    if (migrated)
+      return new NativeShoppingStorage(
+        bridge,
+        migrated.generation,
+        migrated.value,
+      );
+    const finished = await bridge.readShopping();
+    recovery?.assertCurrent();
+    if (
+      !recovery ||
+      !generationValid(finished.generation) ||
+      !finished.value ||
+      !owns(finished.value, recovery.owner)
+    )
+      throw failed();
+    return new NativeShoppingStorage(
+      bridge,
+      finished.generation,
+      finished.value,
+    );
   } catch {
     throw failed();
   }

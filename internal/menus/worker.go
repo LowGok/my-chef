@@ -2,6 +2,7 @@ package menus
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,34 +23,44 @@ import (
 )
 
 type Options struct {
-	PersonalEntitlements store.PersonalEntitlementReader
-	AssetProvider        string
-	Lifecycle            *store.LifecycleJournal
-	TraceDir             string
-	Shuffle              func([]string)
-	Workers              int
-	QueueLimit           int
-	Logger               *slog.Logger
-	Model                string
-	Timeout              time.Duration
+	RequirePlannerPermission bool
+	PersonalEntitlements     store.PersonalEntitlementReader
+	AssetProvider            string
+	Lifecycle                *store.LifecycleJournal
+	TraceDir                 string
+	Shuffle                  func([]string)
+	Workers                  int
+	QueueLimit               int
+	Logger                   *slog.Logger
+	Model                    string
+	Timeout                  time.Duration
 }
+type generationTask struct {
+	ID         int64
+	Permission *plannerJob
+}
+
 type imageTask struct {
-	Owner   int64
-	ID      int64
-	Content domain.RecipeContent
+	Permission *plannerJob
+	Owner      int64
+	ID         int64
+	Content    domain.RecipeContent
 }
 type Service struct {
-	store      *store.Store
-	provider   providers.Generator
-	images     providers.Images
-	options    Options
-	ctx        context.Context
-	cancel     context.CancelFunc
-	mu         sync.Mutex
-	closed     bool
-	queue      chan int64
-	imageQueue chan imageTask
-	wg         sync.WaitGroup
+	store        *store.Store
+	provider     providers.Generator
+	images       providers.Images
+	options      Options
+	ctx          context.Context
+	cancel       context.CancelFunc
+	mu           sync.Mutex
+	closed       bool
+	queue        chan generationTask
+	imageQueue   chan imageTask
+	wg           sync.WaitGroup
+	plannerJobs  map[store.PlannerPermissionKey]*plannerJob
+	plannerEpoch string
+	plannerClock func() time.Time
 }
 
 var keyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{8,100}$`)
@@ -74,7 +85,8 @@ func New(db *store.Store, p providers.Generator, images providers.Images, option
 		return nil, errors.New("invalid worker bounds")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Service{store: db, provider: p, images: images, options: options, ctx: ctx, cancel: cancel, queue: make(chan int64, options.QueueLimit), imageQueue: make(chan imageTask, 64)}
+	s := &Service{store: db, provider: p, images: images, options: options, ctx: ctx, cancel: cancel, queue: make(chan generationTask, options.QueueLimit), imageQueue: make(chan imageTask, 64),
+		plannerJobs: make(map[store.PlannerPermissionKey]*plannerJob), plannerEpoch: cryptorand.Text(), plannerClock: time.Now}
 	recoverCtx, done := context.WithTimeout(ctx, 5*time.Second)
 	defer done()
 	err := db.DB.WithContext(recoverCtx).Transaction(func(tx *gorm.DB) error {
@@ -111,14 +123,17 @@ func (s *Service) Status(ctx context.Context, user, id int64) (domain.Operation,
 }
 
 func (s *Service) Start(ctx context.Context, user int64, key string, input domain.MenuInput) (domain.Operation, error) {
-	return s.start(ctx, user, key, input, store.PersonalActor{})
+	return s.start(ctx, user, key, input, store.PersonalActor{}, nil)
 }
 
 func (s *Service) StartPersonal(ctx context.Context, actor store.PersonalActor, key string, input domain.MenuInput) (domain.Operation, error) {
-	return s.start(ctx, actor.UserID, key, input, actor)
+	return s.start(ctx, actor.UserID, key, input, actor, nil)
 }
 
-func (s *Service) start(ctx context.Context, user int64, key string, input domain.MenuInput, actor store.PersonalActor) (domain.Operation, error) {
+func (s *Service) start(ctx context.Context, user int64, key string, input domain.MenuInput, actor store.PersonalActor, job *plannerJob) (domain.Operation, error) {
+	if job == nil && s.options.RequirePlannerPermission {
+		return domain.Operation{}, store.ErrPlannerPermission
+	}
 	if input.Validate() != nil || !keyPattern.MatchString(key) {
 		return domain.Operation{}, providers.Failure("invalid_input")
 	}
@@ -133,6 +148,9 @@ func (s *Service) start(ctx context.Context, user int64, key string, input domai
 	var existing store.Generation
 	err := s.store.DB.WithContext(ctx).Where("user_id = ? AND request_key = ?", user, key).First(&existing).Error
 	if err == nil {
+		if job != nil {
+			return domain.Operation{}, store.ErrPlannerPermission
+		}
 		if existing.RequestHash != requestHash {
 			return domain.Operation{}, providers.Failure("conflict")
 		}
@@ -159,17 +177,37 @@ func (s *Service) start(ctx context.Context, user int64, key string, input domai
 			}
 			return err
 		}
-		shuffle := s.options.Shuffle
-		if shuffle == nil {
-			shuffle = func(d []string) { rand.Shuffle(len(d), func(i, j int) { d[i], d[j] = d[j], d[i] }) }
-		}
-		favorites, err := store.CaptureFavorites(tx, user, input, shuffle, store.PersonalPlanning{Actor: actor, Entitlements: s.options.PersonalEntitlements, Now: time.Now()})
-		if err != nil {
-			return err
-		}
-		var owner store.User
-		if err := tx.First(&owner, user).Error; err != nil {
-			return err
+		var snapshot domain.GenerationRequest
+		if job != nil {
+			var err error
+			snapshot, err = s.plannerSnapshot(tx, actor, key, input)
+			if err != nil {
+				return err
+			}
+			scope, err := s.plannerScope(snapshot, job.images)
+			if err != nil {
+				return err
+			}
+			permission, err := store.AdmitPlannerPermissionIn(tx, job.key, scope, s.plannerClock)
+			if err != nil {
+				return err
+			}
+			job.deadline = permission.Deadline
+			job.preferences = snapshot.Preferences
+		} else {
+			shuffle := s.options.Shuffle
+			if shuffle == nil {
+				shuffle = func(d []string) { rand.Shuffle(len(d), func(i, j int) { d[i], d[j] = d[j], d[i] }) }
+			}
+			favorites, err := store.CaptureFavorites(tx, user, input, shuffle, store.PersonalPlanning{Actor: actor, Entitlements: s.options.PersonalEntitlements, Now: time.Now()})
+			if err != nil {
+				return err
+			}
+			var owner store.User
+			if err := tx.First(&owner, user).Error; err != nil {
+				return err
+			}
+			snapshot = domain.GenerationRequest{MenuInput: input, Preferences: owner.Preferences(), CurrentDate: time.Now().UTC().Format(time.DateOnly), Favorites: favorites}
 		}
 		if err := tx.Create(&row).Error; err != nil {
 			return err
@@ -177,7 +215,7 @@ func (s *Service) start(ctx context.Context, user int64, key string, input domai
 		if err := analytics.SaveGenerationCapture(ctx, tx, row.ID); err != nil {
 			return err
 		}
-		snapshot := domain.GenerationRequest{MenuInput: input, Preferences: owner.Preferences(), CurrentDate: time.Now().UTC().Format(time.DateOnly), OperationID: strconv.FormatInt(row.ID, 10), Favorites: favorites}
+		snapshot.OperationID = strconv.FormatInt(row.ID, 10)
 		b, e := json.Marshal(snapshot)
 		if e != nil {
 			return e
@@ -187,11 +225,26 @@ func (s *Service) start(ctx context.Context, user int64, key string, input domai
 	if err != nil {
 		return domain.Operation{}, err
 	}
+	if job != nil {
+		job.ctx, job.cancel = context.WithDeadline(s.ctx, job.deadline)
+		job.operationID = row.ID
+		job.pending.Store(1)
+		s.plannerJobs[job.key] = job
+		context.AfterFunc(job.ctx, func() {
+			if errors.Is(job.ctx.Err(), context.DeadlineExceeded) {
+				_ = s.failed(row.ID, "interrupted")
+			}
+		})
+	}
 	select {
-	case s.queue <- row.ID:
+	case s.queue <- generationTask{ID: row.ID, Permission: job}:
 		return row.Operation(), nil
 	case <-s.ctx.Done():
-		s.failed(row.ID, "interrupted")
+		if job != nil {
+			delete(s.plannerJobs, job.key)
+			job.cancel()
+		}
+		_ = s.failed(row.ID, "interrupted")
 		return domain.Operation{}, providers.Failure("rate_limited")
 	}
 }
@@ -201,40 +254,48 @@ func (s *Service) worker() {
 		select {
 		case <-s.ctx.Done():
 			return
-		case id := <-s.queue:
-			s.process(id)
+		case task := <-s.queue:
+			s.process(task)
 		}
 	}
 }
-func (s *Service) process(id int64) {
+func (s *Service) process(task generationTask) {
+	id, job := task.ID, task.Permission
+	defer s.finishPlanner(job)
 	start := time.Now()
 	defer func() {
 		if recover() != nil {
-			s.failed(id, "internal")
+			_ = s.failed(id, "internal")
 			s.options.Logger.Error("generation worker failed", "operationId", id)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(s.ctx, s.options.Timeout)
+	parent := s.ctx
+	if job != nil {
+		parent = job.ctx
+	}
+	ctx, cancel := context.WithTimeout(parent, s.options.Timeout)
 	defer cancel()
 	var row store.Generation
 	if err := s.store.DB.WithContext(ctx).First(&row, id).Error; err != nil {
+		s.failGenerationStart(ctx, id)
 		return
 	}
 	claimed := s.store.DB.WithContext(ctx).Model(&store.Generation{}).Where("id = ? AND status = ?", id, "queued").Updates(map[string]any{"status": "running", "stage": "generating"})
 	if claimed.Error != nil || claimed.RowsAffected != 1 {
 		if claimed.Error != nil {
-			s.failed(id, "storage_unavailable")
+			s.failGenerationStart(ctx, id)
 		}
 		return
 	}
 	var request domain.GenerationRequest
 	if json.Unmarshal([]byte(row.RequestJSON), &request) != nil {
-		s.failed(id, "provider_invalid")
+		_ = s.failed(id, "provider_invalid")
 		return
 	}
 	if s.options.Lifecycle != nil {
 		tracked, release, err := s.options.Lifecycle.TrackAccountWork(ctx, row.UserID)
 		if err != nil {
+			s.failGenerationStart(ctx, id)
 			return
 		}
 		defer release()
@@ -246,22 +307,19 @@ func (s *Service) process(id int64) {
 		}
 	}
 	s.options.Logger.Info("generation stage", "operationId", id, "stage", "generating", "model", s.options.Model)
-	providerRequest := request
-	providerRequest.Favorites = nil
-	providerRequest.FavoriteRevisions = nil
-	providerRequest.Dates = []string{}
-	captured := map[string]bool{}
-	for _, f := range request.Favorites {
-		captured[f.Date] = true
-	}
-	for _, date := range request.Dates {
-		if !captured[date] {
-			providerRequest.Dates = append(providerRequest.Dates, date)
-		}
+	ctx = s.withPlannerDispatch(ctx, job)
+	providerRequest := plannerProviderRequest(request)
+	captured := make(map[string]bool, len(request.Favorites))
+	for _, favorite := range request.Favorites {
+		captured[favorite.Date] = true
 	}
 	var recipes []domain.RecipeContent
 	var err error
 	if len(providerRequest.Dates) > 0 {
+		if err := s.plannerDispatch(ctx, job, providers.PlannerTextDispatch); err != nil {
+			_ = s.failed(id, "interrupted")
+			return
+		}
 		recipes, err = s.provider.Generate(ctx, providerRequest)
 	}
 	if err != nil {
@@ -273,34 +331,40 @@ func (s *Service) process(id int64) {
 		if errors.Is(err, context.DeadlineExceeded) {
 			code = "provider_timeout"
 		}
-		if s.ctx.Err() != nil {
+		if s.ctx.Err() != nil || job != nil && job.ctx.Err() != nil {
 			code = "interrupted"
 		}
-		s.failed(id, code)
+		_ = s.failed(id, code)
+		return
+	}
+	if job != nil && ctx.Err() != nil {
+		_ = s.failed(id, "interrupted")
 		return
 	}
 	if len(recipes) != len(providerRequest.Dates) {
-		s.failed(id, "provider_invalid")
+		_ = s.failed(id, "provider_invalid")
 		return
 	}
 	for _, r := range recipes {
 		if r.Validate(request.MenuInput, request.Preferences) != nil {
-			s.failed(id, "provider_invalid")
+			_ = s.failed(id, "provider_invalid")
 			return
 		}
 	}
 	if err = s.store.DB.WithContext(ctx).Model(&store.Generation{}).Where("id = ? AND user_id = ? AND status = ?", id, row.UserID, "running").Update("stage", "saving").Error; err != nil {
-		s.failed(id, "storage_unavailable")
+		s.failGenerationStart(ctx, id)
 		return
 	}
-	menu, err := s.store.SaveMenu(ctx, row.UserID, id, request.MenuInput, recipes, s.options.PersonalEntitlements)
+	menu, err := s.publishPlannerMenu(ctx, job, row, request.MenuInput, recipes)
 	if err != nil {
-		if errors.Is(err, domain.ErrMenuExists) {
-			s.failed(id, "menu_exists")
+		if errors.Is(err, store.ErrPlannerPermission) || job != nil && ctx.Err() != nil {
+			_ = s.failed(id, "interrupted")
+		} else if errors.Is(err, domain.ErrMenuExists) {
+			_ = s.failed(id, "menu_exists")
 		} else if errors.Is(err, store.ErrPersonalPermission) {
-			s.failed(id, "premium_required")
+			_ = s.failed(id, "premium_required")
 		} else {
-			s.failed(id, "storage_unavailable")
+			_ = s.failed(id, "storage_unavailable")
 		}
 		return
 	}
@@ -316,26 +380,40 @@ func (s *Service) process(id int64) {
 		if e != nil {
 			continue
 		}
-		task := imageTask{Owner: row.UserID, ID: recipeID, Content: content}
-		if s.images == nil {
+		task := imageTask{Owner: row.UserID, ID: recipeID, Content: content, Permission: job}
+		if s.images == nil || job != nil && !job.images {
 			s.saveImage(task, providers.ImageResult{}, errors.New("image provider unavailable"))
 			continue
+		}
+		if job != nil {
+			job.pending.Add(1)
 		}
 		select {
 		case s.imageQueue <- task:
 		default:
+			s.finishPlanner(job)
 			s.saveImage(task, providers.ImageResult{}, errors.New("image queue full"))
 		}
 	}
 }
-func (s *Service) failed(id int64, code string) {
+func (s *Service) failGenerationStart(ctx context.Context, id int64) {
+	if ctx.Err() != nil {
+		_ = s.failed(id, "interrupted")
+		return
+	}
+	_ = s.failed(id, "storage_unavailable")
+}
+
+func (s *Service) failed(id int64, code string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	err := s.store.DB.WithContext(ctx).Model(&store.Generation{}).Where("id = ? AND status IN ?", id, []string{"queued", "running"}).Updates(map[string]any{"status": "failed", "stage": "failed", "error_code": code, "error_message": providers.PublicMessage(code)}).Error
-	s.options.Logger.Info("generation stage", "operationId", id, "stage", "failed", "code", code)
-	if err != nil {
+	result := s.store.DB.WithContext(ctx).Model(&store.Generation{}).Where("id = ? AND status IN ?", id, []string{"queued", "running"}).Updates(map[string]any{"status": "failed", "stage": "failed", "error_code": code, "error_message": providers.PublicMessage(code)})
+	if result.Error != nil {
 		s.options.Logger.Error("could not record generation outcome", "operationId", id)
+	} else if result.RowsAffected == 1 {
+		s.options.Logger.Info("generation stage", "operationId", id, "stage", "failed", "code", code)
 	}
+	return result.Error
 }
 func (s *Service) imageWorker() {
 	for {
@@ -348,13 +426,23 @@ func (s *Service) imageWorker() {
 	}
 }
 func (s *Service) processImage(task imageTask) {
+	defer s.finishPlanner(task.Permission)
 	defer func() {
 		if recover() != nil {
 			s.saveImage(task, providers.ImageResult{}, errors.New("image worker failed"))
 		}
 	}()
-	ctx, cancel := context.WithTimeout(s.ctx, 45*time.Second)
+	parent := s.ctx
+	if task.Permission != nil {
+		parent = task.Permission.ctx
+	}
+	ctx, cancel := context.WithTimeout(parent, 45*time.Second)
 	defer cancel()
+	ctx = s.withPlannerDispatch(ctx, task.Permission)
+	if err := s.plannerDispatch(ctx, task.Permission, providers.PlannerImageDispatch); err != nil {
+		s.saveImage(task, providers.ImageResult{}, err)
+		return
+	}
 	var intent *store.LifecycleWork
 	if s.options.Lifecycle != nil {
 		work, err := s.options.Lifecycle.ReserveRecipeImage(ctx, task.Owner, task.ID, assetProviderBinding(s.options.AssetProvider))
@@ -373,10 +461,34 @@ func (s *Service) processImage(task imageTask) {
 		}
 		defer release()
 		ctx = providers.WithUploadIntent(tracked, work.Target, func(begin context.Context) error {
+			if task.Permission != nil {
+				return s.options.Lifecycle.BeginPlannerImageUpload(begin, work.ID, work.Target)
+			}
 			return s.options.Lifecycle.BeginImageUpload(begin, work.ID, work.Target)
 		})
 	}
 	result, err := s.images.Image(ctx, task.Content)
+	if task.Permission != nil {
+		confirmed := intent != nil && err == nil && result.PublicID == intent.Target
+		if err == nil {
+			err = s.publishPlannerImage(ctx, task, result, intent)
+		}
+		if intent != nil {
+			persist, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err == nil {
+				if finishErr := s.options.Lifecycle.FinishImageUpload(persist, intent.ID, confirmed); finishErr != nil {
+					s.options.Logger.Error("could not record published planner image", "mealId", task.ID)
+				}
+			} else if abandonErr := s.options.Lifecycle.AbandonPlannerImageUpload(persist, intent.ID, confirmed); abandonErr != nil {
+				s.options.Logger.Error("could not record abandoned planner image", "mealId", task.ID)
+			}
+		}
+		if err != nil {
+			s.saveImage(task, providers.ImageResult{}, err)
+		}
+		return
+	}
 	if intent != nil {
 		confirmed := err == nil && result.PublicID == intent.Target
 		persist, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -389,12 +501,16 @@ func (s *Service) processImage(task imageTask) {
 	}
 	s.saveImage(task, result, err)
 }
+func validPlannedImage(result providers.ImageResult) bool {
+	u, err := url.Parse(result.URL)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && result.PublicID != ""
+}
+
 func (s *Service) saveImage(task imageTask, result providers.ImageResult, imageError error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	updates := map[string]any{"image_status": "unavailable"}
-	u, err := url.Parse(result.URL)
-	if imageError == nil && err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && result.PublicID != "" {
+	if imageError == nil && validPlannedImage(result) {
 		updates = map[string]any{"image_status": "ready", "recipeimg": result.URL, "cloudinary_public_id": result.PublicID}
 	}
 	code := ""
@@ -405,7 +521,7 @@ func (s *Service) saveImage(task imageTask, result providers.ImageResult, imageE
 		code = "image_unavailable"
 	}
 	s.options.Logger.Info("recipe image stage", "mealId", task.ID, "stage", updates["image_status"], "code", code)
-	if err = s.store.DB.WithContext(ctx).Model(&store.Meal{}).Where("meal_id = ? AND creator_id = ? AND image_status = ?", task.ID, task.Owner, "pending").Updates(updates).Error; err != nil {
+	if err := s.store.DB.WithContext(ctx).Model(&store.Meal{}).Where("meal_id = ? AND creator_id = ? AND image_status = ?", task.ID, task.Owner, "pending").Updates(updates).Error; err != nil {
 		s.options.Logger.Error("could not record image outcome", "mealId", task.ID)
 	}
 }

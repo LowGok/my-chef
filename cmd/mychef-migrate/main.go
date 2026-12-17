@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/LowGok/my-chef/internal/auth"
+	"github.com/LowGok/my-chef/internal/billing"
 	"github.com/LowGok/my-chef/internal/config"
 	"github.com/LowGok/my-chef/internal/email/mailqueue"
 	"github.com/LowGok/my-chef/internal/importer"
@@ -33,7 +34,7 @@ func main() {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: mychef-migrate up|import|backup|restore --db PATH")
+		return fmt.Errorf("usage: mychef-migrate up|import|backup|restore|premium-journal-up --db PATH")
 	}
 	flags := flag.NewFlagSet(os.Args[1], flag.ContinueOnError)
 	path := flags.String("db", "", "SQLite path")
@@ -41,14 +42,45 @@ func run() error {
 	schema := flags.String("schema", "public", "source schema")
 	file := flags.String("file", "", "backup destination or restore source")
 	lifecycle := flags.String("lifecycle-db", os.Getenv("MYCHEF_LIFECYCLE_DB"), "independent lifecycle journal path")
+	var appSandboxStore billing.Store
+	flags.Func("app-sandbox-billing-store", "restore only: require the Pilot completion journal for apple or play", func(value string) error {
+		if os.Args[1] != "restore" {
+			return errors.New("requires restore")
+		}
+		if appSandboxStore != "" {
+			return errors.New("may be specified only once")
+		}
+		switch billing.Store(value) {
+		case billing.Apple, billing.Play:
+			appSandboxStore = billing.Store(value)
+			return nil
+		default:
+			return errors.New("expected apple or play")
+		}
+	})
 	if err := flags.Parse(os.Args[2:]); err != nil {
 		return err
+	}
+	if os.Args[1] == "restore" && flags.NArg() != 0 {
+		return errors.New("restore does not accept positional arguments")
 	}
 	if *path == "" {
 		return fmt.Errorf("--db is required")
 	}
 	if *lifecycle == "" {
 		*lifecycle = *path + ".lifecycle"
+	}
+	if os.Args[1] == "premium-journal-up" {
+		if flags.NArg() != 0 {
+			return errors.New("premium-journal-up does not accept positional arguments")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := store.MigratePremiumJournal(ctx, *path, *lifecycle); err != nil {
+			return err
+		}
+		fmt.Println("Verified Premium journal schema is ready.")
+		return nil
 	}
 	if os.Args[1] == "backup" || os.Args[1] == "restore" {
 		if *file == "" {
@@ -61,10 +93,15 @@ func run() error {
 			if err != nil {
 				return err
 			}
-			options := store.AccountRestoreOptions{JournalPath: *lifecycle, TraceRoot: os.Getenv("MYCHEF_TRACE_DIR"), Cleanup: func(ctx context.Context, tx *gorm.DB, u store.User) error {
-				manager := &auth.Manager{RecoveryRateKey: settings.RateKey}
-				return manager.EraseAccountLinks(ctx, tx, u, time.Now().UTC())
-			}}
+			options := store.AccountRestoreOptions{
+				JournalPath:            *lifecycle,
+				TraceRoot:              os.Getenv("MYCHEF_TRACE_DIR"),
+				AppSandboxBillingStore: appSandboxStore,
+				Cleanup: func(ctx context.Context, tx *gorm.DB, u store.User) error {
+					manager := &auth.Manager{RecoveryRateKey: settings.RateKey}
+					return manager.EraseAccountLinks(ctx, tx, u, time.Now().UTC())
+				},
+			}
 			if len(settings.RateKey) == 32 {
 				key, err := store.DeriveNewsletterIdentityKey(settings.RateKey)
 				if err != nil {

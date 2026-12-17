@@ -60,7 +60,7 @@ var accountExportParts = []exportPart{
 	{Name: "newsletter.json", Query: `SELECT status,locale,consent_version AS consentVersion,source,requested_unix AS requestedUnix,confirmed_unix AS confirmedUnix,withdrawn_unix AS withdrawnUnix FROM newsletter_subscriptions WHERE user_id=?`},
 	{Name: "newsletter-proofs.json", Query: `SELECT purpose,created_unix AS createdUnix,expires_unix AS expiresUnix,consumed_unix AS consumedUnix FROM newsletter_proofs WHERE user_id=? ORDER BY created_unix,purpose`},
 	{Name: "analytics.json"},
-	{Name: "weekly-reminders.json", Query: `SELECT p.zone,p.current_enabled AS currentEnabled,p.advance_enabled AS advanceEnabled,p.advance_day AS advanceWeekday,p.advance_minute AS advanceMinute FROM reminder_preferences p JOIN account_incarnations a ON a.incarnation=p.incarnation WHERE a.user_id=?`},
+	{Name: "weekly-reminders.json", Query: `SELECT p.zone,p.current_enabled AS currentEnabled,p.advance_enabled AS advanceEnabled,p.advance_day AS advanceWeekday,p.advance_minute AS advanceMinute,p.public_app AS publicApp FROM reminder_preferences p JOIN account_incarnations a ON a.incarnation=p.incarnation WHERE a.user_id=? ORDER BY p.public_app`},
 	{Name: "entitlements.json", Query: `SELECT CASE WHEN g.source='fixture' THEN 'fixture' ELSE 'other' END AS source,
 g.starts_ns AS startsNanoseconds,g.ends_ns AS endsNanoseconds,g.revoked_ns AS revokedNanoseconds
 FROM entitlement_grants g JOIN account_incarnations a ON a.incarnation=g.incarnation
