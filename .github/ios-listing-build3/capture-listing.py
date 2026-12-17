@@ -17,7 +17,7 @@ import tempfile
 
 DEVICES = {
     "iphone": {
-        "iPhone 16 Pro": (1206, 2622), "iPhone 15 Pro": (1179, 2556),
+        "iPhone 16 Pro": (1206, 2622),
     },
     "ipad": {
         "iPad Pro 13-inch (M4)": (2064, 2752),
@@ -66,7 +66,7 @@ def run_identity():
     refs = dict(toolingHead=pull["head"]["sha"], baseHead=pull["base"]["sha"], mergeSha=os.environ["GITHUB_SHA"])
     run = os.environ["GITHUB_RUN_ID"]
     if not (number == 58 and event["action"] == "labeled"
-            and event["label"]["name"] == "native-listing-build3-iphone-shopping-r9"
+            and event["label"]["name"] == "native-listing-build3-iphone-shopping-intel-r10"
             and os.environ["GITHUB_RUN_ATTEMPT"] == "1"
             and os.environ["GITHUB_REF"] == f"refs/pull/{number}/merge"
             and re.fullmatch(r"[1-9][0-9]*", run)

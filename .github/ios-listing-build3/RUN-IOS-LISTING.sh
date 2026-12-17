@@ -6,7 +6,7 @@ root=$(cd -- "${1:?clean exact Build 3 checkout}" && pwd -P)
 output=${2:?new absolute screenshot output path on ephemeral runner}
 source=08c9c11b2720f913b0a4ecd9a7784680d2b2b5eb
 [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_REPOSITORY:-}" == LowGok/my-chef ]]
-[[ $(uname -s) == Darwin && $(uname -m) == arm64 && "$output" == "$RUNNER_TEMP/"* ]]
+[[ $(uname -s) == Darwin && $(uname -m) == x86_64 && "$output" == "$RUNNER_TEMP/"* ]]
 [[ $(git -C "$root" rev-parse HEAD) == "$source" && -z $(git -C "$root" status --porcelain --untracked-files=all) ]]
 (cd "$packet" && /usr/bin/shasum -a 256 -c SHA256SUMS)
 export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
@@ -50,5 +50,5 @@ PY
   CODE_SIGN_ENTITLEMENTS=App/AppIdentity.entitlements ASSETCATALOG_COMPILER_APPICON_NAME=AppIconPublic \
   "MYCHEF_SIMULATOR_LDFLAGS=-Wl,-sectcreate,__TEXT,__entitlements,$build/simulator-entitlements.plist" build)
 app="$build/derived/Build/Products/Release-iphonesimulator/App.app"
-xcrun lipo "$app/App" -verify_arch arm64
+xcrun lipo "$app/App" -verify_arch x86_64
 python3 -B "$packet/capture-listing.py" "$root" "$app" "$output" "$packet/production-bundle-manifest.json"
