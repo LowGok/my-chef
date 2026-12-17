@@ -25,6 +25,7 @@ var resetRuntimeWorkSQL = []string{
 	`DELETE FROM billing_runtime_proofs`,
 	`DELETE FROM billing_cancel_challenges`,
 	`DELETE FROM billing_apple_enrollments`,
+	`DELETE FROM billing_public_apple_launch_challenges`,
 	`UPDATE billing_play_polls SET lease='',lease_ns=0,due_ns=0`,
 	`UPDATE billing_play_notices SET lease='',lease_ns=0 WHERE state='ready'`,
 	`UPDATE billing_apple_notices SET lease='',lease_ns=0 WHERE state='ready'`,
@@ -58,7 +59,8 @@ func checkRuntimeStorage(ctx context.Context, db interface {
 	// Compile the actual writes against the bound schema. Preparation
 	// checks the referenced columns and conflict targets without stepping
 	// any of the statements on the read-only restore connection.
-	for _, query := range append([]string{advanceRuntimeSQL}, resetRuntimeWorkSQL...) {
+	for _, query := range append([]string{advanceRuntimeSQL, savePublicAppleLaunchChallengeSQL,
+		consumePublicAppleLaunchChallengeSQL, savePublicApplePermitSQL}, resetRuntimeWorkSQL...) {
 		stmt, err := db.PrepareContext(ctx, query)
 		if err != nil {
 			return ErrStoreUnavailable
@@ -74,15 +76,12 @@ func checkRuntimeStorage(ctx context.Context, db interface {
 // generation is never copied into an app snapshot. Previously verified sale
 // records stay intact, but a new runtime requires a fresh provider lookup.
 func StartRuntime(ctx context.Context, db *sql.DB) (*Journal, error) {
-	if err := CheckStorage(ctx, db); err != nil {
-		return nil, err
-	}
 	generation, err := binding()
 	if err != nil {
 		return nil, err
 	}
 	err = transaction(ctx, db, func(tx *sql.Tx) error {
-		if err := requireRuntimeRegistry(ctx, tx); err != nil {
+		if err := checkRuntimeStorage(ctx, tx); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, advanceRuntimeSQL, generation); err != nil {

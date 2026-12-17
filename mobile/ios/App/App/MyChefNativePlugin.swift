@@ -346,6 +346,10 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
         CAPPluginMethod(name: "pickPhotos", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "saveExport", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "openExternal", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "restorePublicSubscription", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "readPublicAppleOffers", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "purchasePublicAppleSubscription", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "invalidatePublicAppleCheckout", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "publicImage", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "cancelMedia", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "request", returnType: CAPPluginReturnPromise),
@@ -356,6 +360,9 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
     private var shopping: ProtectedShopping?
     private var media: NativeMedia?
     private var runtimeObserver: NSObjectProtocol?
+    private var appleCheckoutObserver: NSObjectProtocol?
+    private var appleCheckoutGeneration = UUID()
+    @MainActor private var appleCheckout: PublicAppleCheckout?
     private var origin: String?
     private var identityLane: String { getConfig().getString("identityLane") ?? "preview" }
 
@@ -373,6 +380,7 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
     private let safeResponseHeaders: Set<String> = ["content-type", "content-disposition", "date", "etag", "x-mychef-user", "retry-after"]
     private var http: URLSession?
     private let reviewer = PublicReviewerClient()
+    @MainActor private var publicSubscriptionRestorePending = false
     private func configureHTTP() {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil; config.httpShouldSetCookies = false; config.urlCache = nil
@@ -389,6 +397,11 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
                                              lane: identityLane,
                                              value: getConfig().getString("apiOrigin") ?? "")
         if origin != nil { configureHTTP() }
+        if NativeAppIdentity.isPublic(identityLane) {
+            appleCheckoutObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification, object: nil, queue: nil
+            ) { [weak self] _ in self?.retireAppleCheckout() }
+        }
     }
     @objc func readRuntime(_ call: CAPPluginCall) {
         DispatchQueue.main.async { [self] in
@@ -495,6 +508,9 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
     }
     @objc func writePublicRefresh(_ call: CAPPluginCall) {
         guard NativeAppIdentity.isPublic(identityLane) else { call.reject("Protected device storage is unavailable", "native_storage"); return }
+        if call.options["value"] is NSNull, call.options["expected"] == nil {
+            retireAppleCheckout()
+        }
         writeRefreshValue(call, publicLane: true)
     }
     private func readRefreshValue(_ call: CAPPluginCall, publicLane: Bool) {
@@ -515,7 +531,10 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
                     guard publicLane, input is NSNull, let expected = conditional as? String,
                           expected.range(of: #"\A[a-f0-9]{64}\z"#, options: .regularExpression) != nil
                     else { throw NativeFailure.invalid }
-                    if try refresh!.read() == expected { try refresh!.write(nil) }
+                    if try refresh!.read() == expected {
+                        retireAppleCheckout()
+                        try refresh!.write(nil)
+                    }
                 } else {
                     try refresh!.write(input as? String)
                 }
@@ -551,12 +570,28 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
                 }
             }
             let ordinary = path.hasPrefix(NativeAppIdentity.ordinaryPrefix)
-            let routed = ordinary
-                ? NativeAppIdentity.publicOrdinaryPath(lane: identityLane, method: method, logicalPath: path)
-                : NativeAppIdentity.apiPath(lane: identityLane, logicalPath: path)
+            if ordinary, method == "POST", ["login", "refresh", "logout", "account/deletion", "account/password", "email/verification/confirm"]
+                .contains(where: { path == NativeAppIdentity.ordinaryPrefix + $0 }) {
+                retireAppleCheckout()
+            }
+            let subscriber = path.hasPrefix(NativeAppIdentity.subscriberPrefix)
+            let routed: String?
+            if subscriber {
+                routed = NativeAppIdentity.publicSubscriberStatusPath(lane: identityLane, method: method, logicalPath: path)
+            } else if ordinary {
+                routed = NativeAppIdentity.publicOrdinaryPath(lane: identityLane, method: method, logicalPath: path)
+            } else {
+                routed = NativeAppIdentity.apiPath(lane: identityLane, logicalPath: path)
+            }
             guard let routed, let target = URL(string: origin + routed) else { throw NativeFailure.invalid }
             let encodedBody = call.getString("body")
-            if !ordinary && !NativeAppIdentity.allowsPublicProbe(lane: identityLane, method: method, path: path,
+            if subscriber {
+                guard headers.count == 2, headers["accept"] as? String == "application/json",
+                      headers["content-type"] as? String == "application/json", let encodedBody,
+                      !encodedBody.isEmpty, encodedBody.utf8.count <= 5464
+                else { throw NativeFailure.invalid }
+            }
+            if !ordinary && !subscriber && !NativeAppIdentity.allowsPublicProbe(lane: identityLane, method: method, path: path,
                                                    headerNames: headers.keys.map { $0.lowercased() }, body: encodedBody) {
                 let headerNames = headers.keys.map { $0.lowercased() }
                 Task { [reviewer] in
@@ -581,7 +616,7 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
             }
             if let encoded = encodedBody {
                 guard encoded.count <= 32 * 1024 * 1024,
-                      let bytes = Data(base64Encoded: encoded), bytes.count <= 24 * 1024 * 1024,
+                      let bytes = Data(base64Encoded: encoded), bytes.count <= (subscriber ? 4096 : 24 * 1024 * 1024),
                       method != "GET", method != "HEAD" else { throw NativeFailure.invalid }
                 request.httpBody = bytes
             }
@@ -969,6 +1004,101 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
             }
         } catch { call.reject("This link could not be opened", "native_media") }
     }
+    private func retireAppleCheckout() {
+        lock.lock()
+        appleCheckoutGeneration = UUID()
+        lock.unlock()
+    }
+
+    private func checkoutGeneration() -> UUID {
+        lock.lock()
+        defer { lock.unlock() }
+        return appleCheckoutGeneration
+    }
+
+    @MainActor private func publicAppleCheckoutContext(_ call: CAPPluginCall, generation: UUID) throws
+        -> (client: PublicAppleCheckout, bearer: String, owner: String, isCurrent: @MainActor () -> Bool) {
+        guard NativeAppIdentity.isPublic(identityLane), let origin,
+              let bearer = call.getString("accessToken"), let owner = call.getString("owner")
+        else { throw NativeFailure.invalid }
+        let current: @MainActor () -> Bool = { [weak self] in
+            guard let self, self.checkoutGeneration() == generation,
+                  UIApplication.shared.applicationState == .active
+            else { return false }
+            return self.bridge?.viewController?.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive
+        }
+        guard current() else { throw NativeFailure.invalid }
+        if let appleCheckout { return (appleCheckout, bearer, owner, current) }
+        let client = try PublicAppleCheckout(lane: identityLane, origin: origin)
+        appleCheckout = client
+        return (client, bearer, owner, current)
+    }
+
+    @objc func readPublicAppleOffers(_ call: CAPPluginCall) {
+        let generation = checkoutGeneration()
+        Task { @MainActor [self] in
+            do {
+                let context = try publicAppleCheckoutContext(call, generation: generation)
+                let plans = try await context.client.availableOffers(bearer: context.bearer, owner: context.owner,
+                                                                     generation: generation, isCurrent: context.isCurrent)
+                guard context.isCurrent() else { throw NativeFailure.invalid }
+                if let plans {
+                    let displayed = plans.offers.map { ["interval": $0.interval.rawValue, "priceMicros": $0.priceMicros] as [String: Any] }
+                    nativeReply(call, ["terms": ["owner": context.owner, "currency": "EUR", "offers": displayed,
+                                                 "ticket": plans.ticket]])
+                } else {
+                    nativeReply(call, ["terms": NSNull()])
+                }
+            } catch {
+                call.reject("Subscription plans are unavailable", "native_subscription_offers")
+            }
+        }
+    }
+
+    @objc func purchasePublicAppleSubscription(_ call: CAPPluginCall) {
+        let generation = checkoutGeneration()
+        Task { @MainActor [self] in
+            do {
+                let context = try publicAppleCheckoutContext(call, generation: generation)
+                guard let ticket = call.getString("ticket"),
+                      let interval = call.getString("interval").flatMap(PublicAppleCheckout.Interval.init(rawValue:)),
+                      let priceMicros = call.options["priceMicros"] as? Int
+                else { throw NativeFailure.invalid }
+                let offer = PublicAppleCheckout.DisplayedOffer(interval: interval, priceMicros: priceMicros)
+                let result = try await context.client.purchase(ticket: ticket, offer: offer, bearer: context.bearer,
+                                                               owner: context.owner, generation: generation,
+                                                               isCurrentForeground: context.isCurrent)
+                guard context.isCurrent() else { throw NativeFailure.invalid }
+                nativeReply(call, ["status": result.rawValue])
+            } catch {
+                call.reject("Subscription purchase is unavailable", "native_subscription_purchase")
+            }
+        }
+    }
+
+    @objc func invalidatePublicAppleCheckout(_ call: CAPPluginCall) {
+        if NativeAppIdentity.isPublic(identityLane) { retireAppleCheckout() }
+        nativeReply(call)
+    }
+
+    @objc func restorePublicSubscription(_ call: CAPPluginCall) {
+        Task { @MainActor [self] in
+            guard NativeAppIdentity.isPublic(identityLane), origin == "https://mychef.dev",
+                  !publicSubscriptionRestorePending, let email = call.getString("email"),
+                  let password = call.getString("password") else {
+                call.reject("Subscription restore is unavailable", "native_subscription_restore")
+                return
+            }
+            publicSubscriptionRestorePending = true
+            defer { publicSubscriptionRestorePending = false }
+            do {
+                let restored = try await PublicAppleSubscriberRecovery.restore(email: email, password: password)
+                nativeReply(call, ["restored": restored])
+            } catch {
+                call.reject("Subscription restore is unavailable", "native_subscription_restore")
+            }
+        }
+    }
     @objc func publicImage(_ call: CAPPluginCall) {
         guard let http = http, let value = call.getString("url"), value.count <= 4096, let parts = URLComponents(string: value),
               parts.scheme == "https", parts.host == "res.cloudinary.com", parts.user == nil, parts.password == nil,
@@ -999,6 +1129,9 @@ public class MyChefNativePlugin: CAPPlugin, CAPBridgedPlugin, URLSessionDataDele
     func shutdown() {
         if let runtimeObserver = runtimeObserver { NotificationCenter.default.removeObserver(runtimeObserver) }
         runtimeObserver = nil;
+        if let appleCheckoutObserver { NotificationCenter.default.removeObserver(appleCheckoutObserver) }
+        appleCheckoutObserver = nil
+        retireAppleCheckout()
         cancelAppleReminderWork()
         http?.invalidateAndCancel()
         lock.lock()

@@ -14,12 +14,16 @@ import (
 // Credential requests reject malformed Unicode rather than silently replacing
 // it. Keep decoder errors private because they can contain request text.
 func (a *API) decodeCredentials(w http.ResponseWriter, r *http.Request, dst any) bool {
+	return a.decodeCredentialsLimit(w, r, dst, 64*1024)
+}
+
+func (a *API) decodeCredentialsLimit(w http.ResponseWriter, r *http.Request, dst any, maximum int64) bool {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		a.fail(w, r, http.StatusBadRequest, "invalid_input", "Send a JSON request.")
 		return false
 	}
-	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024))
+	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maximum))
 	if err != nil || jsonv2.Unmarshal(payload, dst, jsonv2.RejectUnknownMembers(true)) != nil {
 		a.fail(w, r, http.StatusBadRequest, "invalid_input", "Check the request fields, encoding and size.")
 		return false

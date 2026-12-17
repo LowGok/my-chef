@@ -11,6 +11,7 @@ import (
 )
 
 type providerSubmissionKey struct{}
+type providerAdmissionAtWriteKey struct{}
 type providerSubmission func(context.Context) (func(), error)
 
 // WithProviderSubmission adds the app server's admission check for one
@@ -39,27 +40,69 @@ func requestProviderProof(ctx context.Context, receipt string, verify func(conte
 	return verify(ctx, receipt)
 }
 
-func submitProviderRequest(client *http.Client, req *http.Request) (*http.Response, error) {
-	ctx := req.Context()
-	begin, _ := ctx.Value(providerSubmissionKey{}).(providerSubmission)
-	if begin == nil {
-		return client.Do(req)
+type providerSubmissionLease struct {
+	mu       sync.Mutex
+	release  func()
+	finished bool
+}
+
+func (l *providerSubmissionLease) admit(ctx context.Context, begin providerSubmission) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	release, err := begin(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var once sync.Once
-	finished := func() { once.Do(release) }
-	defer finished()
+	if release == nil {
+		return ErrStoreUnavailable
+	}
+	l.mu.Lock()
+	if l.finished || ctx.Err() != nil {
+		l.mu.Unlock()
+		release()
+		return ErrStoreUnavailable
+	}
+	l.release = release
+	l.mu.Unlock()
+	return nil
+}
 
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok {
-		// In-process transports are injected by tests. They have no wire
-		// send to observe, so hold the fence for their whole invocation.
+func (l *providerSubmissionLease) finish() {
+	l.mu.Lock()
+	l.finished = true
+	release := l.release
+	l.release = nil
+	l.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+func submitProviderRequest(client *http.Client, req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	begin, _ := ctx.Value(providerSubmissionKey{}).(providerSubmission)
+	if isPublicAppleFinish(ctx) && (begin == nil || !appleFinishRequest(req)) {
+		return nil, ErrPurchaseBinding
+	}
+	if begin == nil {
 		return client.Do(req)
 	}
-	bodyless := req.Body == nil && req.ContentLength == 0 && (req.Method == http.MethodGet || appleSandboxFinishRequest(req))
+	lease := new(providerSubmissionLease)
+	defer lease.finish()
+
+	transport, realTransport := client.Transport.(*http.Transport)
+	late, _ := ctx.Value(providerAdmissionAtWriteKey{}).(bool)
+	if !late || !realTransport {
+		if err := lease.admit(ctx, begin); err != nil {
+			return nil, err
+		}
+	}
+	if !realTransport {
+		// Fixture transports have no wire write. Fence their whole invocation.
+		return client.Do(req)
+	}
+	bodyless := req.Body == nil && req.ContentLength == 0 && (req.Method == http.MethodGet || appleFinishRequest(req))
 	fixedBody := req.Method == http.MethodPost && req.Body != nil && req.ContentLength > 0
 	if (!bodyless && !fixedBody) || len(req.TransferEncoding) != 0 || len(req.Trailer) != 0 ||
 		req.Header.Get("Expect") != "" || req.Header.Get("Transfer-Encoding") != "" ||
@@ -122,10 +165,14 @@ func submitProviderRequest(client *http.Client, req *http.Request) (*http.Respon
 			return nil, err
 		}
 		wire = conn
-		return &providerSubmissionConn{Conn: conn, remaining: req.ContentLength, finish: func() {
+		guarded := &providerSubmissionConn{Conn: conn, remaining: req.ContentLength, finish: func() {
 			submitted.Store(true)
-			finished()
-		}}, nil
+			lease.finish()
+		}}
+		if late {
+			guarded.admit = func() error { return lease.admit(dialCtx, begin) }
+		}
+		return guarded, nil
 	}
 	scoped := *client
 	scoped.Transport = one
@@ -150,9 +197,26 @@ func submitProviderRequest(client *http.Client, req *http.Request) (*http.Respon
 	return response, err
 }
 
-func appleSandboxFinishRequest(req *http.Request) bool {
+type publicAppleFinishKey struct{}
+
+func withPublicAppleFinish(ctx context.Context) context.Context {
+	return context.WithValue(ctx, publicAppleFinishKey{}, true)
+}
+
+func isPublicAppleFinish(ctx context.Context) bool {
+	marked, _ := ctx.Value(publicAppleFinishKey{}).(bool)
+	return marked
+}
+
+func appleFinishRequest(req *http.Request) bool {
+	host := appleSandboxHost
+	if isPublicAppleFinish(req.Context()) {
+		host = appleProductionHost
+	}
 	if req.Method != http.MethodPost || req.URL.Scheme != "https" ||
-		req.URL.Host != appleSandboxHost || req.URL.RawQuery != "" ||
+		req.URL.Host != host || (req.Host != "" && req.Host != host) ||
+		req.Body != nil || req.ContentLength != 0 || len(req.TransferEncoding) != 0 || len(req.Trailer) != 0 ||
+		req.URL.RawQuery != "" ||
 		req.URL.RawPath != "" || req.URL.ForceQuery || req.URL.User != nil || req.URL.Fragment != "" {
 		return false
 	}
@@ -165,10 +229,17 @@ type providerSubmissionConn struct {
 	net.Conn
 	matched   int
 	remaining int64
+	admit     func() error
 	finish    func()
 }
 
 func (c *providerSubmissionConn) Write(data []byte) (int, error) {
+	if c.admit != nil && len(data) != 0 {
+		if err := c.admit(); err != nil {
+			return 0, err
+		}
+		c.admit = nil
+	}
 	n, err := c.Conn.Write(data)
 	const endOfHeaders = "\r\n\r\n"
 	for _, b := range data[:n] {

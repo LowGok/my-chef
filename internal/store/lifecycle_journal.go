@@ -449,6 +449,37 @@ func (j *LifecycleJournal) StartPremiumRuntime(ctx context.Context, primary *Sto
 	}
 	return billing.StartRuntime(ctx, j.store.SQL)
 }
+
+// BeginPremiumAccount protects the original account across a worker commit or
+// the bounded submission of a store completion request. Deletion and
+// restore use the exclusive side of AccountWork.
+func (j *LifecycleJournal) BeginPremiumAccount(ctx context.Context, owner string) (func(), error) {
+	if j == nil || j.app == nil || !opaqueLifecycleID(owner) {
+		return nil, ErrAccountAccess
+	}
+	j.app.AccountWork.RLock()
+	release := j.app.AccountWork.RUnlock
+	if err := j.CheckReady(ctx); err != nil {
+		release()
+		return nil, err
+	}
+	var live bool
+	err := j.app.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_incarnations a JOIN users u ON u.user_id=a.user_id
+ WHERE a.incarnation=? AND u.email_verified_at>0 AND u.isNewsletterOnly=0)`, owner).Scan(&live)
+	if err != nil || !live {
+		release()
+		return nil, ErrAccountAccess
+	}
+	var deleted bool
+	err = j.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM lifecycle_deletions
+ WHERE incarnation=? AND state!='cancelled')`, owner).Scan(&deleted)
+	if err != nil || deleted {
+		release()
+		return nil, ErrAccountAccess
+	}
+	return release, nil
+}
+
 func (j *LifecycleJournal) Close() error {
 	j.app.newsletterJournal.CompareAndSwap(j, nil)
 	j.workMu.Lock()
