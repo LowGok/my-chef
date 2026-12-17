@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,9 +26,13 @@ BINARIES = {
 def bootstrap() -> None:
     CACHE.mkdir(parents=True, exist_ok=True)
     for name, binary in BINARIES.items():
-        if binary.exists():
-            continue
         spec = LOCK[name]
+        if binary.exists():
+            if name != "bun":
+                continue
+            cached = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
+            if cached.returncode == 0 and cached.stdout.strip() == spec["version"]:
+                continue
         archive = CACHE / (name + (".zip" if name == "bun" else ".tar.gz"))
         subprocess.run(["curl", "-4", "--fail", "--location", "--retry", "2", "--max-time", "180", spec["url"], "-o", str(archive)], check=True)
         if hashlib.sha256(archive.read_bytes()).hexdigest() != spec["sha256"]:
@@ -38,8 +43,13 @@ def bootstrap() -> None:
                     target = (CACHE / member.filename).resolve()
                     if not target.is_relative_to(CACHE.resolve()):
                         raise SystemExit("unsafe tool archive")
-                source.extractall(CACHE)
-            binary.chmod(0o755)
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=binary.parent) as directory:
+                    replacement = Path(directory) / binary.name
+                    with source.open(binary.relative_to(CACHE).as_posix()) as member, replacement.open("wb") as target:
+                        shutil.copyfileobj(member, target)
+                    replacement.chmod(0o755)
+                    replacement.replace(binary)
         else:
             with tarfile.open(archive) as source:
                 source.extractall(CACHE, filter="data")
