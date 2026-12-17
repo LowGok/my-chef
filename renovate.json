@@ -5,5 +5,12 @@
     "helpers:pinGitHubActionDigests"
   ],
   "pinDigests": true,
-  "automerge": false
+  "automerge": false,
+  "packageRules": [
+    {
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["/^github\\.com/gen2brain/h265$/"],
+      "postUpdateOptions": ["gomodTidy"]
+    }
+  ]
 }
