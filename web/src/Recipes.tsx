@@ -179,7 +179,7 @@ export function RecipeDetail({
         <p>
           {recipe.source?.kind === "personal"
             ? "User-entered information. Check labels and cross-contamination before cooking."
-            : "AI suggestions cannot guarantee allergy safety."}
+            : "Check ingredient labels and possible cross-contact for allergens."}
         </p>
       </div>
       <div className="recipe-report">

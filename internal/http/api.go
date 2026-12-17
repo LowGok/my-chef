@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,56 +32,67 @@ type Generator interface {
 	Status(context.Context, int64, int64) (domain.Operation, error)
 }
 type Config struct {
-	NewsletterChecks     func(context.Context) map[string]bool
-	Newsletter           *newsletter.Service
-	NewsletterSettings   config.Newsletter
-	NewsletterReady      func(context.Context) bool
-	RecipeImports        *RecipeImportService
-	PersonalRecipes      PersonalRecipeSaver
-	PersonalPhotos       PersonalPhotoReader
-	Lifecycle            *store.LifecycleJournal
-	TraceDir             string
-	AccountMail          bool
-	AccountReady         func(context.Context) bool
-	Origin               string
-	Secure               bool
-	Version              string
-	EmailWebhook         http.Handler
-	FixtureInbox         http.Handler
-	PersonalFixture      http.Handler
-	PersonalEntitlements store.PersonalEntitlementReader
-	Reminders            *store.ReminderSettings
-	TrustedProxies       []netip.Addr
-	EmailRateKey         []byte
-	SignUp               *auth.SignUp
-	Verification         *auth.EmailVerification
-	EmailChange          *auth.EmailChange
-	Recovery             *auth.Recovery
-	EmailReady           func(context.Context) bool
-	FeedbackTo           string
+	NativeAppIngress        bool
+	NewsletterChecks        func(context.Context) map[string]bool
+	Newsletter              *newsletter.Service
+	NewsletterSettings      config.Newsletter
+	NewsletterReady         func(context.Context) bool
+	RecipeImports           *RecipeImportService
+	PersonalRecipes         PersonalRecipeSaver
+	PersonalPhotos          PersonalPhotoReader
+	Lifecycle               *store.LifecycleJournal
+	TraceDir                string
+	AccountMail             bool
+	AccountReady            func(context.Context) bool
+	Origin                  string
+	Secure                  bool
+	Version                 string
+	EmailWebhook            http.Handler
+	FixtureInbox            http.Handler
+	PersonalFixture         http.Handler
+	PersonalEntitlements    store.PersonalEntitlementReader
+	PublicSubscriberBilling *PublicSubscriberBilling
+	Reminders               *store.ReminderSettings
+	TrustedProxies          []netip.Addr
+	EmailRateKey            []byte
+	SignUp                  *auth.SignUp
+	Verification            *auth.EmailVerification
+	EmailChange             *auth.EmailChange
+	Recovery                *auth.Recovery
+	EmailReady              func(context.Context) bool
+	FeedbackTo              string
+
+	AppleReminderVerifier store.AppleReminderVerifier
 }
 type API struct {
-	personalUploads personalUploadGate
-	Store           *store.Store
-	Auth            *auth.Manager
-	Generator       Generator
-	Config          Config
-	Logger          *slog.Logger
-	mu              sync.Mutex
-	limits          map[string]window
-	passwordLimits  passwordLimiter
+	personalUploads     personalUploadGate
+	Store               *store.Store
+	Auth                *auth.Manager
+	Generator           Generator
+	Config              Config
+	Logger              *slog.Logger
+	limits              requestLimits
+	publicBrowserLimits requestLimits
+	publicNativeLimits  requestLimits
+	passwordLimits      passwordLimiter
+}
+type requestLimits struct {
+	mu      sync.Mutex
+	windows map[string]window
 }
 type window struct {
 	start time.Time
 	count int
 }
 type requestContext struct {
-	Session  store.Session
-	Token    string
-	ID       string
-	Native   bool
-	Family   string
-	Platform string
+	PublicBrowser bool
+	Session       store.Session
+	Token         string
+	ID            string
+	Native        bool
+	NativeLane    string
+	Family        string
+	Platform      string
 }
 type contextKey struct{}
 
@@ -88,7 +100,7 @@ func New(s *store.Store, g Generator, c Config, logger *slog.Logger) *API {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &API{Store: s, Auth: &auth.Manager{Store: s, RecoveryRateKey: c.EmailRateKey}, Generator: g, Config: c, Logger: logger, limits: map[string]window{}}
+	return &API{Store: s, Auth: &auth.Manager{Store: s, RecoveryRateKey: c.EmailRateKey}, Generator: g, Config: c, Logger: logger}
 }
 
 func (a *API) Handler(frontend http.Handler) http.Handler {
@@ -151,6 +163,7 @@ func (a *API) Handler(frontend http.Handler) http.Handler {
 	mux.HandleFunc("GET /api/v1/profile", a.guardVerified(a.profile))
 	mux.HandleFunc("PUT /api/v1/profile", a.guardVerified(a.updateProfile))
 	mux.HandleFunc("PUT /api/v1/account/password", a.guardVerified(a.changePassword))
+	a.plannerRoutes(mux)
 	mux.HandleFunc("POST /api/v1/generations", a.guardVerified(a.generate))
 	mux.HandleFunc("GET /api/v1/generations/{id}", a.guardVerified(a.generation))
 	mux.HandleFunc("GET /api/v1/menus", a.guardVerified(a.history))
@@ -213,13 +226,22 @@ func (a *API) wrap(mux http.Handler) http.Handler {
 		}()
 		// Normalize before lifecycle lock selection, including the deletion
 		// route which takes its own exclusive account-work lock.
-		if strings.HasPrefix(r.URL.Path, nativePrefix) {
-			suffix := strings.TrimPrefix(r.URL.Path, nativePrefix)
+		if strings.HasPrefix(r.URL.Path, nativePrefix) || strings.HasPrefix(r.URL.Path, nativeAppPrefix) {
+			prefix := nativePrefix
+			if strings.HasPrefix(r.URL.Path, nativeAppPrefix) {
+				prefix = nativeAppPrefix
+			}
+			suffix := strings.TrimPrefix(r.URL.Path, prefix)
 			if strings.HasPrefix(suffix, "fixture/") || strings.HasPrefix(suffix, "webhooks/") || strings.HasPrefix(suffix, "newsletter/") {
 				a.fail(w, r, http.StatusNotFound, "not_found", "That resource was not found.")
 				return
 			}
-			r = nativeRequest(r)
+			next, release, allowed := a.admitNativeIdentity(w, r)
+			defer release()
+			if !allowed {
+				return
+			}
+			r = next
 		}
 		if len(r.URL.Path) >= 5 && r.URL.Path[:5] == "/api/" && a.Config.AccountReady != nil && !a.Config.AccountReady(r.Context()) {
 			a.fail(w, r, 503, "account_service_unavailable", "Account services are temporarily unavailable.")
@@ -227,7 +249,7 @@ func (a *API) wrap(mux http.Handler) http.Handler {
 		}
 
 		// These services own their fence, including exclusive contact retirement.
-		selfFenced := r.URL.Path == "/api/v1/account/export" || r.URL.Path == "/api/v1/account/deletion" || r.URL.Path == "/api/v1/signup/complete" || r.URL.Path == "/api/v1/email/change/decision" || r.URL.Path == "/api/v1/newsletter/confirm" || r.URL.Path == "/api/v1/newsletter/unsubscribe"
+		selfFenced := r.URL.Path == "/api/v1/account/export" || r.URL.Path == "/api/v1/account/deletion" || r.URL.Path == "/api/v1/signup/complete" || r.URL.Path == "/api/v1/email/change/decision" || r.URL.Path == "/api/v1/newsletter/confirm" || r.URL.Path == "/api/v1/newsletter/unsubscribe" || publicPlayOwnsAccountFence(r)
 		if a.Config.Lifecycle != nil && len(r.URL.Path) >= 5 && r.URL.Path[:5] == "/api/" && !selfFenced && !strings.HasPrefix(r.URL.Path, "/api/v1/personal-") && !strings.HasPrefix(r.URL.Path, "/api/v1/recipe-imports") {
 			a.Store.AccountWork.RLock()
 			defer a.Store.AccountWork.RUnlock()
@@ -252,6 +274,8 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, status int, code, mes
 }
 func (a *API) err(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, auth.ErrNativeIdentityPolicy):
+		a.fail(w, r, 403, "native_identity_reauthenticate", "Sign in again to this MyChef app. Pending shopping changes remain on this device.")
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		a.fail(w, r, 404, "not_found", "That resource was not found.")
 	case errors.Is(err, auth.ErrSession), errors.Is(err, store.ErrAccountAccess):
@@ -286,20 +310,26 @@ func (a *API) decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 func (a *API) allowed(key string, limit int) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	return a.limits.allowed(key, limit)
+}
+func (l *requestLimits) allowed(key string, limit int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.windows == nil {
+		l.windows = map[string]window{}
+	}
 	now := time.Now()
-	v := a.limits[key]
+	v := l.windows[key]
 	if v.start.IsZero() || now.Sub(v.start) >= time.Minute {
 		v = window{start: now}
 	}
-	if len(a.limits) >= 10000 {
-		for k, w := range a.limits {
+	if len(l.windows) >= 10000 {
+		for k, w := range l.windows {
 			if now.Sub(w.start) >= time.Minute {
-				delete(a.limits, k)
+				delete(l.windows, k)
 			}
 		}
-		if len(a.limits) >= 10000 && a.limits[key].start.IsZero() {
+		if len(l.windows) >= 10000 && l.windows[key].start.IsZero() {
 			return false
 		}
 	}
@@ -307,7 +337,7 @@ func (a *API) allowed(key string, limit int) bool {
 		return false
 	}
 	v.count++
-	a.limits[key] = v
+	l.windows[key] = v
 	return true
 }
 func address(r *http.Request) string {
@@ -318,7 +348,14 @@ func address(r *http.Request) string {
 	return host
 }
 func (a *API) throttle(w http.ResponseWriter, r *http.Request, key string, limit int) bool {
-	if a.allowed(key, limit) {
+	caller := info(r)
+	limits := &a.limits
+	if caller.PublicBrowser {
+		limits = &a.publicBrowserLimits
+	} else if caller.NativeLane == store.PublicNativeLane {
+		limits = &a.publicNativeLimits
+	}
+	if limits.allowed(key, limit) {
 		return true
 	}
 	w.Header().Set("Retry-After", "60")
@@ -331,7 +368,7 @@ func (a *API) guard(required bool, next http.HandlerFunc) http.HandlerFunc {
 			a.nativeGuard(required, next)(w, r)
 			return
 		}
-		cookie, err := r.Cookie("mychef_session")
+		cookie, err := r.Cookie(browserSessionCookieName(r))
 		if err != nil {
 			a.fail(w, r, 401, "unauthenticated", "Please sign in.")
 			return
@@ -353,7 +390,15 @@ func (a *API) guard(required bool, next http.HandlerFunc) http.HandlerFunc {
 			w.Header().Set("X-MyChef-User", strconv.FormatInt(*session.UserID, 10))
 		}
 		if r.Method != "GET" && r.Method != "HEAD" {
-			if r.Header.Get("Origin") != a.Config.Origin || !auth.ValidCSRF(cookie.Value, r.Header.Get("X-CSRF-Token")) {
+			origin := a.Config.Origin
+			if info(r).PublicBrowser {
+				origin = auth.PublicBrowserOrigin
+				if len(r.Header.Values("Origin")) != 1 || len(r.Header.Values("X-CSRF-Token")) != 1 {
+					a.fail(w, r, 403, "csrf_invalid", "Refresh the page before trying again.")
+					return
+				}
+			}
+			if r.Header.Get("Origin") != origin || !auth.ValidCSRF(cookie.Value, r.Header.Get("X-CSRF-Token")) {
 				a.fail(w, r, 403, "csrf_invalid", "Refresh the page before trying again.")
 				return
 			}
@@ -364,12 +409,19 @@ func (a *API) guard(required bool, next http.HandlerFunc) http.HandlerFunc {
 		next(w, a.instrument(r.WithContext(context.WithValue(r.Context(), contextKey{}, current)), current))
 	}
 }
-func (a *API) cookie(w http.ResponseWriter, token string, authenticated bool) {
+func browserSessionCookieName(r *http.Request) string {
+	if info(r).PublicBrowser {
+		return publicBrowserSessionCookie
+	}
+	return "mychef_session"
+}
+
+func (a *API) cookie(w http.ResponseWriter, r *http.Request, token string, authenticated bool) {
 	seconds := 3600
 	if authenticated {
 		seconds = 7 * 24 * 3600
 	}
-	http.SetCookie(w, &http.Cookie{Name: "mychef_session", Value: token, Path: "/", HttpOnly: true, Secure: a.Config.Secure, SameSite: http.SameSiteLaxMode, MaxAge: seconds})
+	http.SetCookie(w, &http.Cookie{Name: browserSessionCookieName(r), Value: token, Path: "/", HttpOnly: true, Secure: a.Config.Secure || info(r).PublicBrowser, SameSite: http.SameSiteLaxMode, MaxAge: seconds})
 }
 func (a *API) session(w http.ResponseWriter, r *http.Request) {
 	if info(r).Native {
@@ -377,7 +429,7 @@ func (a *API) session(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := ""
-	if c, e := r.Cookie("mychef_session"); e == nil {
+	if c, e := r.Cookie(browserSessionCookieName(r)); e == nil {
 		token = c.Value
 	}
 	session, err := a.Auth.Load(r.Context(), token)
@@ -387,7 +439,7 @@ func (a *API) session(w http.ResponseWriter, r *http.Request) {
 		}
 		token, err = a.Auth.Rotate(r.Context(), nil, "")
 		if err == nil {
-			a.cookie(w, token, false)
+			a.cookie(w, r, token, false)
 			session = store.Session{}
 		}
 	}
@@ -471,7 +523,7 @@ func (a *API) signedIn(w http.ResponseWriter, r *http.Request, u store.User, tok
 		a.nativeSignedIn(w, r, u, token, status)
 		return
 	}
-	a.cookie(w, token, true)
+	a.cookie(w, r, token, true)
 	if a.Config.Verification != nil && u.EmailVerifiedAt == nil {
 		a.sessionResponse(w, status, token, nil, true)
 		return
@@ -496,7 +548,7 @@ func (a *API) logout(w http.ResponseWriter, r *http.Request) {
 		a.err(w, r, err)
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "mychef_session", Value: "", Path: "/", HttpOnly: true, Secure: a.Config.Secure, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{Name: browserSessionCookieName(r), Value: "", Path: "/", HttpOnly: true, Secure: a.Config.Secure || info(r).PublicBrowser, SameSite: http.SameSiteLaxMode, MaxAge: -1})
 	a.write(w, 204, nil)
 }
 func (a *API) profile(w http.ResponseWriter, r *http.Request) {
@@ -574,34 +626,45 @@ func (a *API) recipe(w http.ResponseWriter, r *http.Request) {
 	}
 	a.write(w, 200, v)
 }
-func (a *API) history(w http.ResponseWriter, r *http.Request) {
-	from, e1 := time.Parse(time.DateOnly, r.URL.Query().Get("from"))
-	to, e2 := time.Parse(time.DateOnly, r.URL.Query().Get("to"))
+
+type historyInput struct {
+	from, to      string
+	limit, offset int
+}
+
+func parseHistoryInput(query url.Values) (historyInput, error) {
+	from, e1 := time.Parse(time.DateOnly, query.Get("from"))
+	to, e2 := time.Parse(time.DateOnly, query.Get("to"))
 	if e1 != nil || e2 != nil || !to.After(from) || to.Sub(from) > 366*24*time.Hour {
-		a.err(w, r, auth.ErrInput)
-		return
+		return historyInput{}, auth.ErrInput
 	}
 	limit, offset := 25, 0
 	var err error
-	if v := r.URL.Query().Get("limit"); v != "" {
+	if v := query.Get("limit"); v != "" {
 		limit, err = strconv.Atoi(v)
 		if err != nil {
-			a.err(w, r, auth.ErrInput)
-			return
+			return historyInput{}, auth.ErrInput
 		}
 	}
-	if v := r.URL.Query().Get("offset"); v != "" {
+	if v := query.Get("offset"); v != "" {
 		offset, err = strconv.Atoi(v)
 		if err != nil {
-			a.err(w, r, auth.ErrInput)
-			return
+			return historyInput{}, auth.ErrInput
 		}
 	}
 	if limit < 1 || limit > 50 || offset < 0 || offset > 1000000 {
-		a.err(w, r, auth.ErrInput)
+		return historyInput{}, auth.ErrInput
+	}
+	return historyInput{from.Format(time.DateOnly), to.Format(time.DateOnly), limit, offset}, nil
+}
+
+func (a *API) history(w http.ResponseWriter, r *http.Request) {
+	input, err := parseHistoryInput(r.URL.Query())
+	if err != nil {
+		a.err(w, r, err)
 		return
 	}
-	page, err := a.Store.History(r.Context(), *info(r).Session.UserID, from.Format(time.DateOnly), to.Format(time.DateOnly), limit, offset)
+	page, err := a.Store.History(r.Context(), *info(r).Session.UserID, input.from, input.to, input.limit, input.offset)
 	if err != nil {
 		a.err(w, r, err)
 		return
@@ -651,6 +714,10 @@ func (a *API) generation(w http.ResponseWriter, r *http.Request) {
 	a.write(w, 200, op)
 }
 func (a *API) generationError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, store.ErrPlannerPermission) {
+		a.fail(w, r, http.StatusConflict, "planner_permission", "This plan permission is unavailable. Review a new request to try again.")
+		return
+	}
 	if errors.Is(err, store.ErrPersonalPermission) || errors.Is(err, store.ErrPersonalSession) || errors.Is(err, store.ErrPersonalNotFound) {
 		a.personalError(w, r, err)
 		return

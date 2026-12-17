@@ -18,6 +18,7 @@ import type { components, DeleteAccountData } from "./api.generated";
 import {
   platformRequest,
   forgetPlatformSession,
+  completeExplicitPlatformLogout,
   isNativeTransport,
   PlatformStorageError,
 } from "./platform";
@@ -32,6 +33,10 @@ export type Profile = components["schemas"]["Profile"];
 export type Session = components["schemas"]["Session"];
 export type Recipe = components["schemas"]["Recipe"];
 export type MenuInput = components["schemas"]["MenuInput"];
+export type PlannerIntent = components["schemas"]["PlannerIntent"];
+export type PlannerAllow = components["schemas"]["PlannerAllow"];
+export type PlannerNotice = components["schemas"]["PlannerNotice"];
+export type PlannerRequestStatus = components["schemas"]["PlannerRequestStatus"];
 export type Operation = components["schemas"]["Generation"];
 export type Menu = components["schemas"]["Menu"];
 export type RecipePage = components["schemas"]["RecipePage"];
@@ -164,9 +169,13 @@ export const sessionEpoch = (): number => epoch;
 export const isStale = (error: unknown): boolean =>
   error instanceof APIError && error.code === "stale_session";
 export function forgetSession(): void {
-  clearAnalyticsRevision();
   clearPlatformMedia();
   forgetPlatformSession();
+  clearSessionAuthority();
+}
+
+export function clearSessionAuthority(): void {
+  clearAnalyticsRevision();
   clearPrivateShoppingCache();
   clearOtherFeedbackPointers(null);
   feedbackDraft = null;
@@ -321,6 +330,7 @@ export async function api<T>(
     });
   } catch (error) {
     if (started !== epoch) throw new APIError("", "stale_session", 409);
+    if (error instanceof APIError) throw error;
     if (
       error instanceof PlatformStorageError ||
       error instanceof ShoppingStorageError ||
@@ -421,14 +431,16 @@ async function finishLogoutInLock(): Promise<void> {
     intent;
     intent = pendingLogoutIntent()
   ) {
-    const value = await readSessionInLock();
-    // A newer shared intent supersedes the old one.
-    if (pendingLogoutIntent() !== intent) continue;
-    if (value.user || value.verificationRequired) {
-      try {
-        await api<void>("/logout", { method: "POST", body: "{}" });
-      } catch (err) {
-        if (!(err instanceof APIError) || err.status !== 401) throw err;
+    if (!await completeExplicitPlatformLogout()) {
+      const value = await readSessionInLock();
+      // A newer shared intent supersedes the old one.
+      if (pendingLogoutIntent() !== intent) continue;
+      if (value.user || value.verificationRequired) {
+        try {
+          await api<void>("/logout", { method: "POST", body: "{}" });
+        } catch (err) {
+          if (!(err instanceof APIError) || err.status !== 401) throw err;
+        }
       }
     }
     forgetSession();

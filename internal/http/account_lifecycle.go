@@ -161,7 +161,7 @@ func (a *API) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !info(r).Native {
-		http.SetCookie(w, &http.Cookie{Name: "mychef_session", Path: "/", HttpOnly: true, Secure: a.Config.Secure, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: browserSessionCookieName(r), Path: "/", HttpOnly: true, Secure: a.Config.Secure || info(r).PublicBrowser, SameSite: http.SameSiteLaxMode, MaxAge: -1})
 	}
 	a.write(w, 200, map[string]string{"status": "deleted", "operation": result.Operation})
 }

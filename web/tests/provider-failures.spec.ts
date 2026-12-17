@@ -24,12 +24,17 @@ test.beforeAll(async ({ browser, baseURL }) => {
 
 async function plan(page: Page, region: string) {
   // Inject fixture failures at the network boundary; the product always requests Belgium.
-  await page.route("**/api/v1/generations", async (route) => {
-    if (route.request().method() !== "POST") return route.continue();
-    const body = route.request().postDataJSON();
-    expect(body.region).toBe("Belgium");
-    await route.continue({ postData: JSON.stringify({ ...body, region }) });
-  });
+  await page.route(
+    /\/api\/v1\/planner-permissions\/[a-f0-9]{32}\/(prepare|allow)$/,
+    async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const body = route.request().postDataJSON();
+      expect(body.input.region).toBe("Belgium");
+      await route.continue({
+        postData: JSON.stringify({ ...body, input: { ...body.input, region } }),
+      });
+    },
+  );
   await page.context().addCookies(cookies);
   await page.goto("/app/");
   await page.getByRole("button", { name: "Plan a menu", exact: true }).click();
@@ -37,13 +42,16 @@ async function plan(page: Page, region: string) {
   await page.getByRole("button", { name: "Review menu", exact: true }).click();
   const submitted = page.waitForResponse(
     (r) =>
-      r.url().endsWith("/api/v1/generations") &&
+      r.url().includes("/api/v1/planner-permissions/") &&
+      new URL(r.url()).pathname.endsWith("/allow") &&
       r.request().method() === "POST",
   );
-  await page.getByRole("button", { name: "Plan my week", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Allow for this plan", exact: true })
+    .click();
   const response = await submitted;
   expect(response.status()).toBe(202);
-  return response.json();
+  return (await response.json()).operation;
 }
 
 for (const [region, code, guidance] of [
@@ -77,14 +85,17 @@ for (const [region, code, guidance] of [
     await expect(page.locator(".recipe-card")).toHaveCount(0);
     let posts = 0;
     page.on("request", (r) => {
-      if (r.url().endsWith("/api/v1/generations") && r.method() === "POST")
+      if (
+        r.url().includes("/api/v1/planner-permissions/") &&
+        new URL(r.url()).pathname.endsWith("/allow") &&
+        r.method() === "POST"
+      )
         posts++;
     });
     await page.reload();
-    await expect(page.getByText(guidance, { exact: true })).toBeVisible();
     expect(posts).toBe(0);
     await page
-      .getByRole("button", { name: "Plan a new request", exact: true })
+      .getByRole("button", { name: "Plan a menu", exact: true })
       .click();
     await expect(
       page.getByRole("button", { name: "Review menu", exact: true }),
@@ -99,7 +110,11 @@ test("refresh of an active request resumes status without submitting another gen
   const operation = await plan(page, "__slow");
   let posts = 0;
   page.on("request", (r) => {
-    if (r.url().endsWith("/api/v1/generations") && r.method() === "POST")
+    if (
+      r.url().includes("/api/v1/planner-permissions/") &&
+      new URL(r.url()).pathname.endsWith("/allow") &&
+      r.method() === "POST"
+    )
       posts++;
   });
   await page.reload();

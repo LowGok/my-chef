@@ -1,3 +1,5 @@
+import { secureUUID } from "./secure-uuid";
+
 export type RawNativeBridge = Record<
   string,
   (input: Record<string, unknown>) => Promise<unknown>
@@ -11,15 +13,26 @@ const methods = [
   "openReminderSettings",
   "readRefresh",
   "writeRefresh",
+  "readPublicRefresh",
+  "writePublicRefresh",
   "readShopping",
   "writeShopping",
   "clearShopping",
+  "readPublicShopping",
+  "writePublicShopping",
+  "clearPublicShopping",
+  "pilotShoppingUpdate",
   "request",
   "cancelRequest",
   "pickPhotos",
   "publicImage",
   "saveExport",
   "openExternal",
+  "restorePublicSubscription",
+  "purchasePublicSubscription",
+  "readPublicAppleOffers",
+  "purchasePublicAppleSubscription",
+  "invalidatePublicAppleCheckout",
   "cancelMedia",
 ];
 
@@ -30,7 +43,7 @@ export function isolateNativeBridge<T>(raw: RawNativeBridge): T {
     methods.map((method) => [
       method,
       async (options: Record<string, unknown> = {}) => {
-        const nonce = crypto.randomUUID();
+        const nonce = secureUUID();
         try {
           const result = await raw[method]({ ...options, _callNonce: nonce });
           if (

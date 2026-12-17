@@ -25,12 +25,12 @@ func TestMaintenanceRemovesExpiredAccountWorkAndKeepsAuthorizedMail(t *testing.T
 	}
 	*now = now.Add(25 * time.Hour)
 	for _, query := range []string{
-		"INSERT INTO signup_requests VALUES('expired-job',1,2,'expired-signup-body-canary')",
-		"INSERT INTO signup_proofs VALUES('expired-proof','hash','tag',2,NULL,'expired-proof-body-canary')",
+		"INSERT INTO signup_requests(id,requested,expires,draft) VALUES('expired-job',1,2,'expired-signup-body-canary')",
+		"INSERT INTO signup_proofs(id,hash,address_tag,expires,consumed,draft) VALUES('expired-proof','hash','tag',2,NULL,'expired-proof-body-canary')",
 		"INSERT INTO email_verification_proofs VALUES('expired-verification',1,'verify-hash','tag',2,NULL)",
 		"INSERT INTO pending_email_changes(id,user_id,original_email,original_key,proposed_email,proposed_key,expires) VALUES('expired-change',1,'expired-change-canary@example.test','expired-change-canary@example.test','next-expired@example.test','next-expired@example.test',2)",
-		"INSERT INTO recovery_jobs VALUES(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',2,'expired-recovery-body-canary')",
-		"INSERT INTO recovery_proofs VALUES('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1,1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,1,2,NULL)",
+		"INSERT INTO recovery_jobs(accepted_order,address_tag,expires_ns,draft) VALUES(1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',2,'expired-recovery-body-canary')",
+		"INSERT INTO recovery_proofs(hash,accepted_order,user_id,address_tag,eligibility_order,issued_ns,expires_ns,consumed_ns) VALUES('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1,1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,1,2,NULL)",
 	} {
 		if err := s.Store.DB.Exec(query).Error; err != nil {
 			t.Fatal(err)

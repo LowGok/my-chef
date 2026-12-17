@@ -116,6 +116,10 @@ SELECT incarnation,0,3,1234 FROM account_incarnations WHERE user_id=47`)
 		t.Fatal("mixed-store integrity or foreign keys changed", err)
 	}
 	for name, definition := range indexes {
+		if name == "reminder_preferences_due" {
+			// Migration 36 extends the due index to separate public reminders.
+			definition = migrationSchemaStatement(t, migrations.PublicNotificationIdentity, "CREATE INDEX reminder_preferences_due ON ")
+		}
 		var after string
 		if err := s.SQL.QueryRowContext(t.Context(), "SELECT sql FROM sqlite_schema WHERE name=?", name).Scan(&after); err != nil || after != definition {
 			t.Fatalf("published index %s changed: %v", name, err)
