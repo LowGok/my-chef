@@ -131,6 +131,7 @@ function androidVersionArgs() {
 }
 
 const androidDependencyTasks = [":app:checkDebugAarMetadata", ":app:compileDebugSources"];
+const androidUnsignedMarker = "MYCHEF_NATIVE_DEPENDENCY_UNSIGNED_DEBUG";
 
 export function dependencyCompilePlan(platform: Platform, resolutionRecorded: boolean) {
   if (platform === "ios-simulator") return compilePlan(platform, false);
@@ -141,7 +142,8 @@ export function dependencyCompilePlan(platform: Platform, resolutionRecorded: bo
     "--no-daemon",
     "--console=plain",
     "--dependency-verification=strict",
-    "-PmychefUnsignedDependencyCompile=true",
+    "--init-script",
+    resolve(import.meta.dir, "native-dependency-unsigned.init.gradle"),
     "-PmychefIdentityLane=preview",
     ...androidVersionArgs(),
     ...androidDependencyTasks,
@@ -158,7 +160,9 @@ export function verifyDependencyCompilerOutput(platform: "android" | "ios-simula
     taskLines.some((entry) => entry[1] === task && entry[2] !== "SKIPPED" && entry[2] !== "NO-SOURCE"),
   );
   const releaseTask = taskLines.some((entry) => /:(?:validateSigning[^:]*|sign[^:]*|packageDebug|assembleDebug)$/.test(entry[1]));
-  if (!ran || releaseTask) throw new Error("Gradle output did not confirm unsigned Android compilation.");
+  const markerCount = output.split(/\r?\n/).filter((line) => line === androidUnsignedMarker).length;
+  if (markerCount !== 1 || !ran || releaseTask)
+    throw new Error("Gradle output did not confirm unsigned Android compilation.");
 }
 
 export function supportedAndroidCompiler(output: string, dependency: boolean): boolean {

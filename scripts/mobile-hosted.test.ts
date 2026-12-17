@@ -404,7 +404,10 @@ test("dependency selection compares GitHub's merge to the verified first parent"
 test("dependency compiler checks locked inputs without installing, packaging or signing", () => {
   const android = dependencyCompilePlan("android", true);
   expect(android).toContain("--dependency-verification=strict");
-  expect(android).toContain("-PmychefUnsignedDependencyCompile=true");
+  expect(android[android.indexOf("--init-script") + 1]).toBe(
+    resolve(import.meta.dir, "native-dependency-unsigned.init.gradle"),
+  );
+  expect(compilePlan("android", false)).not.toContain("--init-script");
   expect(android).toContain("-PmychefIdentityLane=preview");
   expect(android).toContain(":app:compileDebugSources");
   expect(android).toContain(":app:checkDebugAarMetadata");
@@ -414,7 +417,12 @@ test("dependency compiler checks locked inputs without installing, packaging or 
   expect(dependencyCompilePlan("ios-simulator", false)).toContain("CODE_SIGNING_ALLOWED=NO");
   expect(dependencyCompilePlan("ios-simulator", false)).toContain("-onlyUsePackageVersionsFromResolvedFile");
 
-  const successful = "> Task :app:checkDebugAarMetadata\n> Task :app:compileDebugSources\n";
+  const compiledTasks = "> Task :app:checkDebugAarMetadata\n> Task :app:compileDebugSources\n";
+  const hookMarker = "MYCHEF_NATIVE_DEPENDENCY_UNSIGNED_DEBUG";
+  const successful = `${hookMarker}\n${compiledTasks}`;
+  expect(() => verifyDependencyCompilerOutput("android", compiledTasks)).toThrow();
+  expect(() => verifyDependencyCompilerOutput("android", `WRONG_${successful}`)).toThrow();
+  expect(() => verifyDependencyCompilerOutput("android", `${hookMarker}\n${successful}`)).toThrow();
   expect(() => verifyDependencyCompilerOutput("android", successful)).not.toThrow();
   expect(() => verifyDependencyCompilerOutput("android", successful + "> Task :app:validateSigningDebug\n")).toThrow();
   expect(() => verifyDependencyCompilerOutput("android", successful + "> Task :app:packageDebug\n")).toThrow();
@@ -424,7 +432,7 @@ test("dependency compiler checks locked inputs without installing, packaging or 
 
 test("dependency workflow fails independently and keeps the selected merge and credentials isolated", async () => {
   const build = await Bun.file(join(import.meta.dir, "../mobile/android/app/build.gradle")).text();
-  expect(build).toMatch(/if \(providers\.gradleProperty\('mychefUnsignedDependencyCompile'\)\.orNull == 'true'\) \{\s*signingConfig = null\s*\}/);
+  expect(build).not.toContain("mychefUnsignedDependencyCompile");
   const source = await Bun.file(join(import.meta.dir, "../.github/workflows/native-dependency-compile.yml")).text();
   const workflow = Bun.YAML.parse(source) as {
     on: Record<string, { types: string[]; branches: string[] }>;
