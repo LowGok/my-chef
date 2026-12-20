@@ -367,6 +367,8 @@ internal/notifications/**
 
 # Public reviewer transport and per-request planner permission.
 !cmd/mychef/public_reviewer_ingress.go
+!cmd/mychef/public_reviewer_socket_linux.go
+!cmd/mychef/public_reviewer_socket_other.go
 !cmd/mychef/public_subscriber_runtime.go
 !internal/auth/public_reviewer.go
 !internal/config/public_reviewer.go
@@ -377,6 +379,8 @@ internal/notifications/**
 !internal/http/public_reviewer_core.go
 !internal/http/public_reviewer_edge.go
 !internal/http/public_reviewer_login.go
+!internal/http/public_reviewer_local.go
+!internal/http/public_reviewer_relay.go
 !internal/http/public_reviewer_sessions.go
 !internal/menus/planner_permissions.go
 !internal/providers/planner_dispatch.go

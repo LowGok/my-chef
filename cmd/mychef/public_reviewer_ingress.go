@@ -15,6 +15,9 @@ import (
 )
 
 func startPublicReviewerIngress(ctx context.Context, api *httpapi.API, cfg config.PublicReviewerIngress, logger *slog.Logger) (func(), error) {
+	if cfg.Unix != nil {
+		return startActivatedPublicReviewer(ctx, api, cfg, logger)
+	}
 	if cfg.Addr == "" {
 		return func() {}, nil
 	}
@@ -51,15 +54,16 @@ func startPublicReviewerIngress(ctx context.Context, api *httpapi.API, cfg confi
 	}, nil
 }
 
-func publicReviewerOperator(control *httpapi.PublicReviewerControl) http.Handler {
+func writeReviewerOperatorStatus(w http.ResponseWriter, status any) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(status)
+}
+
+func publicReviewerPermitMux(control *httpapi.PublicReviewerControl) *http.ServeMux {
 	mux := http.NewServeMux()
-	write := func(w http.ResponseWriter, status any) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(status)
-	}
 	mux.HandleFunc("GET /policy", func(w http.ResponseWriter, _ *http.Request) {
-		write(w, control.Status())
+		writeReviewerOperatorStatus(w, control.Status())
 	})
 	mux.HandleFunc("PUT /policy", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
@@ -83,8 +87,13 @@ func publicReviewerOperator(control *httpapi.PublicReviewerControl) http.Handler
 			http.Error(w, "Reviewer permit unconfirmed. Read the current revision.", http.StatusConflict)
 			return
 		}
-		write(w, status)
+		writeReviewerOperatorStatus(w, status)
 	})
+	return mux
+}
+
+func publicReviewerOperator(control *httpapi.PublicReviewerControl) http.Handler {
+	mux := publicReviewerPermitMux(control)
 	mux.HandleFunc("GET /ordinary-policy", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" || r.URL.ForceQuery {
 			http.NotFound(w, r)
@@ -95,7 +104,7 @@ func publicReviewerOperator(control *httpapi.PublicReviewerControl) http.Handler
 			http.Error(w, "Ordinary policy unavailable.", http.StatusServiceUnavailable)
 			return
 		}
-		write(w, status)
+		writeReviewerOperatorStatus(w, status)
 	})
 	mux.HandleFunc("PUT /ordinary-policy", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
@@ -119,7 +128,20 @@ func publicReviewerOperator(control *httpapi.PublicReviewerControl) http.Handler
 			http.Error(w, "Ordinary permit unconfirmed. Read the current revision.", http.StatusConflict)
 			return
 		}
-		write(w, status)
+		writeReviewerOperatorStatus(w, status)
 	})
 	return mux
+}
+
+func publicReviewerLocalOperator(control *httpapi.PublicReviewerControl) http.Handler {
+	permit := publicReviewerPermitMux(control)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.RequestURI != "/policy" || r.URL.IsAbs() ||
+			(r.Method != http.MethodGet && r.Method != http.MethodPut) {
+			http.NotFound(w, r)
+			return
+		}
+		permit.ServeHTTP(w, r)
+	})
 }
