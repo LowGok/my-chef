@@ -36,24 +36,24 @@ func reviewerLocalRoute(r *http.Request) (reviewerWireRoute, bool) {
 	}
 	path := r.URL.Path
 	browser := strings.HasPrefix(path, "/api/v1/")
-	switch {
-	case path == publicReviewerPolicyPath:
+	switch path {
+	case publicReviewerPolicyPath:
 		return reviewerWireRoute{}, r.Method == http.MethodGet && r.URL.RawQuery == ""
-	case path == publicReviewerBrowserChallenge || path == publicReviewerNativeChallenge:
+	case publicReviewerBrowserChallenge, publicReviewerNativeChallenge:
 		route := reviewerWireRoute{browser: browser}
 		if browser {
 			route.cookieOut = publicReviewerCookie
 		}
 		return route, r.Method == http.MethodPost && r.URL.RawQuery == ""
-	case path == publicReviewerBrowserLogin || path == publicReviewerNativeLogin:
+	case publicReviewerBrowserLogin, publicReviewerNativeLogin:
 		route := reviewerWireRoute{browser: browser, bodyLimit: 4096, proof: true}
 		if browser {
 			route.cookieIn, route.cookieOut = publicReviewerCookie, publicReviewerSessionCookie
 		}
 		return route, r.Method == http.MethodPost && r.URL.RawQuery == ""
-	case path == publicReviewerBrowserSession || path == publicReviewerNativeSession:
+	case publicReviewerBrowserSession, publicReviewerNativeSession:
 		return reviewerSessionWire(browser), r.Method == http.MethodGet && r.URL.RawQuery == ""
-	case path == publicReviewerBrowserLogout || path == publicReviewerNativeLogout:
+	case publicReviewerBrowserLogout, publicReviewerNativeLogout:
 		route := reviewerSessionWire(browser)
 		if browser {
 			route.cookieOut = publicReviewerSessionCookie

@@ -50,26 +50,26 @@ func LoadPublicReviewerIngress() (PublicReviewerIngress, error) {
 	operatorGID := os.Getenv("MYCHEF_PUBLIC_REVIEWER_OPERATOR_GID")
 	if transport == "unix" {
 		if cfg.Addr != "" || cfg.AccessTeam != "" || cfg.AccessAudience != "" || cfg.AccessServiceID != "" {
-			return PublicReviewerIngress{}, errors.New("Unix reviewer ingress is exclusive of TCP and Access settings")
+			return PublicReviewerIngress{}, errors.New("reviewer Unix ingress is exclusive of TCP and Access settings")
 		}
 		if !isReviewerSocketPath(unixSocket) || !isReviewerSocketPath(cfg.ControlSocket) || unixSocket == cfg.ControlSocket {
-			return PublicReviewerIngress{}, errors.New("Unix reviewer ingress requires distinct absolute data and control socket paths")
+			return PublicReviewerIngress{}, errors.New("reviewer Unix ingress requires distinct absolute data and control socket paths")
 		}
 		relay, relayOK := parsePublicReviewerPeer(relayUID, relayGID)
 		operator, operatorOK := parsePublicReviewerPeer(operatorUID, operatorGID)
 		if !relayOK || !operatorOK || relay.UID == operator.UID || relay.GID == operator.GID {
-			return PublicReviewerIngress{}, errors.New("Unix reviewer ingress requires distinct non-root relay and operator UIDs and GIDs")
+			return PublicReviewerIngress{}, errors.New("reviewer Unix ingress requires distinct non-root relay and operator UIDs and GIDs")
 		}
 		account, ok := parsePublicReviewerAccount(accountID, cfg.AccountInstance)
 		if !ok {
-			return PublicReviewerIngress{}, errors.New("Unix reviewer ingress requires one exact reviewer account")
+			return PublicReviewerIngress{}, errors.New("reviewer Unix ingress requires one exact reviewer account")
 		}
 		cfg.Unix = &PublicReviewerUnixIngress{Socket: unixSocket, Relay: relay, Operator: operator}
 		cfg.AccountID = account
 		return cfg, nil
 	}
 	if transport != "" || unixSocket != "" || relayUID != "" || relayGID != "" || operatorUID != "" || operatorGID != "" {
-		return PublicReviewerIngress{}, errors.New("Unix reviewer settings require an explicit Unix reviewer transport")
+		return PublicReviewerIngress{}, errors.New("reviewer Unix settings require an explicit Unix transport")
 	}
 	if cfg == (PublicReviewerIngress{}) && accountID == "" {
 		return cfg, nil
