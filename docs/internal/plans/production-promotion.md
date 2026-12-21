@@ -88,6 +88,7 @@ Exact host selection, live data scope, audience, activation and any reopening au
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-21 | R-1 | spec | `49153486c22b0fe7fe692672ebcc37787677d584` | unknown | procedural | One blocking and five should-fix findings. |
 | 2026-12-21 | R-2 | spec | `ea9151ff047b4391a8bd03d742f859c68f7e93fa` | unknown | procedural | One blocking and three should-fix findings. |
+| 2026-12-21 | R-3 | spec | `be10ed60f6fd649deb2c1e0de939efac3e2833e6` | unknown | procedural | One should-fix coverage finding. |
 
 ### R-1
 
@@ -162,6 +163,15 @@ SEVERITY: should-fix
 WHERE: `covers`, Design, AC-01, AC-02, AC-03, AC-04
 EVIDENCE: R-2 adds root build inputs and `internal/store/`, but `Dockerfile:16-24` also builds from `migrations/` and `cmd/mychef-import-worker/`. The public admission gate in `internal/http/public_reviewer_control.go:123-133` is central to the revised restart and App Review criteria and remains outside `covers`. The pinned feature-document convention requires paths whose changes can affect the feature.
 PROPOSAL: Add the production image inputs and the implementation paths that control migrations, admission and session recovery to `covers`.
+
+### R-3
+
+FINDING: F-01
+KIND: factual
+SEVERITY: should-fix
+WHERE: `covers`, AC-01, AC-03
+EVIDENCE: R-3 adds the migration, import-worker and HTTP paths identified in R-2. The canonical workflow still reads uncovered `gitversion.yml` to select the release version at `.github/workflows/delivery.yml:269-292`. The restore command calls uncovered account cleanup code at `cmd/mychef-migrate/main.go:96-103`, and `internal/auth/public_browser.go:27-32` enforces the browser session revision checked by AC-03. Changes to these paths can affect the feature.
+PROPOSAL: Add `gitversion.yml` and `internal/auth/` to `covers` so release selection, account cleanup and old-session denial are within the feature's declared paths.
 
 ## Sources
 
