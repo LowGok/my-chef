@@ -1,6 +1,6 @@
 ---
-status: draft
-status_description: "Draft for independent review and owner acceptance."
+status: planned
+status_description: "Owner accepted the independently reviewed promotion spec."
 issue: https://github.com/LowGok/my-chef/issues/66
 goal: "Promote an exact signed MyChef release into a separately admitted production environment with verified data recovery and rollback."
 covers:
@@ -92,6 +92,7 @@ Exact host selection, live data scope, audience, activation and any reopening au
 | 2026-12-21 | R-2 | spec | `ea9151ff047b4391a8bd03d742f859c68f7e93fa` | unknown | procedural | One blocking and three should-fix findings. |
 | 2026-12-21 | R-3 | spec | `be10ed60f6fd649deb2c1e0de939efac3e2833e6` | unknown | procedural | One should-fix coverage finding. |
 | 2026-12-21 | R-4 | spec | `8c6669b45ae2a4b960396b5f2c640f799b3281b1` | unknown | procedural | No findings. Reviewer model identity unattested. |
+| 2026-12-21 | R-4 | spec | `8c6669b45ae2a4b960396b5f2c640f799b3281b1` | n/a | n/a | accepted by owner |
 
 ### R-1
 
