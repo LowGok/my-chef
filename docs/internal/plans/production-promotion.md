@@ -83,6 +83,7 @@ Exact host selection, live data scope, audience, activation and any reopening au
 | Date | Review | Kind | Commit | Model | Isolation | Outcome |
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-21 | R-1 | spec | `49153486c22b0fe7fe692672ebcc37787677d584` | unknown | procedural | One blocking and five should-fix findings. |
+| 2026-12-21 | R-2 | spec | `ea9151ff047b4391a8bd03d742f859c68f7e93fa` | unknown | procedural | One blocking and three should-fix findings. |
 
 ### R-1
 
@@ -127,6 +128,36 @@ SEVERITY: should-fix
 WHERE: `covers`, Design, AC-01, Test Plan AC-01
 EVIDENCE: `.github/workflows/delivery.yml:280-301` builds the image from the root context and `:313-343` verifies and records the published digest. `scripts/container_release.py:145-150` permits a green run with publication skipped. The draft omits the root image build inputs and the `internal/store/` recovery implementation from `covers`. Its test row does not explicitly reject a green run that produced no release or a receipt whose commit or digest belongs to another run.
 PROPOSAL: Add the applicable image build and store recovery paths to `covers`. Require the actual final `container-release` artifact from the successful canonical run and test both skipped publication and a mismatched receipt.
+
+### R-2
+
+FINDING: F-01
+KIND: factual
+SEVERITY: blocking
+WHERE: Owner summary, Design, AC-03, Test Plan AC-03
+EVIDENCE: R-2 makes the pre-promotion snapshot eligible until the candidate accepts a durable write. A prior release or background worker can still commit after that snapshot. Closing ordinary admission leaves startup reconciliation and lifecycle workers able to write, as shown at `cmd/mychef/main.go:176-194` and `:373-399`. The new AC-03 proof checks only a candidate Shopping write and can pass while a prior release's committed change is lost.
+PROPOSAL: Fence and drain all writers for the snapshot cut and verify that neither store advanced before stale-snapshot rollback. Rehearse a write from the prior release after an earlier snapshot and require the operator to preserve it or refuse the rollback.
+
+FINDING: F-02
+KIND: factual
+SEVERITY: should-fix
+WHERE: Scope, Design, AC-03, Test Plan AC-03
+EVIDENCE: R-2 requires rehearsing a compatible signed fallback in Design, but AC-03 and its proof can pass by leaving admission closed for forward repair. No separate proof requires that the exact signed fallback actually starts and serves a verified journey from a recovered pair when rollback is safe. The issue's requested signed rollback can therefore remain undemonstrated.
+PROPOSAL: Require a successful signed-fallback rehearsal as a separate outcome, with a recovered pair and a scoped journey. Keep the fail-closed forward-repair case as a second scenario for post-admission writes.
+
+FINDING: F-03
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design, AC-02, Test Plan AC-02
+EVIDENCE: R-2 requires explicit staging admission and a scoped write, but it does not bind that rehearsal to fixture providers. `AGENTS.md:12-15` requires disposable SQLite and fake providers for tests. The main runtime starts its mail worker at `cmd/mychef/main.go:319-326` and can start a push worker at `:407-425` independently of ordinary admission. A synthetic primary and a closed route do not establish that the rehearsal avoids live provider effects.
+PROPOSAL: Require isolated staging to use synthetic identities, fixture providers and no production write credentials. Record those effective bindings before the process starts and verify any production provider facts separately under their applicable approvals.
+
+FINDING: F-04
+KIND: factual
+SEVERITY: should-fix
+WHERE: `covers`, Design, AC-01, AC-02, AC-03, AC-04
+EVIDENCE: R-2 adds root build inputs and `internal/store/`, but `Dockerfile:16-24` also builds from `migrations/` and `cmd/mychef-import-worker/`. The public admission gate in `internal/http/public_reviewer_control.go:123-133` is central to the revised restart and App Review criteria and remains outside `covers`. The pinned feature-document convention requires paths whose changes can affect the feature.
+PROPOSAL: Add the production image inputs and the implementation paths that control migrations, admission and session recovery to `covers`.
 
 ## Sources
 
