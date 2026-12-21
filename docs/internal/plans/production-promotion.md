@@ -91,6 +91,7 @@ Exact host selection, live data scope, audience, activation and any reopening au
 | 2026-12-21 | R-1 | spec | `49153486c22b0fe7fe692672ebcc37787677d584` | unknown | procedural | One blocking and five should-fix findings. |
 | 2026-12-21 | R-2 | spec | `ea9151ff047b4391a8bd03d742f859c68f7e93fa` | unknown | procedural | One blocking and three should-fix findings. |
 | 2026-12-21 | R-3 | spec | `be10ed60f6fd649deb2c1e0de939efac3e2833e6` | unknown | procedural | One should-fix coverage finding. |
+| 2026-12-21 | R-4 | spec | `8c6669b45ae2a4b960396b5f2c640f799b3281b1` | unknown | procedural | No findings. Reviewer model identity unattested. |
 
 ### R-1
 
@@ -174,6 +175,10 @@ SEVERITY: should-fix
 WHERE: `covers`, AC-01, AC-03
 EVIDENCE: R-3 adds the migration, import-worker and HTTP paths identified in R-2. The canonical workflow still reads uncovered `gitversion.yml` to select the release version at `.github/workflows/delivery.yml:269-292`. The restore command calls uncovered account cleanup code at `cmd/mychef-migrate/main.go:96-103`, and `internal/auth/public_browser.go:27-32` enforces the browser session revision checked by AC-03. Changes to these paths can affect the feature.
 PROPOSAL: Add `gitversion.yml` and `internal/auth/` to `covers` so release selection, account cleanup and old-session denial are within the feature's declared paths.
+
+### R-4
+
+NO FINDINGS
 
 ## Sources
 
