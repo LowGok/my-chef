@@ -153,6 +153,12 @@ func NewPublicSubscriberBilling(ctx context.Context, primary *store.Store, lifec
 	return binding, nil
 }
 
+// Entitlements reads paid app access from the same protected production
+// journal used for purchase, restore and renewal reconciliation.
+func (b *PublicSubscriberBilling) Entitlements() store.PersonalEntitlementReader {
+	return store.NativeBillingEntitlementReader(b.journal, billing.Production, nil, nil)
+}
+
 // PrepareAppleReconciliation is inert unless the approved production settings
 // explicitly select discovery, renewal polling and completion.
 func (b *PublicSubscriberBilling) PrepareAppleReconciliation(ctx context.Context, report func(billing.AppleWorkerHealth)) (*billing.AppleWorker, error) {

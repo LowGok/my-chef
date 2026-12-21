@@ -65,8 +65,11 @@ public final class NativeAppIdentity {
             case "planning-reminders/installation":
                 allowed = "PUT".equals(method) || "DELETE".equals(method);
                 break;
-            case "menus": case "billing/play/offers":
+            case "menus": case "planning": case "billing/play/offers":
                 allowed = "GET".equals(method);
+                break;
+            case "planning/zone":
+                allowed = "PUT".equals(method);
                 break;
             case "login": case "refresh": case "logout": case "account/deletion": case "planning-reminders/open":
                 allowed = "POST".equals(method);

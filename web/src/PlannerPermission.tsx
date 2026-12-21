@@ -7,6 +7,7 @@ import {
   type MenuInput,
   type PlannerAllow,
   type PlannerNotice,
+  type PlannerIntent,
 } from "./api";
 import { Alert } from "./components";
 import { plannerPath } from "./planner-permission";
@@ -15,15 +16,15 @@ import { secureUUID } from "./secure-uuid";
 
 export function PlannerPermission({
   input,
+  correctionMealId,
   onEdit,
   onAllow,
   onDecline,
 }: {
-  input: MenuInput;
   onEdit: () => void;
   onAllow: (handle: string, value: PlannerAllow) => void;
   onDecline: () => void;
-}) {
+} & ({ input: MenuInput; correctionMealId?: never } | { input?: never; correctionMealId: string })) {
   const [request, setRequest] = useState(() => ({
     handle: secureUUID().replaceAll("-", ""),
     includeImages: true,
@@ -33,12 +34,12 @@ export function PlannerPermission({
   const [error, setError] = useState("");
   const [expired, setExpired] = useState(false);
   const chosen = useRef(false);
-  const intent = { input, includeImages };
+  const intent: PlannerIntent = input ? { input, includeImages } : { correctionMealId, includeImages };
   useEffect(() => {
     const request = new AbortController();
     api<PlannerNotice>(`${plannerPath(handle)}/prepare`, {
       method: "POST",
-      body: JSON.stringify({ input, includeImages }),
+      body: JSON.stringify(intent),
       signal: request.signal,
     })
       .then((result) => {
@@ -49,7 +50,7 @@ export function PlannerPermission({
           setError(message(failure));
       });
     return () => request.abort();
-  }, [input, handle, includeImages]);
+  }, [input, correctionMealId, handle, includeImages]);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(
@@ -63,7 +64,7 @@ export function PlannerPermission({
   const show = (values: string[]) => values.join(", ") || "None supplied";
   return (
     <section className="notice" aria-label="Permission for this plan">
-      <h4>Share details for this plan?</h4>
+      <h4>{correctionMealId ? "Share details to correct this dinner?" : "Share details for this plan?"}</h4>
       <label>
         <input
           type="checkbox"
@@ -133,7 +134,7 @@ export function PlannerPermission({
       {error && <Alert>{error}</Alert>}
       <div className="button-row review-actions">
         <button type="button" className="button secondary" onClick={onEdit}>
-          Edit request
+          {correctionMealId ? "Close" : "Edit request"}
         </button>
         <button
           type="button"
@@ -164,7 +165,7 @@ export function PlannerPermission({
             });
           }}
         >
-          Allow for this plan
+          {correctionMealId ? "Allow for this correction" : "Allow for this plan"}
         </button>
       </div>
     </section>

@@ -32,6 +32,12 @@ func publicOrdinaryRoute(r *http.Request) bool {
 	if r.Method == http.MethodGet && r.URL.RawQuery == "" && publicOrdinaryMealDetail(path) {
 		return true
 	}
+	switch path {
+	case "/api/v1/planning", nativeAppPrefix + "planning":
+		return r.Method == http.MethodGet && r.URL.RawQuery == "" && !r.URL.ForceQuery
+	case "/api/v1/planning/zone", nativeAppPrefix + "planning/zone":
+		return r.Method == http.MethodPut && r.URL.RawQuery == "" && !r.URL.ForceQuery
+	}
 	if suffix, native := strings.CutPrefix(path, nativeAppPrefix); native {
 		if isAppleReminderExchange(suffix) {
 			return r.Method == http.MethodPost && r.URL.RawQuery == ""
@@ -159,6 +165,8 @@ func (a *API) publicOrdinaryRoutes(reviewers *publicReviewerSessions, access *pu
 	a.reminderRoutes(native)
 	a.plannerRoutes(browser)
 	a.plannerRoutes(native)
+	a.planningSettingsRoutes(browser)
+	a.planningSettingsRoutes(native)
 	dispatchBrowser := a.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller := info(r)
 		caller.PublicBrowser = true

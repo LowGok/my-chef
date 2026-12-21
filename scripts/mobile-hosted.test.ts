@@ -154,6 +154,17 @@ test("the installed simulator links fixture entitlements without enabling device
   expect(() => compilePlan("android", false, entitlements)).toThrow();
 });
 
+test("the billing simulator build switch cannot enable a device or an ordinary build", () => {
+  const path = "/tmp/mychef-sim/keychain.plist";
+  const run = compilePlan("ios-simulator", false, path, "preview", true);
+  expect(run.join(" ")).toContain("SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) MYCHEF_BILLING_SIMULATOR");
+  expect(compilePlan("ios-simulator", false, path).join(" ")).not.toContain("MYCHEF_BILLING_SIMULATOR");
+  expect(() => compilePlan("ios-simulator", false, undefined, "preview", true)).toThrow();
+  expect(() => compilePlan("ios-simulator", false, path, "app", true)).toThrow();
+  expect(() => compilePlan("ios-device", false, undefined, "preview", true)).toThrow();
+  expect(() => compilePlan("android", false, undefined, "preview", true)).toThrow();
+});
+
 test("the next private candidate uses build 2 on every native platform", () => {
   for (const platform of ["ios-device", "ios-simulator"] as const) {
     const plan = compilePlan(platform, false);
@@ -227,6 +238,47 @@ test("copied assets must match all reviewed bytes and contain only the two empty
   }
 });
 
+test("subscription fixture compilation is bound to its own public PR and simulator platforms", () => {
+  const event = {
+    action: "labeled",
+    number: 41,
+    sender: { login: "LowGok" },
+    label: { name: "native-subscription-fixture" },
+    repository: { id: 1454481532, full_name: "LowGok/my-chef", private: false },
+    pull_request: {
+      number: 41,
+      head: {
+        sha: "d".repeat(40),
+        ref: "feat/subscription-billing",
+        repo: { id: 1454481532, full_name: "LowGok/my-chef" },
+      },
+      base: { ref: "main" },
+    },
+  };
+  const input = (value: unknown, platform = "android", configuredPR = "41") =>
+    compileInputs(value, platform, "41", "41", undefined, "preview", configuredPR);
+  for (const platform of ["android", "ios-simulator"] as const) {
+    expect(input(event, platform)).toEqual({ platform, commit: "d".repeat(40), identityLane: "preview", installed: true });
+  }
+  expect(() => input(event, "ios-device")).toThrow();
+  expect(() => input(event, "android", "")).toThrow();
+  expect(() => input(event, "android", "42")).toThrow();
+  for (const changed of [
+    { ...event, action: "synchronize" },
+    { ...event, sender: { login: "another-owner" } },
+    { ...event, label: { name: "native-installed" } },
+    { ...event, label: { name: "native-reminder-fixture" } },
+    { ...event, label: { name: "native-iphone-archive" } },
+    { ...event, repository: { ...event.repository, private: true } },
+    { ...event, pull_request: { ...event.pull_request, number: 42 } },
+    { ...event, pull_request: { ...event.pull_request, base: { ref: "other" } } },
+    { ...event, pull_request: { ...event.pull_request, head: { ...event.pull_request.head, sha: "main" } } },
+    { ...event, pull_request: { ...event.pull_request, head: { ...event.pull_request.head, repo: { id: 1, full_name: "fork/my-chef" } } } },
+  ]) {
+    expect(() => input(changed)).toThrow();
+  }
+  expect(() => compileInputs(event, "android", "41", "41", undefined, "app", "41")).toThrow();
+});
 
 test("identity verification is public, owner-labelled, exact-PR and explicit-lane only",()=>{
  const event={action:"labeled",number:44,sender:{login:"LowGok"},label:{name:"native-identity-compile"},repository:{id:1454481532,full_name:"LowGok/my-chef",private:false},pull_request:{base:{ref:"main"},head:{sha:"a".repeat(40),ref:"feat/native-app-identity",repo:{id:1454481532,full_name:"LowGok/my-chef"}}}};
