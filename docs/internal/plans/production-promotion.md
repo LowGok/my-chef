@@ -73,6 +73,51 @@ None before review of the proposed promotion contract. Exact host selection, liv
 
 | Date | Review | Kind | Commit | Model | Isolation | Outcome |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-21 | R-1 | spec | `49153486c22b0fe7fe692672ebcc37787677d584` | unknown | procedural | One blocking and five should-fix findings. |
+
+### R-1
+
+FINDING: F-01
+KIND: factual
+SEVERITY: blocking
+WHERE: Owner summary, Design, AC-03, Test Plan AC-03
+EVIDENCE: The draft uses a saved primary snapshot and the current lifecycle journal for rollback, including after a partial rollout. Shopping writes persist in the primary database at `internal/store/shopping.go:110-115` and `:264-274`. Restore starts with the snapshot and reconciles selected lifecycle state at `internal/store/backup.go:205-265`. The AC-03 rehearsal can pass while dropping Shopping changes committed after the snapshot.
+PROPOSAL: Limit pre-promotion snapshot rollback to the period before the candidate accepts durable writes. After that point, require a demonstrated rollback that preserves those writes or keep admission closed and repair forward. Rehearse a write after the snapshot and verify it survives recovery.
+
+FINDING: F-02
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design, AC-02, AC-03, Test Plan AC-02 and AC-03
+EVIDENCE: The draft says to restore into an isolated location first while supplying the current lifecycle journal. `internal/store/backup.go:212-248` opens the supplied journal writable and reconciles intents and deletions. `internal/store/lifecycle_journal.go:619-635` can commit a prepared deletion during reconciliation. Isolating the output primary alone leaves the authoritative journal exposed to a trial restore.
+PROPOSAL: Require isolated restore verification to use a protected, consistent copy of the authoritative journal and its paired inputs. Verify that the trial leaves both live stores unchanged and that journal drift invalidates the trial before an authorized cutover.
+
+FINDING: F-03
+KIND: factual
+SEVERITY: should-fix
+WHERE: Scope, Design, AC-04, Test Plan AC-04, Open Questions
+EVIDENCE: `internal/http/public_reviewer_control.go:78-83` and `:121-131` make reviewer and ordinary permits mutually exclusive on one listener. The draft keeps App Review under its existing owner while leaving the production route arrangement open. AC-04 can pass an ordinary journey after displacing the reviewer route needed by an active store submission.
+PROPOSAL: Require a verified route and permit layout that preserves active App Review, or an exact owner-approved handover when reviewer access can end. Add an external check of the reviewer journey and its route after enabling ordinary admission whenever App Review remains active.
+
+FINDING: F-04
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design, AC-02, AC-03, AC-04, Test Plan AC-02 through AC-04
+EVIDENCE: `cmd/mychef/main.go:176-179` closes ordinary admission on every startup, and `internal/store/public_native_identity.go:226-238` retires the prior permit. `/readyz` checks schema and email readiness at `internal/http/api.go:583-595`. A release can pass the launch check and leave users unable to sign in after a routine restart even though the service reports ready.
+PROPOSAL: Define who can restore admission after restart, which release and instance evidence they must revalidate, and which approval covers reopening. Exercise a restart during rehearsal and verify the external journey after an authorized reopening.
+
+FINDING: F-05
+KIND: factual
+SEVERITY: should-fix
+WHERE: Scope, Design, AC-04, Test Plan AC-04, Open Questions
+EVIDENCE: The draft allows fresh production initialization and requires preserving newsletter behavior. `docs/internal/plans/newsletter-production-runtime.md:35` and `:85-91` reserve its namespace for same-ID public signup. `cmd/mychef/main.go:148-175` and `cmd/mychef/newsletter_serve.go:99-125` take exclusive locks on both stores. Leaving newsletter on its existing pair while admitting signup against a fresh pair can pass a generic signup check and break the same-ID contract.
+PROPOSAL: For any release that admits ordinary signup, require the newsletter owner to confirm the applicable namespace and an approved transition that preserves subscriber IDs and proof actions. Rehearse signup for an existing synthetic subscriber and confirm that the selected topology never contends for a writable store.
+
+FINDING: F-06
+KIND: factual
+SEVERITY: should-fix
+WHERE: `covers`, Design, AC-01, Test Plan AC-01
+EVIDENCE: `.github/workflows/delivery.yml:280-301` builds the image from the root context and `:313-343` verifies and records the published digest. `scripts/container_release.py:145-150` permits a green run with publication skipped. The draft omits the root image build inputs and the `internal/store/` recovery implementation from `covers`. Its test row does not explicitly reject a green run that produced no release or a receipt whose commit or digest belongs to another run.
+PROPOSAL: Add the applicable image build and store recovery paths to `covers`. Require the actual final `container-release` artifact from the successful canonical run and test both skipped publication and a mismatched receipt.
 
 ## Sources
 
