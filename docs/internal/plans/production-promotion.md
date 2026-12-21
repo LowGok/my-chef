@@ -9,6 +9,7 @@ covers:
   - .dockerignore
   - go.mod
   - go.sum
+  - gitversion.yml
   - .github/workflows/
   - web/
   - deploy/
@@ -16,6 +17,7 @@ covers:
   - cmd/mychef-migrate/
   - cmd/mychef-import-worker/
   - migrations/
+  - internal/auth/
   - internal/config/
   - internal/http/
   - internal/store/
