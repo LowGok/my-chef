@@ -1,0 +1,25 @@
+import org.gradle.api.Action
+
+def compileTasks = [':app:checkDebugAarMetadata', ':app:compileDebugSources']
+if (gradle.parent == null && gradle.startParameter.taskNames != compileTasks) {
+    throw new GradleException('The unsigned dependency init script requires both exact Android compile tasks.')
+}
+
+gradle.beforeProject { project ->
+    if (project.gradle.parent != null || project.path != ':app') return
+
+    project.pluginManager.withPlugin('com.android.application') {
+        project.extensions.getByName('androidComponents').finalizeDsl({ dsl ->
+            if (!dsl.productFlavors.isEmpty() || dsl.defaultConfig.signingConfig != null ||
+                    project.providers.gradleProperty('android.injected.signing.store.file').isPresent()) {
+                throw new GradleException('The unsigned Android dependency compile cannot inherit signing.')
+            }
+            def debug = dsl.buildTypes.getByName('debug')
+            debug.signingConfig = null
+            if (debug.signingConfig != null) {
+                throw new GradleException('Unable to disable signing for the Android debug dependency compile.')
+            }
+            project.logger.lifecycle('MYCHEF_NATIVE_DEPENDENCY_UNSIGNED_DEBUG')
+        } as Action)
+    }
+}
