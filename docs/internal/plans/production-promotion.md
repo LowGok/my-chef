@@ -1,6 +1,7 @@
 ---
-status: planned
-status_description: "Owner accepted the independently reviewed promotion spec."
+status: in-progress
+status_description: "Release selection, isolated staging, and recovery verification are in progress."
+branch: feat/production-promotion
 issue: https://github.com/LowGok/my-chef/issues/66
 goal: "Promote an exact signed MyChef release into a separately admitted production environment with verified data recovery and rollback."
 covers:
