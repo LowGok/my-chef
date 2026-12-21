@@ -5,11 +5,17 @@ issue: https://github.com/LowGok/my-chef/issues/66
 goal: "Promote an exact signed MyChef release into a separately admitted production environment with verified data recovery and rollback."
 covers:
   - README.md
+  - Dockerfile
+  - .dockerignore
+  - go.mod
+  - go.sum
   - .github/workflows/
+  - web/
   - deploy/
   - cmd/mychef/
   - cmd/mychef-migrate/
   - internal/config/
+  - internal/store/
   - scripts/
 ---
 
@@ -23,7 +29,7 @@ Define a production runtime separate from Development and Preview. Carry one exa
 
 Developers can continue merging validated changes and producing signed artifacts through canonical Delivery. A production rollout will select one verified artifact by digest and bind it to a target, a configuration revision, compatible data and migration inputs, and a rollback candidate. Development fixtures and Preview continue independently.
 
-Before any rollout, rehearse the same install, migration, health, and restore procedure with disposable data in an isolated staging runtime. The production record must include the approved audience and the required website, legal, reviewer, and native dependencies for that release. A separate exact approval controls live promotion and any action on live data, routes, or stores.
+Before rollout, rehearse install, migration, admission, restart and recovery with disposable data. Keep traffic closed if the exact restart gate fails. Once production accepts writes, recovery must preserve those writes. Keep the affected lane closed for repair when safe rollback cannot be proved. The production record must include the approved audience and required website, reviewer, newsletter, legal and native dependencies. A separate exact approval controls live promotion and any action on live data, routes, or stores.
 
 ### Background
 
@@ -38,28 +44,31 @@ Directly installing the newest image can bypass verification or couple a product
 
 ## Design
 
-- Record the originating canonical commit and successful Delivery run. Verify the signed image, its exact digest and attested identity, expected platform, and the final scan and provenance receipts before staging or promotion. Build and promote separate artifacts only when the exact scope requires it. A moving tag cannot select a release.
+- Record the originating canonical commit and successful Delivery run. Require that run's final `container-release` artifact. Verify the signed image, exact source and digest bindings, attested identity, expected platform, and final scan and provenance receipts before staging or promotion. A successful CI run that skipped publication, receipt from another run, or moving tag cannot select a release.
 - Bind the production service to its own service identity, approved origin, configuration and credentials, independent primary and lifecycle journal, and recovery storage. No Development, Preview, or production writable directory is shared between those environments. Prove effective service permissions before any promotion. Protect capacity for the current host and existing services. Use existing infrastructure only after it passes the actual production admission. Bring a specific capacity, security, or availability gap back for a hosting decision.
-- Rehearse on an isolated synthetic store. Stop admission or keep it closed, verify the existing state and compatible recovery points, use the candidate migration binary for explicit migration, and validate bounded health. On a first launch use the exact approved production data initialization. A decision to migrate existing live data names the source, write pause, verification and recovery separately. Never silently import Preview users.
+- Rehearse on an isolated synthetic store. Keep admission closed, verify existing state and compatible recovery points, use the selected migration binary, and verify process health. Ordinary admission starts closed on each restart. The production operator binds exact signed release, current instance, config, storage and scoped route evidence before reopening under explicit applicable approval through the existing guarded operator path. Verify a real scoped journey after reopening. Process readiness is a separate check. On a first launch use the exact approved data initialization. Migrating live data requires its own identified source, write pause, approval and recovery. Preview records are outside this migration.
 - Serialize promotion through the existing operator path. Record the expected current release and the precise new digest, audience, serving revision, inverse and approvals before taking the write slot. If current state differs, reconcile from an authoritative read. After a partial step or lost acknowledgement, keep intake closed where needed, determine what took effect, and require a verified retry or reviewed rollback. A failed readiness probe stops the rollout before ordinary traffic admission.
-- Verify rollback with a compatible signed fallback, a saved matching primary snapshot and the current lifecycle journal. Restore into an isolated location first and confirm old sessions and deleted synthetic accounts remain denied. Preserve unrelated routes and all existing service conditions when withdrawing reviewer or production admission. Revalidate restored origin, routing and service state before declaring rollback complete.
-- The production operator records the exact live release, effective provider and retention facts, and required outside-network web/API and legal checks. Reviewer and store work retain their respective role and approval gates. A closed reviewer proof does not by itself qualify ordinary production users.
+- Rehearse a compatible signed fallback against an isolated, protected copy of a consistent primary and lifecycle journal. The restore process may mutate its trial journal copy. The authoritative pair stays outside the trial's effective permissions. Verify neither authoritative store changed, and reject stale trial evidence if the paired recovery inputs change before cutover.
+- The pre-promotion snapshot is eligible only while the candidate has accepted no durable writes. A successful user change after that boundary must survive a demonstrated recovery or fallback based on current consistent data. If a compatible recovery cannot preserve those writes and deletion history, fence admission, retain the authoritative pair, and request approval to repair forward. Permit withdrawal and service or route rollback alone never justify restoring stale data. Revalidate actual origin, route, compatible store, and user-visible service state before declaring recovery complete.
+- Before ordinary admission, compare the exact route and permit layout with active App Review. Reviewer and ordinary permits on a single listener cannot be open together. Preserve any active App Review through an independently verified layout with isolated writer authority, or require an exact owner-approved handover when reviewer access can end. If App Review remains active, recheck its real reviewer journey after changing ordinary admission.
+- For any rollout admitting ordinary signup, the newsletter owner must verify the namespace and an approved transition that preserves existing subscriber identity and allowed proof actions. Keep exclusive ownership of each writable state pair. Prove the existing-subscriber signup and proof behavior in a synthetic rehearsal. Keep signup closed when this dependency is unresolved.
+- Record the exact live release, effective provider and retention facts, and required outside-network web/API and legal checks. Reviewer and store actions retain their role and approval gates. Closed reviewer evidence supports staging.
 
 ## Acceptance Criteria
 
-- [ ] AC-01: An exact digest can be selected only from a successfully verified canonical Delivery run and is bound to the intended production target, configuration, and dependencies.
-- [ ] AC-02: Isolated staging proves the intended runtime identity and storage separation, explicit migration, health, and recoverability while existing service baselines stay healthy.
-- [ ] AC-03: The operator procedure refuses overlapping or stale promotion, reconciles an uncertain step, and restores a compatible signed fallback paired with the current lifecycle journal without reviving deleted data or sessions.
-- [ ] AC-04: The first separately approved production release has an authoritative serving and route receipt, exact external checks, and any required website, legal, or store receipts recorded for the approved audience.
+- [ ] AC-01: Only the exact digest in the verified final artifact from a successful canonical publish run can be selected. It is bound to the intended production target, configuration, and dependencies.
+- [ ] AC-02: Isolated staging proves identity, separation, migration, backup verification and restart with explicit reopening. Existing service baselines stay healthy.
+- [ ] AC-03: The operator procedure refuses overlapping or stale promotion and reconciles an uncertain step. A trial restore changes only its protected copies. Recovery preserves durable writes, deletion history and old-session denial, or keeps the affected lane closed pending an approved forward repair.
+- [ ] AC-04: The first separately approved production release has authoritative serving and route receipts, verified external journeys, and the required reviewer, newsletter, website, legal and store evidence for the approved audience.
 
 ## Test Plan
 
 | Criterion | Proof |
 | --- | --- |
-| AC-01 | Verify the actual canonical workflow and artifact receipts. Supply a fixture for a failed or incomplete Delivery, mutable tag, unverified digest, and wrong target. Observe refusal before staging or write admission. |
-| AC-02 | Run the proposed install path on isolated synthetic data. Record separate effective identities and storage, mounts and capacity, explicit schema/migration steps, closed and healthy runtime probes, and preserved baseline service checks. |
-| AC-03 | In the synthetic release rehearsal exercise a competing promotion, stale current state, and an ambiguous acknowledgement. Prove no repeated write without reconciliation. Restore a compatible signed fallback with a current authoritative journal and verify application state, deletion markers, old session denial, exact rollback configuration and baseline services. |
-| AC-04 | With action-time approval, verify deployed source, digest, data initialization or migration, config, audience, origin and route state. Verify the applicable external browser and native journeys, legal URLs and approved provider or store readbacks at the exact serving revision. Record the observed results and inverse in the operator receipt. |
+| AC-01 | Verify the actual canonical job and final `container-release` artifact. Reject a green run with skipped publication, failed or incomplete verification, a receipt with another run's commit or digest, a mutable tag, and wrong target before staging or write admission. |
+| AC-02 | Rehearse install on isolated synthetic data. Record effective identity, mounts, capacity, explicit migration, closed and ready probes, and intact baselines. Restart to closed admission, verify release and instance evidence, explicitly reopen under test authorization, and verify sign-in and a scoped write. |
+| AC-03 | Exercise competing promotion, stale inputs and ambiguous acknowledgement. Verify a copied pair is used and the authoritative stores stay byte-identical while closed. Change the authoritative journal and require a fresh verification cycle. Commit a synthetic Shopping write after the pre-promotion snapshot, then prove it survives compatible recovery or observe admission staying closed for forward repair without discarding the write. Verify deletion markers, old-session denial and exact route inverse. |
+| AC-04 | With action-time approval verify deployed source, digest, data initialization or migration, config, audience, origin and route state. Check ordinary browser and native journeys, all applicable legal URLs and provider or store readbacks. Verify App Review stays accessible from outside the host if its window is active. For ordinary signup, verify the reviewed namespace, single writer, and synthetic same-ID signup and proof actions before the corresponding live gate. Recheck real user-facing authority after any authorized restart or reopening. |
 
 ## Tasks
 
@@ -67,7 +76,7 @@ None yet. Plan tasks after the reviewed scope is accepted.
 
 ## Open Questions
 
-None before review of the proposed promotion contract. Exact host selection, live data scope, audience, and the activation action must be settled for the release before production admission.
+Exact host selection, live data scope, audience, activation and any reopening authority must be settled for the release before production admission. An unresolved reviewer handover or newsletter namespace transition holds the applicable production gate.
 
 ## Review Log
 
