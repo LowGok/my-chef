@@ -78,7 +78,15 @@ Directly installing the newest image can bypass verification or couple a product
 
 ## Tasks
 
-None yet. Plan tasks after the reviewed scope is accepted.
+- [ ] T1 `scripts/test_production_promotion.py` - Add release-selection tests that fail until the verifier can bind the final Delivery artifact to its successful publish job and reject wrong commits, mutable tags, unverified digests, wrong platforms and mismatched targets (AC-01)
+- [ ] T2 `scripts/production_promotion.py`, `deploy/production/README.md` - Verify the exact canonical artifact, signature, attestations, platform and target binding with the existing Delivery and verification tools. T1 passes and the canonical release receipt can be read without opening admission (AC-01)
+- [ ] T3 `scripts/test_production_promotion.py` - Add staging tests that fail until production identities, mounts and provider access are rejected before startup and restart requires fresh admission (AC-02)
+- [ ] T4 `scripts/production_promotion.py`, `deploy/production/README.md` - Use the existing service and migration entry points to bind staging identity and state, check capacity and isolation, and verify a closed restart followed by a scoped synthetic journey. T3 passes and baseline checks and the staged backup can be read back (AC-02)
+- [ ] T5 `scripts/test_production_promotion.py` - Add recovery tests that fail until an overlapping operation, undrained writer, stale primary or journal, or ambiguous acknowledgement holds admission and an isolated trial cannot change either authoritative store (AC-03)
+- [ ] T6 `scripts/production_promotion.py`, `deploy/production/README.md` - Record writer quiescence and both sides of the recovery cut through the existing guarded operator path. T5 passes, the exact signed fallback serves a scoped synthetic journey from the recovered pair, and post-cut writes, deletion history and old-session denial are checked in the separate forward-repair case (AC-03)
+- [ ] T7 `scripts/test_production_promotion.py` - Add live-preflight tests that fail until the reader rejects a mismatched release, missing evidence or conflicting permits and verifies the ordered route and recovery receipts (AC-04)
+- [ ] T8 `scripts/production_promotion.py`, `deploy/production/README.md` - Make live preflight use the qualified staged revision and current authoritative readbacks. T7 passes in a synthetic rehearsal. Keep checks for the reviewer, newsletter, legal pages, and native stores tied to the approved audience (AC-04)
+- [ ] T9 `docs/internal/plans/production-promotion.md` - With separate action-time authority, verify the first production release against the accepted test plan and record the serving and external receipts. Leave the criterion open if approval or evidence is pending (AC-04)
 
 ## Open Questions
 
