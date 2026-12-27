@@ -1,6 +1,6 @@
 ---
-status: in-progress
-status_description: "Verifying the migrated account stores, deletion, consent and recovery before production handover."
+status: draft
+status_description: "Separate local account tests from the signed recovery rehearsal before production handover."
 branch: feat/account-continuity
 issue: https://github.com/LowGok/my-chef/issues/67
 goal: "Customers can sign up, sign in and delete accounts while existing and new subscribers retain control over their email choices during production handover."
