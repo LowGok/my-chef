@@ -1,6 +1,7 @@
 ---
-status: planned
-status_description: "The owner accepted the account handover design at R-3. Implementation planning is next."
+status: in-progress
+status_description: "Verifying the migrated account stores, deletion, consent and recovery before production handover."
+branch: feat/account-continuity
 issue: https://github.com/LowGok/my-chef/issues/67
 goal: "Customers can sign up, sign in and delete accounts while existing and new subscribers retain control over their email choices during production handover."
 covers:
