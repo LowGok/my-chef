@@ -79,6 +79,35 @@ None.
 | Date | Review | Kind | Commit | Model | Isolation | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
 
+| 2026-12-27 | R-1 | spec | `37795ebbf08eb7338c23d3126e07dcc94b265a34` | unknown | procedural | Two blocking and two should-fix findings. Model identity unattested. |
+
+### R-1
+
+FINDING: F-01
+KIND: factual
+SEVERITY: blocking
+WHERE: Owner summary, Design (planned switch), AC-05, Test Plan AC-05
+EVIDENCE: The plan requires recovery to preserve all committed newsletter decisions and asks the operator to restore a copy and exercise an outstanding withdrawal. internal/store/backup.go:261 calls RestoreNewsletterIdentities on a bound restore. docs/internal/plans/newsletter-production-runtime.md:91 requires restored consent to become pending and old links to fail. The plan gives no way to distinguish a current pair transferred intact from a backup restored under those rules.
+PROPOSAL: Specify separate checks for an intact current pair and a backup restore. Exercise the outstanding withdrawal on the intact pair, then verify pending consent, invalid old links and preserved erasure on restore. Keep admission closed if the recovery path cannot preserve required writes.
+FINDING: F-02
+KIND: factual
+SEVERITY: blocking
+WHERE: Design (account deletion), AC-03, Test Plan AC-03
+EVIDENCE: The deletion rule compares the incarnation and rejects missing history, but a matching incarnation can still have a different ownership epoch or identity class. internal/store/newsletter_identity_transaction.go:191-202 retires a known identity after the user disappears and skips an unknown app user. internal/store/newsletter_identity_journal.go:26 stores the ownership epoch separately. The test row covers a wrong incarnation but omits a same-incarnation ownership mismatch.
+PROPOSAL: Require the journal class and ownership epoch to match the promoted account before removing it. Test a mismatched epoch and a contact record on the same incarnation, checking that the account, consent and deletion receipt count stay unchanged.
+FINDING: F-03
+KIND: factual
+SEVERITY: should-fix
+WHERE: Scope, Design (subscriber promotion), AC-02, Test Plan AC-02
+EVIDENCE: The plan includes email changes but tests only changing the email and replaying old links. internal/auth/email_change.go:335-364 takes a different path when the proposed address already belongs to a newsletter contact. internal/auth/newsletter_email_change_test.go:13-74 checks that the signed-in account survives and both sets of prior proofs lose authority. The proposed test could pass while this path fails on the bound pair.
+PROPOSAL: Specify which account and subscription survive a verified change to an existing contact address. Exercise that path on the migrated pair for pending, confirmed and withdrawn destinations, then verify account identity, consent and both sets of old proofs after restart.
+FINDING: F-04
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design (startup and readiness), AC-04, Test Plan AC-04
+EVIDENCE: internal/config/newsletter.go:123-138 lets fixture mode bypass identity compatibility. cmd/mychef/main.go:460-465 supplies the actual production callbacks. The test plan checks the production calculation alone and sends requests only in fixture mode, so it could pass with a constant negative compatibility result still wired into the production application at cmd/mychef/newsletter_runtime.go:17-18.
+PROPOSAL: Exercise the ordinary application's actual readiness callbacks with enabled settings, a bound synthetic pair and isolated delivery. Require a positive result through the subscription handler and a refusal after compatibility fails, keeping external delivery disabled.
+
 ## Sources
 
 - [Active subscription trial](https://github.com/LowGok/my-chef/issues/67#issuecomment-8111469559) describes the temporary fixture run across restarts.
