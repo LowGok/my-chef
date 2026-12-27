@@ -104,6 +104,7 @@ None.
 | 2026-12-27 | R-2 | spec | `f43b07ca443bd91941957dd1cb982c906f378ce1` | unknown | procedural | One should-fix finding on bound withdrawal. Model identity unattested. |
 | 2026-12-27 | R-3 | spec | `4e6ad95c27160c0fde5a95b921d93e64c864cbda` | unknown | procedural | No findings. Reviewer model identity unattested. |
 | 2026-12-27 | R-3 | spec | `4e6ad95c27160c0fde5a95b921d93e64c864cbda` | n/a | n/a | accepted by owner |
+| 2026-12-27 | R-4 | spec | `084a1e37861eb2a89de1c40d86a0b42bcc291138` | unknown | procedural | No findings. Reviewer model identity unattested. |
 
 ### R-1
 
@@ -142,6 +143,10 @@ EVIDENCE: The revision requires a valid withdrawal after restore, but both named
 PROPOSAL: Add TestMinimisationRestorePreservesKnownOutstandingWithdrawal and TestMinimisationRestoreCurrentWithdrawalOverridesEveryOlderCopy to the bound recovery checks. State which withdrawal links survive the reset and reconcile the earlier runtime plan's blanket invalidation rule.
 
 ### R-3
+
+NO FINDINGS
+
+### R-4
 
 NO FINDINGS
 
