@@ -88,6 +88,7 @@ None.
 
 | 2026-12-27 | R-1 | spec | `37795ebbf08eb7338c23d3126e07dcc94b265a34` | unknown | procedural | Two blocking and two should-fix findings. Model identity unattested. |
 | 2026-12-27 | R-2 | spec | `f43b07ca443bd91941957dd1cb982c906f378ce1` | unknown | procedural | One should-fix finding on bound withdrawal. Model identity unattested. |
+| 2026-12-27 | R-3 | spec | `4e6ad95c27160c0fde5a95b921d93e64c864cbda` | unknown | procedural | No findings. Reviewer model identity unattested. |
 
 ### R-1
 
@@ -124,6 +125,10 @@ SEVERITY: should-fix
 WHERE: Owner summary, Design (backup restore), AC-05, Test Plan AC-05
 EVIDENCE: The revision requires a valid withdrawal after restore, but both named tests create their own stores without binding newsletter identity (internal/newsletter/restore_test.go:47-69,95-114). The second test consumes the withdrawal before backup recovery, requires every restored decision to be pending and accepts ErrProof on replay (internal/newsletter/restore_test.go:142,167-178). Neither test proves a current link can withdraw after the bound restore. The existing bound test at internal/newsletter/minimisation_restore_test.go:479-503 requires the link to change the restored state to unsubscribed. The earlier runtime plan at docs/internal/plans/newsletter-production-runtime.md:91 says all old links remain invalid.
 PROPOSAL: Add TestMinimisationRestorePreservesKnownOutstandingWithdrawal and TestMinimisationRestoreCurrentWithdrawalOverridesEveryOlderCopy to the bound recovery checks. State which withdrawal links survive the reset and reconcile the earlier runtime plan's blanket invalidation rule.
+
+### R-3
+
+NO FINDINGS
 
 ## Sources
 
