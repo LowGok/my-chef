@@ -194,6 +194,10 @@ func main() {
 		logger.Error("account deletion reconciliation required before serving")
 		os.Exit(1)
 	}
+	if err := journal.ValidateNewsletterIdentities(ctx); err != nil {
+		logger.Error("subscriber records require reconciliation before serving")
+		os.Exit(1)
+	}
 	if err := s.SweepDeletionMail(ctx, time.Now().UTC()); err != nil {
 		logger.Error("account notice cleanup unavailable")
 		os.Exit(1)
@@ -460,16 +464,18 @@ func main() {
 	if playWorkerErr != nil {
 		logger.Error("public Play reconciliation is unavailable")
 	}
+	captureHealth := newAppNewsletterHealth(newsletterSettings, newsletterService,
+		func(ctx context.Context) bool {
+			return !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil
+		}, mailService.Ready, newsletterFailed.Load)
 	api := httpapi.New(s, service, httpapi.Config{
 		NativeAppIngress:        nativeAppIngress,
 		PublicSubscriberBilling: publicSubscriberBilling,
-		Newsletter:              newsletterService, NewsletterSettings: newsletterSettings, NewsletterReady: func(ctx context.Context) bool {
-			return newsletterReady(newsletterSettings, !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil, mailService.Ready(ctx), proofKeys != nil && len(proofSettings.RateKey) == 32, newsletterFailed.Load())
-		},
-		NewsletterChecks: func(ctx context.Context) map[string]bool {
-			return newsletterChecks(newsletterSettings, !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil, mailService.Ready(ctx), proofKeys != nil && len(proofSettings.RateKey) == 32, newsletterFailed.Load())
-		},
-		Origin: cfg.Origin, Secure: cfg.Secure, Version: version,
+		Newsletter:              newsletterService,
+		NewsletterSettings:      newsletterSettings,
+		NewsletterReady:         captureHealth.ready,
+		NewsletterChecks:        captureHealth.checks,
+		Origin:                  cfg.Origin, Secure: cfg.Secure, Version: version,
 		Lifecycle: journal, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), AccountMail: !emailCfg.Disabled,
 		AccountReady: func(ctx context.Context) bool { return !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil },
 		EmailWebhook: mailService.Webhook(), EmailReady: func(ctx context.Context) bool {
