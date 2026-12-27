@@ -1,6 +1,6 @@
 ---
-status: draft
-status_description: "Being written; not yet reviewed."
+status: planned
+status_description: "The owner accepted the account handover design at R-3. Implementation planning is next."
 issue: https://github.com/LowGok/my-chef/issues/67
 goal: "Customers can sign up, sign in and delete accounts while existing and new subscribers retain control over their email choices during production handover."
 covers:
@@ -88,6 +88,7 @@ None.
 | 2026-12-27 | R-1 | spec | `37795ebbf08eb7338c23d3126e07dcc94b265a34` | unknown | procedural | Two blocking and two should-fix findings. Model identity unattested. |
 | 2026-12-27 | R-2 | spec | `f43b07ca443bd91941957dd1cb982c906f378ce1` | unknown | procedural | One should-fix finding on bound withdrawal. Model identity unattested. |
 | 2026-12-27 | R-3 | spec | `4e6ad95c27160c0fde5a95b921d93e64c864cbda` | unknown | procedural | No findings. Reviewer model identity unattested. |
+| 2026-12-27 | R-3 | spec | `4e6ad95c27160c0fde5a95b921d93e64c864cbda` | n/a | n/a | accepted by owner |
 
 ### R-1
 
