@@ -35,6 +35,7 @@ export type PlatformTransport = {
 };
 type NativeOptions = {
   platform: "ios" | "android";
+  previewBilling?: boolean;
   credentials: NativeCredentialStore;
   send(path: string, options: RequestInit): Promise<Response>;
   now?: () => number;
@@ -470,6 +471,18 @@ export class NativeTransport implements PlatformTransport {
       }
       throw error;
     }
+  }
+  // Only the fixed native Apple billing operations use this callback. The
+  // shared billing flow never sees the access or refresh token.
+  async authorizeAppleBilling<T>(operation: (access: string) => Promise<T>): Promise<T> {
+    if (this.options.platform !== "ios" || this.options.previewBilling !== true) throw stale();
+    const epoch = this.#epoch;
+    await this.#credentials(epoch);
+    this.#check(epoch);
+    if (!this.#access) throw stale();
+    const result = await operation(this.#access);
+    this.#check(epoch);
+    return result;
   }
   get readNativeOffers(): NativeOfferReader | undefined {
     const purchase = this.options.purchaseNative;

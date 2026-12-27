@@ -18,6 +18,7 @@ import (
 
 func TestPublicReviewerCoreJourneyOverTLS(t *testing.T) {
 	a, private := testAPI(t)
+	a.Config.Planning = &store.PlanningPolicy{HouseholdZone: store.ConfirmedPlanningZone}
 	password := "Fixture reviewer 2026!"
 	const week = "2026-12-07"
 	const menus = "/menus?from=" + week + "&to=2026-12-14"
@@ -144,6 +145,8 @@ func TestPublicReviewerCoreJourneyOverTLS(t *testing.T) {
 	callTLS(native, http.MethodGet, "/api/v1"+shopping, "", authorization, http.StatusForbidden)
 	callTLS(native, http.MethodGet, "/api/native/app/v1"+menus+"&userId=1", "", authorization, http.StatusBadRequest)
 	callTLS(native, http.MethodPost, "/api/native/app/v1/billing/checkout", "{}", authorization, http.StatusNotFound)
+	callTLS(browser, http.MethodGet, "/api/v1/planning", "", nil, http.StatusNotFound)
+	callTLS(native, http.MethodPut, "/api/native/app/v1/planning/zone", `{"zone":"UTC"}`, authorization, http.StatusNotFound)
 	callTLS(native, http.MethodPost, "/api/native/app/v1/reviewer/logout", "", authorization, http.StatusNoContent)
 	callTLS(native, http.MethodGet, "/api/native/app/v1/reviewer/profile", "", authorization, http.StatusForbidden)
 	callTLS(browser, http.MethodGet, publicReviewerBrowserSession, "", nil, http.StatusOK)

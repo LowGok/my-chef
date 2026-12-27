@@ -188,7 +188,8 @@ enum NativeAppIdentity {
         case "session": allowed = method == "GET" || method == "POST"
         case "profile", "planning-reminders": allowed = method == "GET" || method == "PUT"
         case "planning-reminders/installation": allowed = method == "DELETE"
-        case "menus": allowed = method == "GET"
+        case "menus", "planning": allowed = method == "GET"
+        case "planning/zone": allowed = method == "PUT"
         case "login", "refresh", "logout", "account/deletion", "planning-reminders/open": allowed = method == "POST"
         default:
             let detail = suffix.range(of: #"^(?:menus|recipes)/[1-9][0-9]{0,18}$"#, options: .regularExpression) != nil

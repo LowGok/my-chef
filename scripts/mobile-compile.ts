@@ -19,6 +19,7 @@ import {
 } from "./mobile-build";
 import { recordNativeCandidate } from "./mobile-delivery";
 import { matchesHostedAndroidJavaVersion, nativeBuildPlan, verifyCopiedNativeAssets } from "./mobile-hosted";
+import { iosBillingFixtureSource } from "./native-ios-billing";
 
 type Platform = "android" | "ios-simulator" | "ios-device";
 // Build 1 is already installed through owner-only TestFlight.
@@ -30,7 +31,15 @@ const xcode = {
 const stop = () => {
   throw new Error("Compile-only authorization or source identity is invalid.");
 };
-export function compileInputs(value: unknown, platform: string | undefined, nativePR: string | undefined, reminderPR?: string, identityPR?: string, identityLane?: string) {
+export function compileInputs(
+  value: unknown,
+  platform: string | undefined,
+  nativePR: string | undefined,
+  reminderPR?: string,
+  identityPR?: string,
+  identityLane?: string,
+  subscriptionPR?: string,
+) {
   const event = value as {
     action?: string;
     number?: number;
@@ -38,6 +47,7 @@ export function compileInputs(value: unknown, platform: string | undefined, nati
     label?: { name?: string };
     repository?: { id?: number; full_name?: string; private?: boolean };
     pull_request?: {
+      number?: number;
       base?: { ref?: string };
       head?: { sha?: string; ref?: string; repo?: { id?: number; full_name?: string } };
     };
@@ -50,9 +60,12 @@ export function compileInputs(value: unknown, platform: string | undefined, nati
   const identity = label === "native-identity-compile" || installedIdentity;
   const lane = identity ? nativeIdentity(identityLane!).lane : "preview";
   if (identity && !identityLane || !identity && identityLane !== undefined && identityLane !== "preview") stop();
-  const approvedPR = identity ? identityPR : reminder ? reminderPR : nativePR;
+  const subscription = label === "native-subscription-fixture";
+  const approvedPR = identity ? identityPR : subscription ? subscriptionPR : reminder ? reminderPR : nativePR;
   const allowed = identity
     ? androidOnlyIdentity ? platform === "android" : label === "native-identity-compile" || platform === "android" || platform === "ios-simulator"
+    : subscription
+    ? (platform === "android" || platform === "ios-simulator") && event.pull_request?.number === event.number
     : reminder
     ? platform === "android" || platform === "ios-simulator"
     : label === "native-compile" ||
@@ -71,7 +84,7 @@ export function compileInputs(value: unknown, platform: string | undefined, nati
     event.pull_request?.base?.ref !== "main" ||
     head?.repo?.full_name !== "LowGok/my-chef" ||
     head.repo.id !== 1454481532 ||
-    head.ref !== (identity ? "feat/native-app-identity" : reminder ? "feat/weekly-reminders" : "feat/native-mobile") ||
+    head.ref !== (identity ? "feat/native-app-identity" : subscription ? "feat/subscription-billing" : reminder ? "feat/weekly-reminders" : "feat/native-mobile") ||
     !/^[a-f0-9]{40}$/.test(head.sha ?? "") ||
     !["android", "ios-simulator", "ios-device"].includes(platform ?? "")
   )
@@ -81,7 +94,7 @@ export function compileInputs(value: unknown, platform: string | undefined, nati
     commit: head!.sha!,
     identityLane: lane,
     installed:
-      installedIdentity || reminder || label === "native-installed" || label === `native-installed-${platform}`,
+      installedIdentity || subscription || reminder || label === "native-installed" || label === `native-installed-${platform}`,
   };
 }
 export function compilePlan(
@@ -89,8 +102,11 @@ export function compilePlan(
   bootstrap: boolean,
   simulatorEntitlements?: string,
   lane: NativeIdentityLane = "preview",
+  iosBillingFixture = false,
 ) {
   const identity = nativeIdentity(lane);
+  if (iosBillingFixture && (platform !== "ios-simulator" || lane !== "preview" || !simulatorEntitlements))
+    stop();
   if (
     simulatorEntitlements &&
     (platform !== "ios-simulator" ||
@@ -106,6 +122,8 @@ export function compilePlan(
         0,
         `MYCHEF_SIMULATOR_LDFLAGS=-Wl,-sectcreate,__TEXT,__entitlements,${simulatorEntitlements}`,
       );
+    if (iosBillingFixture)
+      plan.splice(-1, 0, "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) MYCHEF_BILLING_SIMULATOR");
     return plan;
   }
   if (platform !== "android") return stop();
@@ -207,14 +225,18 @@ async function compile() {
     process.env.GITHUB_REPOSITORY !== "LowGok/my-chef"
   )
     stop();
+  const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
   const input = compileInputs(
-    JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")),
+    event,
     process.env.NATIVE_PLATFORM,
     process.env.NATIVE_VERIFICATION_PR,
     process.env.NATIVE_REMINDER_PR,
     process.env.NATIVE_IDENTITY_PR,
     process.env.NATIVE_IDENTITY_LANE,
+    process.env.NATIVE_SUBSCRIPTION_PR,
   );
+  const iosBillingFixture = input.platform === "ios-simulator" &&
+    event.label.name === "native-subscription-fixture";
   const root = resolve(import.meta.dir, ".."),
     mobile = join(root, "mobile"),
     generated = join(mobile, ".generated"),
@@ -310,8 +332,11 @@ async function compile() {
     run(["bun", "install", "--frozen-lockfile"], join(root, "web"));
     run(["bun", "install", "--frozen-lockfile"], mobile);
     run(["bun", "run", "build"], join(root, "web"));
+    const web = join(root, "web/dist/app");
+    if (iosBillingFixture)
+      await writeFile(join(web, "mychef-ios-billing-fixture.js"), iosBillingFixtureSource(), { mode: 0o600, flag: "wx" });
     await prepareMobileBundle(
-      join(root, "web/dist/app"),
+      web,
       generated,
       createMobileConfig("https://localhost:8977", "preview", input.identityLane),
       input.commit,
@@ -352,7 +377,7 @@ async function compile() {
         `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>application-identifier</key><string>${identity}</string><key>keychain-access-groups</key><array><string>${identity}</string></array></dict></plist>\n`,
       );
     }
-    const plan = compilePlan(input.platform, bootstrap, simulatorEntitlements, bundle.identityLane);
+    const plan = compilePlan(input.platform, bootstrap, simulatorEntitlements, bundle.identityLane, iosBillingFixture);
     run(plan, input.platform === "android" ? join(mobile, "android") : mobile);
     if (input.platform === "android") await retainDependencies();
     const packagedMetadata=input.platform==="android"

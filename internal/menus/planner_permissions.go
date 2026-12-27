@@ -33,19 +33,43 @@ type plannerJob struct {
 }
 
 func (s *Service) PreparePlanner(ctx context.Context, key store.PlannerPermissionKey, actor store.PersonalActor, input domain.MenuInput, images bool) (domain.PlannerNotice, error) {
-	if actor.UserID != key.Owner || input.Validate() != nil || images && s.images == nil {
+	return s.preparePlanner(ctx, key, actor, input, images, 0)
+}
+
+func (s *Service) PreparePlannerCorrection(ctx context.Context, key store.PlannerPermissionKey, actor store.PersonalActor, mealID int64, images bool) (domain.PlannerNotice, error) {
+	if mealID < 1 || s.options.Planning == nil {
+		return domain.PlannerNotice{}, store.ErrPlanningTier
+	}
+	return s.preparePlanner(ctx, key, actor, domain.MenuInput{}, images, mealID)
+}
+
+func (s *Service) preparePlanner(ctx context.Context, key store.PlannerPermissionKey, actor store.PersonalActor, input domain.MenuInput, images bool, correctionID int64) (domain.PlannerNotice, error) {
+	if actor.UserID != key.Owner || (correctionID == 0 && input.Validate() != nil) || images && s.images == nil {
 		return domain.PlannerNotice{}, store.ErrPlannerPermission
 	}
 	var snapshot domain.GenerationRequest
 	err := s.store.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var allocation *store.PlanningAllocation
 		var err error
-		snapshot, err = s.plannerSnapshot(tx, actor, key.Handle, input)
+		if correctionID != 0 {
+			var owner store.User
+			if err := tx.First(&owner, actor.UserID).Error; err != nil {
+				return err
+			}
+			input, allocation, err = s.options.Planning.ReserveCorrection(ctx, tx, owner, correctionID)
+		} else if s.options.Planning != nil {
+			allocation, err = s.options.Planning.ReserveGeneration(ctx, tx, actor.UserID, input)
+		}
+		if err != nil {
+			return err
+		}
+		snapshot, err = s.plannerSnapshot(tx, actor, key.Handle, input, allocation)
 		return err
 	})
 	if err != nil {
 		return domain.PlannerNotice{}, err
 	}
-	scope, err := s.plannerScope(snapshot, images)
+	scope, err := s.plannerScope(snapshot, images, correctionID)
 	if err != nil {
 		return domain.PlannerNotice{}, err
 	}
@@ -62,11 +86,22 @@ func (s *Service) PreparePlanner(ctx context.Context, key store.PlannerPermissio
 }
 
 func (s *Service) AllowPlanner(ctx context.Context, key store.PlannerPermissionKey, actor store.PersonalActor, input domain.MenuInput, images bool, revision string) (domain.PlannerRequestStatus, error) {
+	return s.allowPlanner(ctx, key, actor, input, images, revision, 0)
+}
+
+func (s *Service) AllowPlannerCorrection(ctx context.Context, key store.PlannerPermissionKey, actor store.PersonalActor, mealID int64, images bool, revision string) (domain.PlannerRequestStatus, error) {
+	if mealID < 1 || s.options.Planning == nil {
+		return domain.PlannerRequestStatus{}, store.ErrPlanningTier
+	}
+	return s.allowPlanner(ctx, key, actor, domain.MenuInput{}, images, revision, mealID)
+}
+
+func (s *Service) allowPlanner(ctx context.Context, key store.PlannerPermissionKey, actor store.PersonalActor, input domain.MenuInput, images bool, revision string, correctionID int64) (domain.PlannerRequestStatus, error) {
 	if actor.UserID != key.Owner || revision != plannerNoticeRevision || images && s.images == nil {
 		return domain.PlannerRequestStatus{}, store.ErrPlannerPermission
 	}
 	job := &plannerJob{key: key, images: images}
-	operation, err := s.start(ctx, key.Owner, key.Handle, input, actor, job)
+	operation, err := s.start(ctx, key.Owner, key.Handle, input, actor, job, correctionID)
 	if err != nil {
 		return domain.PlannerRequestStatus{}, err
 	}
@@ -152,7 +187,7 @@ func (s *Service) finishPlanner(job *plannerJob) {
 	}
 }
 
-func (s *Service) plannerSnapshot(tx *gorm.DB, actor store.PersonalActor, handle string, input domain.MenuInput) (domain.GenerationRequest, error) {
+func (s *Service) plannerSnapshot(tx *gorm.DB, actor store.PersonalActor, handle string, input domain.MenuInput, allocation *store.PlanningAllocation) (domain.GenerationRequest, error) {
 	now := s.plannerClock()
 	// Keep favorite assignment stable between disclosure and admission. As in
 	// the ordinary planner, different requests can assign open dates differently.
@@ -162,19 +197,32 @@ func (s *Service) plannerSnapshot(tx *gorm.DB, actor store.PersonalActor, handle
 			return bytes.Compare(a[:], b[:]) < 0
 		})
 	}
-	favorites, err := store.CaptureFavorites(tx, actor.UserID, input, shuffle, store.PersonalPlanning{Actor: actor, Entitlements: s.options.PersonalEntitlements, Now: now})
-	if err != nil {
-		return domain.GenerationRequest{}, err
+	var favorites []domain.PlannedFavorite
+	if allocation == nil || allocation.CorrectionMealID == 0 {
+		var err error
+		favorites, err = store.CaptureFavorites(tx, actor.UserID, input, shuffle, store.PersonalPlanning{
+			Actor: actor, Entitlements: s.options.PersonalEntitlements, Now: now, Tier: s.options.Planning,
+		})
+		if err != nil {
+			return domain.GenerationRequest{}, err
+		}
 	}
 	var owner store.User
 	if err := tx.First(&owner, actor.UserID).Error; err != nil {
 		return domain.GenerationRequest{}, err
 	}
-	return domain.GenerationRequest{MenuInput: input, Preferences: owner.Preferences(), CurrentDate: now.UTC().Format(time.DateOnly), Favorites: favorites}, nil
+	today := now.UTC().Format(time.DateOnly)
+	if allocation != nil {
+		today = allocation.Today
+	}
+	return domain.GenerationRequest{MenuInput: input, Preferences: owner.Preferences(), CurrentDate: today, Favorites: favorites}, nil
 }
 
-func (s *Service) plannerScope(snapshot domain.GenerationRequest, images bool) (store.PlannerPermissionScope, error) {
-	body, err := json.Marshal(snapshot)
+func (s *Service) plannerScope(snapshot domain.GenerationRequest, images bool, correctionID int64) (store.PlannerPermissionScope, error) {
+	body, err := json.Marshal(struct {
+		domain.GenerationRequest
+		CorrectionMealID int64 `json:"correctionMealId,omitempty"`
+	}{GenerationRequest: snapshot, CorrectionMealID: correctionID})
 	if err != nil {
 		return store.PlannerPermissionScope{}, err
 	}
@@ -260,11 +308,11 @@ func (s *Service) withPlannerDispatch(ctx context.Context, job *plannerJob) cont
 
 func (s *Service) publishPlannerMenu(ctx context.Context, job *plannerJob, row store.Generation, input domain.MenuInput, recipes []domain.RecipeContent) (domain.Menu, error) {
 	if job == nil {
-		return s.store.SaveMenu(ctx, row.UserID, row.ID, input, recipes, s.options.PersonalEntitlements)
+		return s.store.SaveMenuForPlan(ctx, row.UserID, row.ID, input, recipes, s.options.PersonalEntitlements, s.options.Planning)
 	}
 	job.mu.Lock()
 	defer job.mu.Unlock()
-	return s.store.SavePermittedMenu(ctx, row.UserID, row.ID, input, recipes, s.plannerPublication(job), s.options.PersonalEntitlements)
+	return s.store.SavePermittedMenuForPlan(ctx, row.UserID, row.ID, input, recipes, s.options.PersonalEntitlements, s.options.Planning, s.plannerPublication(job))
 }
 
 func (s *Service) plannerPublication(job *plannerJob) func(*gorm.DB) error {

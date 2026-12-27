@@ -24,6 +24,8 @@ if (identityLane == 'public-app' && runtimeIdentity.plugins?.MyChefNative?.apiOr
 
 android.sourceSets.main.manifest.srcFile(identityLane != 'preview' ? 'src/appIdentity/AndroidManifest.xml' : 'src/main/AndroidManifest.xml')
 def publicBilling = identityLane == 'public-app'
+def previewBilling = identityLane == 'preview'
+android.sourceSets.main.java.srcDir(previewBilling ? 'src/previewBilling/java' : 'src/noPreviewBilling/java')
 if (publicBilling) {
     android.sourceSets.main.res.srcDir('src/publicIdentity/res')
     android.sourceSets.main.java.srcDir('src/publicIdentity/java')
@@ -41,6 +43,11 @@ def privateResourcesPath = providers.gradleProperty('mychefFirebaseResources').o
 if (pushPublic && (identityLane != 'public-app' || pushPreview || privateResourcesPath != null ||
         !publicReceiptPath || !publicReceiptSha || !new File(publicReceiptPath).isAbsolute())) {
     throw new GradleException('Public Firebase requires its own approved receipt and production app lane')
+}
+
+if (previewBilling) {
+    def billingLock = pushPreview ? '_app-push-preview-billing.lockfile' : '_app-preview-billing.lockfile'
+    dependencyLocking.lockFile = file("$rootDir/dependency-locks/$billingLock")
 }
 
 if (publicBilling) {
@@ -84,7 +91,7 @@ if (pushPreview || pushPublic) {
     if (resources != null) android.sourceSets.main.res.srcDir(resources)
     android.sourceSets.main.java.srcDir('src/push/java')
     android.sourceSets.debug.manifest.srcFile('src/push/AndroidManifest.xml')
-    if (!publicBilling) dependencyLocking.lockFile = file("$rootDir/dependency-locks/_app-push-preview.lockfile")
+    if (!publicBilling && !previewBilling) dependencyLocking.lockFile = file("$rootDir/dependency-locks/_app-push-preview.lockfile")
 } else {
     android.sourceSets.main.java.srcDir('src/noPush/java')
 }
@@ -140,10 +147,8 @@ repositories {
 
 dependencies {
     if (pushPreview || pushPublic) implementation 'com.google.firebase:firebase-messaging:25.1.3'
-    if (publicBilling) {
-        implementation 'com.android.billingclient:billing:9.1.0'
-        implementation 'com.google.android.play:integrity:1.6.0'
-    }
+    if (publicBilling || previewBilling) implementation 'com.android.billingclient:billing:9.1.0'
+    if (publicBilling) implementation 'com.google.android.play:integrity:1.6.0'
 
     // Independent cookie jar: Capacitor installs a global Java CookieHandler.
     implementation 'com.squareup.okhttp3:okhttp:5.5.1'

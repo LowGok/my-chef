@@ -6,12 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/LowGok/my-chef/internal/auth"
+	"github.com/LowGok/my-chef/internal/billing"
 	"github.com/LowGok/my-chef/internal/domain"
 	"github.com/LowGok/my-chef/internal/menus"
 	"github.com/LowGok/my-chef/internal/providers"
@@ -256,5 +258,134 @@ func TestPublicOrdinaryNativeSessionUsesVerifiedAccountAndCurrentPolicy(t *testi
 	persisted, err := a.Store.Shopping(ctx, owner.ID, week)
 	if err != nil || persisted.Revision != saved.Revision || len(persisted.Items) != 1 || persisted.Items[0].Name != "Fixture oats" {
 		t.Fatal("withdrawal changed the previously committed Shopping edit", err)
+	}
+}
+
+func TestPublicOrdinaryPlanningUsesOwnerTimezoneAndProductionEntitlement(t *testing.T) {
+	a, private := testAPI(t)
+	ctx := t.Context()
+	a.Config.Verification = &auth.EmailVerification{}
+	path := filepath.Join(t.TempDir(), "premium.lifecycle")
+	initial, err := a.Store.InitializeLifecycleJournal(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigratePremiumJournal(ctx, a.Store.Path, path); err != nil {
+		t.Fatal(err)
+	}
+	lifecycle, err := a.Store.OpenLifecycleJournal(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lifecycle.Close() })
+	journal, err := lifecycle.StartPremiumRuntime(ctx, a.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscriber := &PublicSubscriberBilling{journal: journal}
+	a.Config.Planning = &store.PlanningPolicy{HouseholdZone: store.ConfirmedPlanningZone, Entitlements: subscriber.Entitlements()}
+	generator, err := menus.New(a.Store, providers.Fixture{}, nil, menus.Options{RequirePlannerPermission: true, Planning: a.Config.Planning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer generator.Close()
+	a.Generator = generator
+	if _, err := a.Store.SetPublicNativeIdentityPolicy(ctx, 0, true, 0, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	edge, assertion := publicReviewerEdgeFixture(t)
+	entry := a.publicReviewerEntry(&publicReviewerSessions{}, edge)
+	jwt := assertion(nil)
+	call := func(method, suffix, body, bearer string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequestWithContext(ctx, method, nativeAppPrefix+suffix, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Cf-Access-Jwt-Assertion", jwt)
+		r.Header.Set(publicReviewerClientIPHeader, "192.0.2.19")
+		if bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		w := httptest.NewRecorder()
+		entry.ServeHTTP(w, r)
+		return w
+	}
+	for _, fixture := range []struct {
+		name        string
+		environment billing.Environment
+		premium     bool
+	}{
+		{"planning-free", billing.Sandbox, false},
+		{"planning-premium", billing.Production, true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			const password = "A synthetic planning fixture 2026!"
+			email := fixture.name + "@example.test"
+			owner, err := a.Auth.Register(ctx, auth.Registration{
+				Email: email, Username: fixture.name, Password: password, FirstName: "Planning", LastName: "Fixture",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Store.DB.Model(&owner).Update("email_verified_at", time.Now().Unix()).Error; err != nil {
+				t.Fatal(err)
+			}
+			profile, err := a.Store.AccountProfile(ctx, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			attempt, err := journal.Reserve(ctx, profile.AccountInstance, fixture.environment, billing.Apple, billing.Monthly, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := journal.Launch(ctx, attempt, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := journal.Fulfil(ctx, billing.VerifiedPeriod{
+				Store: billing.Apple, Environment: fixture.environment, Binding: attempt.Binding,
+				Subscription: "synthetic-" + fixture.name, Transaction: "paid-" + fixture.name,
+				Interval: billing.Monthly, StartsAt: now, PaidThrough: now.Add(time.Hour), ObservedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			anonymous := nativeReply(t, call(http.MethodPost, "session", `{"platform":"ios"}`, ""), http.StatusCreated)
+			credentials, _ := json.Marshal(map[string]string{"email": email, "password": password})
+			session := nativeReply(t, call(http.MethodPost, "login", string(credentials), anonymous.AccessToken), http.StatusOK)
+			read := func(w *httptest.ResponseRecorder) store.PlanningStatus {
+				t.Helper()
+				var status store.PlanningStatus
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil {
+					t.Fatalf("ordinary planning returned %d %s", w.Code, w.Body.String())
+				}
+				return status
+			}
+			if status := read(call(http.MethodGet, "planning", "", session.AccessToken)); status.Zone != "" {
+				t.Fatal("an unconfirmed zone was invented")
+			}
+			privateAnonymous := nativeReply(t, callNative(private, http.MethodPost, "/session", `{"platform":"ios"}`, ""), http.StatusCreated)
+			privateSession := nativeReply(t, callNative(private, http.MethodPost, "/login", string(credentials), privateAnonymous.AccessToken), http.StatusOK)
+			if got := call(http.MethodPut, "planning/zone", `{"zone":"UTC"}`, privateSession.AccessToken); got.Code != http.StatusUnauthorized {
+				t.Fatalf("ordinary planning accepted a Preview identity: %d", got.Code)
+			}
+			if got := call(http.MethodPut, "planning/zone?userId=1", `{"zone":"UTC"}`, session.AccessToken); got.Code != http.StatusNotFound {
+				t.Fatalf("zone write admitted a query: %d", got.Code)
+			}
+			status := read(call(http.MethodPut, "planning/zone", `{"zone":"Europe/Brussels"}`, session.AccessToken))
+			if status.Zone != "Europe/Brussels" || status.Premium != fixture.premium || (status.LastWeek > status.FirstWeek) != fixture.premium {
+				t.Fatalf("incorrect owner calendar: %+v", status)
+			}
+			if got := read(call(http.MethodGet, "planning", "", session.AccessToken)); got != status {
+				t.Fatalf("saved timezone was not retained: %+v", got)
+			}
+			if got := call(http.MethodGet, "shopping/"+status.FirstWeek, "", session.AccessToken); got.Code != http.StatusOK {
+				t.Fatalf("calendar did not unblock native Shopping: %d", got.Code)
+			}
+			if got := call(http.MethodPost, "recipes/1/correction", `{}`, session.AccessToken); got.Code != http.StatusNotFound {
+				t.Fatalf("unguarded direct correction entered ordinary public routes: %d", got.Code)
+			}
+		})
 	}
 }

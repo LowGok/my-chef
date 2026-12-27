@@ -230,6 +230,16 @@ func TestPublicSubscriberRecoveryIsSeparateFromAppSessions(t *testing.T) {
 			apple := configured[billing.Apple]
 			apple.ReconcileApple = true
 			configured[billing.Apple] = apple
+			// A new process opens the same file with a new in-memory lifecycle.
+			// A second subscriber on the old handle deliberately shares its generation.
+			if err := lifecycle.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := a.Store.OpenLifecycleJournal(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lifecycle = reopened
 			install := func() http.Handler {
 				t.Helper()
 				subscription, err := NewPublicSubscriberBilling(ctx, a.Store, lifecycle, configured)

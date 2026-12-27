@@ -755,6 +755,41 @@ public class MyChefNativePlugin extends Plugin {
         for (Call operation : calls.values()) if ("media".equals(operation.request().tag()) || (operation.request().url().encodedPath().startsWith("/api/native/v1/personal-photos/") || operation.request().url().encodedPath().startsWith("/api/native/app/v1/personal-photos/"))) operation.cancel();
         reply(call);
     }
+    private NativePlaySubscriptions subscriptions;
+    private NativePlaySubscriptions subscriptions() {
+        if (subscriptions == null) subscriptions = new NativePlaySubscriptions(getContext());
+        return subscriptions;
+    }
+    private boolean previewBillingAllowed(PluginCall call) {
+        if (origin != null && "preview".equals(identityLane()) &&
+                "com.gkldevelopment.mychef.preview".equals(getContext().getPackageName())) return true;
+        call.reject("Subscription is unavailable", "native_billing");
+        return false;
+    }
+    private void billingReply(PluginCall call, JSObject value) {
+        if (value == null) call.reject("Play Billing is unavailable", "native_billing");
+        else reply(call, value);
+    }
+    @PluginMethod public void billingQuotes(PluginCall call) {
+        if (!previewBillingAllowed(call)) return;
+        getBridge().executeOnMainThread(() -> subscriptions().quotes(call.getArray("plans"), value -> billingReply(call, value)));
+    }
+    @PluginMethod public void billingPurchase(PluginCall call) {
+        if (!previewBillingAllowed(call)) return;
+        getBridge().executeOnMainThread(() -> subscriptions().purchase(getActivity(), call.getData(), value -> billingReply(call, value)));
+    }
+    @PluginMethod public void billingUnfinished(PluginCall call) {
+        if (!previewBillingAllowed(call)) return;
+        getBridge().executeOnMainThread(() -> subscriptions().receipts(true, value -> billingReply(call, value)));
+    }
+    @PluginMethod public void billingRestore(PluginCall call) {
+        if (!previewBillingAllowed(call)) return;
+        getBridge().executeOnMainThread(() -> subscriptions().receipts(false, value -> billingReply(call, value)));
+    }
+    @PluginMethod public void billingFinish(PluginCall call) {
+        if (!previewBillingAllowed(call)) return;
+        getBridge().executeOnMainThread(() -> subscriptions().finish(call.getString("id"), value -> billingReply(call, value)));
+    }
     // Private files, source URIs and export bytes are never activity-restorable.
     @Override protected Bundle saveInstanceState() { return null; }
     @PluginMethod public void cancelRequest(PluginCall call) {
@@ -765,6 +800,7 @@ public class MyChefNativePlugin extends Plugin {
         reply(call);
     }
     @Override protected void handleOnDestroy() {
+        if (subscriptions != null) subscriptions.close();
         if (connectivity != null && networkCallback != null) connectivity.unregisterNetworkCallback(networkCallback);
         mediaEpoch++; clearExport(); mediaPending = null;
         for (Call call : calls.values()) call.cancel(); calls.clear();

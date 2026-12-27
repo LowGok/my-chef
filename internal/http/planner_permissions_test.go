@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -189,4 +190,87 @@ func TestPlannerPermissionLoopbackDispatch(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("approved request reached loopback %d times", calls.Load())
 	}
+}
+
+func TestPlannerCorrectionPermissionPreservesFreeAllowance(t *testing.T) {
+	api, _, account, token := lifecycleHTTPFixture(t)
+	if err := api.Store.DB.Model(&account).Update("email_verified_at", time.Now().Unix()).Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	policy := &store.PlanningPolicy{
+		HouseholdZone: store.ConfirmedPlanningZone,
+		Now:           func() time.Time { return time.Date(2026, 11, 19, 16, 0, 0, 0, time.UTC) },
+	}
+	service, err := menus.New(api.Store, providers.Fixture{}, nil, menus.Options{RequirePlannerPermission: true, Planning: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(service.Close)
+	api.Generator, api.Config.Planning = service, policy
+	handler := api.Handler(nil)
+	request := func(method, path, body string, status int, contains string) string {
+		t.Helper()
+		w := call(handler, method, path, body, token, auth.CSRF(token), api.Config.Origin)
+		if w.Code != status || !strings.Contains(w.Body.String(), contains) {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	request("PUT", "/api/v1/planning/zone", `{"zone":"Europe/Brussels"}`, 200, "Europe/Brussels")
+	var meals []store.Meal
+	for _, day := range []string{"2026-11-16", "2026-11-17", "2026-11-20"} {
+		meal := store.Meal{CreatorID: account.ID, CreationDate: day, RecipeTitle: "Incomplete dinner",
+			Instructions: store.Ptr("[]"), ImageStatus: "ready"}
+		if err := api.Store.DB.Create(&meal).Error; err != nil {
+			t.Fatal(err)
+		}
+		meals = append(meals, meal)
+	}
+	wait := func(raw string) {
+		t.Helper()
+		var accepted domain.PlannerRequestStatus
+		if err := json.Unmarshal([]byte(raw), &accepted); err != nil || accepted.Operation == nil {
+			t.Fatalf("admission returned no operation: %v", err)
+		}
+		id, err := strconv.ParseInt(accepted.Operation.ID, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			result, err := service.Status(ctx, account.ID, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch result.Status {
+			case "succeeded":
+				return
+			case "failed":
+				t.Fatalf("approved operation failed: %+v", result)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("approved operation did not finish")
+	}
+	object := `{"input":{"dates":["2026-11-16"],"adults":2,"children":0,"maxMinutes":30,"budget":"low","region":"Belgium","creativity":2,"replaceExisting":true}}`
+	base := "/api/v1/planner-permissions/"
+	replacement := base + strings.Repeat("a", 32)
+	request("POST", replacement+"/prepare", object, 200, "planner-v1")
+	wait(request("POST", replacement+"/allow", object[:len(object)-1]+`,"noticeRevision":"planner-v1"}`, 202, "admitted"))
+	request("POST", "/api/v1/recipes/"+strconv.FormatInt(meals[1].ID, 10)+"/correction", "{}", 409, "planner_permission")
+	correction := base + strings.Repeat("b", 32)
+	prepare := fmt.Sprintf(`{"correctionMealId":"%d"}`, meals[1].ID)
+	request("POST", correction+"/prepare", object[:len(object)-1]+fmt.Sprintf(`,"correctionMealId":"%d"}`, meals[1].ID), 400, "invalid_input")
+	request("POST", correction+"/prepare", prepare, 200, "2026-11-17")
+	request("POST", correction+"/allow", fmt.Sprintf(`{"correctionMealId":"%d","noticeRevision":"planner-v1"}`, meals[2].ID), 409, "planner_permission")
+	wait(request("POST", correction+"/allow", prepare[:len(prepare)-1]+`,"noticeRevision":"planner-v1"}`, 202, "admitted"))
+	var stored int64
+	if err := api.Store.DB.Model(&store.Meal{}).Where("meal_id=?", meals[1].ID).Count(&stored).Error; err != nil || stored != 0 {
+		t.Fatalf("the reviewed correction did not replace its target: %d %v", stored, err)
+	}
+	if err := api.Store.DB.Model(&store.Meal{}).Where("meal_id=?", meals[2].ID).Count(&stored).Error; err != nil || stored != 1 {
+		t.Fatalf("the correction changed an unapproved target: %d %v", stored, err)
+	}
+	request("POST", base+strings.Repeat("c", 32)+"/prepare", object, 409, "planning_limit")
 }

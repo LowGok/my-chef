@@ -16,9 +16,23 @@ type plannerPermissionService interface {
 	CancelPlanner(context.Context, store.PlannerPermissionKey) (domain.PlannerRequestStatus, error)
 }
 
+type plannerCorrectionService interface {
+	PreparePlannerCorrection(context.Context, store.PlannerPermissionKey, store.PersonalActor, int64, bool) (domain.PlannerNotice, error)
+	AllowPlannerCorrection(context.Context, store.PlannerPermissionKey, store.PersonalActor, int64, bool, string) (domain.PlannerRequestStatus, error)
+}
+
 type plannerIntent struct {
-	Input         domain.MenuInput `json:"input"`
-	IncludeImages bool             `json:"includeImages"`
+	Input            *domain.MenuInput `json:"input"`
+	CorrectionMealID string            `json:"correctionMealId"`
+	IncludeImages    bool              `json:"includeImages"`
+}
+
+func (intent plannerIntent) request() (input domain.MenuInput, correctionID int64, ok bool) {
+	if intent.Input != nil {
+		return *intent.Input, 0, intent.CorrectionMealID == "" && intent.Input.Validate() == nil
+	}
+	id, err := strconv.ParseInt(intent.CorrectionMealID, 10, 64)
+	return input, id, err == nil && id > 0 && strconv.FormatInt(id, 10) == intent.CorrectionMealID
 }
 
 type plannerAllow struct {
@@ -91,14 +105,25 @@ func (a *API) preparePlanner(w http.ResponseWriter, r *http.Request, service pla
 	if !a.decode(w, r, &intent) {
 		return
 	}
-	if intent.Input.Validate() != nil {
-		a.fail(w, r, http.StatusBadRequest, "invalid_input", "Check the menu dates and preferences.")
+	input, correctionID, ok := intent.request()
+	if !ok {
+		a.fail(w, r, http.StatusBadRequest, "invalid_input", "Choose a meal correction or check the menu dates and preferences.")
 		return
 	}
 	if !a.throttle(w, r, "planner-prepare:"+strconv.FormatInt(key.Owner, 10), 10) {
 		return
 	}
-	reply, err := service.PreparePlanner(r.Context(), key, personalActor(r), intent.Input, intent.IncludeImages)
+	if correctionID != 0 {
+		corrections, ok := service.(plannerCorrectionService)
+		if !ok {
+			a.plannerReply(w, r, http.StatusConflict, nil, store.ErrPlannerPermission)
+			return
+		}
+		reply, err := corrections.PreparePlannerCorrection(r.Context(), key, personalActor(r), correctionID, intent.IncludeImages)
+		a.plannerReply(w, r, http.StatusOK, reply, err)
+		return
+	}
+	reply, err := service.PreparePlanner(r.Context(), key, personalActor(r), input, intent.IncludeImages)
 	a.plannerReply(w, r, http.StatusOK, reply, err)
 }
 
@@ -107,14 +132,25 @@ func (a *API) allowPlanner(w http.ResponseWriter, r *http.Request, service plann
 	if !a.decode(w, r, &intent) {
 		return
 	}
-	if intent.Input.Validate() != nil || len(intent.NoticeRevision) < 1 || len(intent.NoticeRevision) > 100 {
+	input, correctionID, ok := intent.request()
+	if !ok || len(intent.NoticeRevision) < 1 || len(intent.NoticeRevision) > 100 {
 		a.fail(w, r, http.StatusBadRequest, "invalid_input", "Check the plan and the permission notice.")
 		return
 	}
 	if !a.throttle(w, r, "generate:"+strconv.FormatInt(key.Owner, 10), 5) {
 		return
 	}
-	reply, err := service.AllowPlanner(r.Context(), key, personalActor(r), intent.Input, intent.IncludeImages, intent.NoticeRevision)
+	if correctionID != 0 {
+		corrections, ok := service.(plannerCorrectionService)
+		if !ok {
+			a.plannerReply(w, r, http.StatusConflict, nil, store.ErrPlannerPermission)
+			return
+		}
+		reply, err := corrections.AllowPlannerCorrection(r.Context(), key, personalActor(r), correctionID, intent.IncludeImages, intent.NoticeRevision)
+		a.plannerReply(w, r, http.StatusAccepted, reply, err)
+		return
+	}
+	reply, err := service.AllowPlanner(r.Context(), key, personalActor(r), input, intent.IncludeImages, intent.NoticeRevision)
 	a.plannerReply(w, r, http.StatusAccepted, reply, err)
 }
 

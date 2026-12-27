@@ -24,6 +24,7 @@ import (
 
 type Options struct {
 	RequirePlannerPermission bool
+	Planning                 *store.PlanningPolicy
 	PersonalEntitlements     store.PersonalEntitlementReader
 	AssetProvider            string
 	Lifecycle                *store.LifecycleJournal
@@ -117,27 +118,40 @@ func (s *Service) Close() {
 	s.wg.Wait()
 }
 func (s *Service) Status(ctx context.Context, user, id int64) (domain.Operation, error) {
+	if s.options.Planning != nil {
+		return s.store.PlanningOperation(ctx, user, id, s.options.Planning)
+	}
 	var row store.Generation
 	err := s.store.DB.WithContext(ctx).Where("id = ? AND user_id = ?", id, user).First(&row).Error
 	return row.Operation(), err
 }
 
 func (s *Service) Start(ctx context.Context, user int64, key string, input domain.MenuInput) (domain.Operation, error) {
-	return s.start(ctx, user, key, input, store.PersonalActor{}, nil)
+	return s.start(ctx, user, key, input, store.PersonalActor{}, nil, 0)
 }
 
 func (s *Service) StartPersonal(ctx context.Context, actor store.PersonalActor, key string, input domain.MenuInput) (domain.Operation, error) {
-	return s.start(ctx, actor.UserID, key, input, actor, nil)
+	return s.start(ctx, actor.UserID, key, input, actor, nil, 0)
 }
 
-func (s *Service) start(ctx context.Context, user int64, key string, input domain.MenuInput, actor store.PersonalActor, job *plannerJob) (domain.Operation, error) {
+func (s *Service) StartCorrection(ctx context.Context, user int64, key string, mealID int64) (domain.Operation, error) {
+	if mealID < 1 || s.options.Planning == nil {
+		return domain.Operation{}, store.ErrPlanningTier
+	}
+	return s.start(ctx, user, key, domain.MenuInput{}, store.PersonalActor{}, nil, mealID)
+}
+
+func (s *Service) start(ctx context.Context, user int64, key string, input domain.MenuInput, actor store.PersonalActor, job *plannerJob, correctionID int64) (domain.Operation, error) {
 	if job == nil && s.options.RequirePlannerPermission {
 		return domain.Operation{}, store.ErrPlannerPermission
 	}
-	if input.Validate() != nil || !keyPattern.MatchString(key) {
+	if (correctionID == 0 && input.Validate() != nil) || !keyPattern.MatchString(key) {
 		return domain.Operation{}, providers.Failure("invalid_input")
 	}
 	payload, _ := json.Marshal(input)
+	if correctionID != 0 {
+		payload, _ = json.Marshal(struct{ CorrectionMealID int64 }{correctionID})
+	}
 	hash := sha256.Sum256(payload)
 	requestHash := hex.EncodeToString(hash[:])
 	s.mu.Lock()
@@ -153,6 +167,9 @@ func (s *Service) start(ctx context.Context, user int64, key string, input domai
 		}
 		if existing.RequestHash != requestHash {
 			return domain.Operation{}, providers.Failure("conflict")
+		}
+		if s.options.Planning != nil {
+			return s.store.PlanningOperation(ctx, user, existing.ID, s.options.Planning)
 		}
 		return existing.Operation(), nil
 	}
@@ -171,20 +188,35 @@ func (s *Service) start(ctx context.Context, user int64, key string, input domai
 		if active > 0 {
 			return providers.Failure("conflict")
 		}
-		if err := store.CheckMenuReplacement(tx, user, input); err != nil {
+		var owner store.User
+		if err := tx.First(&owner, user).Error; err != nil {
+			return err
+		}
+		var allocation *store.PlanningAllocation
+		var err error
+		if correctionID == 0 {
+			allocation, err = s.options.Planning.ReserveGeneration(ctx, tx, user, input)
+		} else {
+			input, allocation, err = s.options.Planning.ReserveCorrection(ctx, tx, owner, correctionID)
+		}
+		if err != nil {
 			if errors.Is(err, domain.ErrMenuExists) {
 				return providers.Failure("menu_exists")
 			}
 			return err
 		}
-		var snapshot domain.GenerationRequest
+		today := time.Now().UTC().Format(time.DateOnly)
+		if allocation != nil {
+			today = allocation.Today
+		}
+		snapshot := domain.GenerationRequest{MenuInput: input, Preferences: owner.Preferences(), CurrentDate: today}
 		if job != nil {
 			var err error
-			snapshot, err = s.plannerSnapshot(tx, actor, key, input)
+			snapshot, err = s.plannerSnapshot(tx, actor, key, input, allocation)
 			if err != nil {
 				return err
 			}
-			scope, err := s.plannerScope(snapshot, job.images)
+			scope, err := s.plannerScope(snapshot, job.images, correctionID)
 			if err != nil {
 				return err
 			}
@@ -194,20 +226,15 @@ func (s *Service) start(ctx context.Context, user int64, key string, input domai
 			}
 			job.deadline = permission.Deadline
 			job.preferences = snapshot.Preferences
-		} else {
+		} else if correctionID == 0 {
 			shuffle := s.options.Shuffle
 			if shuffle == nil {
 				shuffle = func(d []string) { rand.Shuffle(len(d), func(i, j int) { d[i], d[j] = d[j], d[i] }) }
 			}
-			favorites, err := store.CaptureFavorites(tx, user, input, shuffle, store.PersonalPlanning{Actor: actor, Entitlements: s.options.PersonalEntitlements, Now: time.Now()})
+			snapshot.Favorites, err = store.CaptureFavorites(tx, user, input, shuffle, store.PersonalPlanning{Actor: actor, Entitlements: s.options.PersonalEntitlements, Now: time.Now(), Tier: s.options.Planning})
 			if err != nil {
 				return err
 			}
-			var owner store.User
-			if err := tx.First(&owner, user).Error; err != nil {
-				return err
-			}
-			snapshot = domain.GenerationRequest{MenuInput: input, Preferences: owner.Preferences(), CurrentDate: time.Now().UTC().Format(time.DateOnly), Favorites: favorites}
 		}
 		if err := tx.Create(&row).Error; err != nil {
 			return err
@@ -216,7 +243,8 @@ func (s *Service) start(ctx context.Context, user int64, key string, input domai
 			return err
 		}
 		snapshot.OperationID = strconv.FormatInt(row.ID, 10)
-		b, e := json.Marshal(snapshot)
+		persisted := store.GenerationSnapshot{Allocation: allocation, GenerationRequest: snapshot}
+		b, e := json.Marshal(persisted)
 		if e != nil {
 			return e
 		}
@@ -363,6 +391,10 @@ func (s *Service) process(task generationTask) {
 			_ = s.failed(id, "menu_exists")
 		} else if errors.Is(err, store.ErrPersonalPermission) {
 			_ = s.failed(id, "premium_required")
+		} else if errors.Is(err, store.ErrPlanningCorrection) {
+			_ = s.failed(id, "correction_unavailable")
+		} else if errors.Is(err, store.ErrPlanningTier) || errors.Is(err, store.ErrPlanningTimezone) {
+			_ = s.failed(id, "planning_limit")
 		} else {
 			_ = s.failed(id, "storage_unavailable")
 		}

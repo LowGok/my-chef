@@ -449,7 +449,7 @@ test("the Android reviewer exchange confines the proof and bearer to the native 
   expect(run.exitCode, run.stderr.toString()).toBe(0);
 });
 
-test("Android restore has a public-only Play dependency and an isolated native transport", async () => {
+test("Android limits Play dependencies and checkout bridges to their respective identities", async () => {
   const project = join(import.meta.dir, "../mobile/android/app");
   const relative = "java/com/gkldevelopment/mychef/preview/";
   const [gradle, plugin, restore, stub] = await Promise.all([
@@ -459,12 +459,15 @@ test("Android restore has a public-only Play dependency and an isolated native t
     readFile(join(project, `src/noPublicBilling/${relative}PublicPlaySubscriberRecovery.java`), "utf8"),
   ]);
   expect(gradle).toContain("def publicBilling = identityLane == 'public-app'");
-  const publicBlocks = Array.from(gradle.matchAll(/if \(publicBilling\) \{([^{}]*)\}/g), (match) => match[1]);
+  expect(gradle).toContain("def previewBilling = identityLane == 'preview'");
+  expect(gradle).toContain("previewBilling ? 'src/previewBilling/java' : 'src/noPreviewBilling/java'");
+  expect(gradle).toContain("if (publicBilling || previewBilling) implementation 'com.android.billingclient:billing:9.1.0'");
+  expect(gradle).toContain("if (publicBilling) implementation 'com.google.android.play:integrity:1.6.0'");
   for (const artifact of ["com.android.billingclient:billing:9.1.0", "com.google.android.play:integrity:1.6.0"]) {
-    const declaration = `implementation '${artifact}'`;
-    expect(gradle.split(declaration)).toHaveLength(2);
-    expect(publicBlocks.some((block) => block.includes(declaration))).toBe(true);
+    expect(gradle.split(artifact)).toHaveLength(2);
   }
+  expect(plugin).toContain('"com.gkldevelopment.mychef.preview".equals(getContext().getPackageName())');
+  expect(plugin.match(/if \(!previewBillingAllowed\(call\)\) return;/g)).toHaveLength(5);
   expect(gradle).toContain("src/noPublicBilling/java");
   expect(stub).not.toContain("com.android.billingclient");
   expect(plugin).toContain("origin != null && NativeAppIdentity.isPublic(identityLane())");

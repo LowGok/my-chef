@@ -7,6 +7,7 @@ export type RuntimeSnapshot = {
   active: boolean;
   online: boolean;
   back: boolean;
+  billingChanged?: boolean;
   link?: string;
   invalidLink?: boolean;
   reminder?: string;
@@ -18,7 +19,7 @@ type RuntimeEvent =
   | { type: "text-size"; percent: number }
   | { type: "proof"; entry: NativeProof }
   | { type: "app-open" }
-  | { type: "back" | "invalid-link" | "unavailable" };
+  | { type: "back" | "invalid-link" | "unavailable" | "billing-changed" };
 export function validateNativeProof(
   value: string,
   origin: string,
@@ -94,6 +95,7 @@ export function createNativeRuntime(
         else publish(entry ? { type: "proof", entry } : { type: "invalid-link" });
       }
       if (value.reminder !== undefined) captureReminderOpen(value.reminder);
+      if (identityLane === "preview" && value.billingChanged === true) publish({ type: "billing-changed" });
       if (value.back) publish({ type: "back" });
     } catch {
       if (!stopped) publish({ type: "unavailable" });
@@ -127,6 +129,8 @@ export const nativeAppOpenEvent="mychef-native-app-open";
 export const peekNativeAppOpen=()=>appOpen;
 export function takeNativeAppOpen(){const pending=appOpen;appOpen=false;return pending;}
 let active = true;
+let online = false;
+export const nativeStoreReachable = () => active && online;
 export const nativeAppActive = () => active;
 export const peekNativeProof = () => proof;
 export function takeNativeProof() {
@@ -140,6 +144,8 @@ export function forgetNativeProof() {
 export const nativeProofEvent = "mychef-native-account-link";
 export const nativeBackEvent = "mychef-native-back";
 export const nativeResumeEvent = "mychef-native-resume";
+export const nativePurchaseEvent = "mychef-native-purchase";
+export const nativeStoreForegroundEvent = "mychef-native-store-foreground";
 export async function installNativeRuntime(
   bridge: NativeRuntimeBridge,
   origin: string,
@@ -158,6 +164,8 @@ export async function installNativeRuntime(
     }
     else if (event.type === "back")
       window.dispatchEvent(new Event(nativeBackEvent));
+    else if (event.type === "billing-changed")
+      window.dispatchEvent(new Event(nativePurchaseEvent));
     else if (event.type === "text-size") {
       document.documentElement.style.setProperty(
         "--native-text-size",
@@ -165,6 +173,9 @@ export async function installNativeRuntime(
       );
     } else if (event.type === "connection") {
       active = event.active;
+      online = event.online;
+      if (nativeStoreReachable())
+        window.dispatchEvent(new Event(nativeStoreForegroundEvent));
       if (active) {
         suspendNativeIdentity();
         window.dispatchEvent(new Event(event.online ? "online" : "offline"));
