@@ -75,7 +75,8 @@ For this handover, the invalidation rule in docs/internal/plans/newsletter-produ
 
 ## Tasks
 
-- [ ] T1 `cmd/mychef/account_continuity_test.go` - Reproduce refused startup on the migrated pair. Check two starts, no automatic binding, key rejection and competing locks before workers run (AC-01)
+- [x] T1 `cmd/mychef/account_continuity_test.go` - Reproduce refused startup on the migrated pair. Check two starts, no automatic binding, key rejection and competing locks before workers run (AC-01)
+  Evidence: At 89f90da, `go test -count=1 -run ^TestAccountContinuityStartup$ ./cmd/mychef` reproduced the fault. The unbound pair and both writer exclusions passed. Missing and changed keys reached HTTP 503 instead of refusing startup. With the right key the migrated app never became ready within 12 seconds.
 - [ ] T2 `cmd/mychef/main.go` - Verify the existing binding before opening the journal and starting workers. Pass T1 and the standalone receiver readiness tests (AC-01)
 - [ ] T3 `internal/store/account_delete_test.go`, `internal/store/newsletter_lifecycle_test.go` - Reproduce refusal of app-only deletion and false acceptance of conflicting ownership. Check class, ownership epoch, incarnation, residual subscription, missing authority, normal erasure and interruption on each side of commit (AC-03)
 - [ ] T4 `internal/store/account_delete.go` - Resolve ownership before the purge in the existing account transaction. Keep app-only and promoted deletion available when records agree. Pass T3, including duplicate reconciliation and revoked sessions (AC-03)
