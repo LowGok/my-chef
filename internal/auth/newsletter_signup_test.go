@@ -92,10 +92,27 @@ func contactCompletion(proof string) SignUpCompletion {
 }
 
 func TestNewsletterSignupPreservesIdentityAndConsent(t *testing.T) {
+	exerciseNewsletterSignup(t, false)
+}
+
+func TestBoundNewsletterSignupPreservesIdentityAndConsent(t *testing.T) {
+	exerciseNewsletterSignup(t, true)
+}
+
+func exerciseNewsletterSignup(t *testing.T, migrated bool) {
+	t.Helper()
 	for _, state := range []string{"pending", "confirmed", "unsubscribed"} {
 		t.Run(state, func(t *testing.T) {
 			signup, _ := signUpFixture(t)
 			n, user, confirmation, withdrawal := contactFixture(t, signup, "reader@example.test", state)
+			if migrated {
+				journal, err := signup.Store.InitializeLifecycleJournal(t.Context(), signup.Store.Path+".lifecycle")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = journal.Close() }()
+				bootstrapContacts(t, signup, journal, n)
+			}
 			before := readContactConsent(t, signup.Store, user.ID)
 			anonymous, proof := requestContactSignup(t, signup, "READER@example.test")
 			if _, err := New(signup.Store).Login(t.Context(), user.Email, contactCompletion(proof).Password); !errors.Is(err, ErrCredentials) {
@@ -104,12 +121,18 @@ func TestNewsletterSignupPreservesIdentityAndConsent(t *testing.T) {
 			if err := signup.Complete(t.Context(), anonymous, contactCompletion(proof)); err != nil {
 				t.Fatal(err)
 			}
+			if migrated {
+				restartContacts(t, signup, n)
+			}
 			account, err := New(signup.Store).Login(t.Context(), user.Email, contactCompletion(proof).Password)
 			if err != nil || account.ID != user.ID || account.IsNewsletterOnly || account.EmailVerifiedAt == nil || account.Username != "chosen-reader" {
 				t.Fatalf("promotion lost identity/profile: %v", err)
 			}
 			if after := readContactConsent(t, signup.Store, user.ID); !reflect.DeepEqual(before, after) {
 				t.Fatalf("signup changed consent: before=%+v after=%+v", before, after)
+			}
+			if migrated {
+				verifyContactSessions(t, signup, account.ID)
 			}
 			if err := signup.Complete(t.Context(), anonymous, contactCompletion(proof)); !errors.Is(err, ErrSignUpProof) {
 				t.Fatalf("completion replay: %v", err)
@@ -282,5 +305,104 @@ func TestNewsletterSignupQueuedBeforeErasureRequiresFreshRequest(t *testing.T) {
 	anonymous, proof := requestContactSignup(t, signup, user.Email)
 	if err := signup.Complete(t.Context(), anonymous, contactCompletion(proof)); err != nil {
 		t.Fatal("fresh request did not recover", err)
+	}
+}
+
+func bootstrapContacts(t *testing.T, signup *SignUp, j *store.LifecycleJournal, service *newsletter.Service) {
+	t.Helper()
+	key, err := store.DeriveNewsletterIdentityKey(signup.RateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.BackfillNewsletterIdentities(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.CleanupNewsletterFiles(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.CheckReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.ValidateNewsletterIdentities(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	signup.Lifecycle, service.Lifecycle = j, j
+}
+
+func restartContacts(t *testing.T, signup *SignUp, service *newsletter.Service) {
+	t.Helper()
+	ctx := t.Context()
+	path := signup.Store.Path
+	if err := signup.Lifecycle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := signup.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := store.Open(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	key, err := store.DeriveNewsletterIdentityKey(signup.RateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bound, err := reopened.ConfigureNewsletterIdentityIfBound(ctx, key); err != nil || !bound {
+		t.Fatal("lost authority after restart", err)
+	}
+	j, err := reopened.OpenLifecycleJournal(ctx, path+".lifecycle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = j.Close() })
+	if err := j.CheckReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.ValidateNewsletterIdentities(ctx); err != nil {
+		t.Fatal(err)
+	}
+	signup.Store, service.Store = reopened, reopened
+	signup.Lifecycle, service.Lifecycle = j, j
+}
+
+func verifyContactSessions(t *testing.T, signup *SignUp, id int64) {
+	t.Helper()
+	ctx := t.Context()
+	m := New(signup.Store)
+	previous, err := m.Rotate(ctx, &id, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := m.Rotate(ctx, &id, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Load(ctx, previous); !errors.Is(err, ErrSession) {
+		t.Fatal("rotated browser cookie survived", err)
+	}
+	if session, err := m.Load(ctx, current); err != nil || session.UserID == nil || *session.UserID != id {
+		t.Fatal("browser owner lost", err)
+	}
+	for _, platform := range []string{"android", "ios"} {
+		seed, err := m.Rotate(ctx, &id, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, err := m.NativeBind(ctx, seed, platform, "")
+		if err != nil {
+			t.Fatal(platform, err)
+		}
+		next, err := m.NativeRefresh(ctx, first.RefreshToken)
+		if err != nil {
+			t.Fatal(platform, err)
+		}
+		if _, err := m.NativeLoad(ctx, first.AccessToken); !errors.Is(err, ErrSession) {
+			t.Fatal("rotated access survived", platform, err)
+		}
+		active, err := m.NativeLoad(ctx, next.AccessToken)
+		if err != nil || active.Session.UserID == nil || *active.Session.UserID != id {
+			t.Fatal("native owner changed", platform, err)
+		}
 	}
 }

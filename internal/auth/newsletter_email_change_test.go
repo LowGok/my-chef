@@ -11,6 +11,15 @@ import (
 )
 
 func TestNewsletterDestinationEmailChangePreservesAccountAndConsent(t *testing.T) {
+	exerciseNewsletterDestination(t, false)
+}
+
+func TestBoundNewsletterDestinationEmailChange(t *testing.T) {
+	exerciseNewsletterDestination(t, true)
+}
+
+func exerciseNewsletterDestination(t *testing.T, migrated bool) {
+	t.Helper()
 	for _, state := range []string{"pending", "confirmed", "unsubscribed"} {
 		for _, reverse := range []bool{false, true} {
 			name := state + "/current-first"
@@ -28,6 +37,9 @@ func TestNewsletterDestinationEmailChangePreservesAccountAndConsent(t *testing.T
 				}
 				defer func() { _ = journal.Close() }()
 				change.Lifecycle, change.Newsletter = journal, n
+				if migrated {
+					bootstrapContacts(t, change.SignUp, journal, n)
+				}
 				if wait, err := change.Start(t.Context(), account.ID, cookie, "192.0.2.43", contact.Email, changeFixturePassword); err != nil || wait != 0 {
 					t.Fatalf("start: %d %v", wait, err)
 				}
@@ -42,9 +54,15 @@ func TestNewsletterDestinationEmailChangePreservesAccountAndConsent(t *testing.T
 				if result, err := change.Decide(t.Context(), second); err != nil || result.Status != "changed" || result.UserID != account.ID {
 					t.Fatalf("verified destination was rejected: %+v %v", result, err)
 				}
+				if migrated {
+					restartContacts(t, change.SignUp, n)
+				}
 				updated, err := New(change.Store).Login(t.Context(), contact.Email, changeFixturePassword)
 				if err != nil || updated.ID != account.ID || updated.Username != account.Username || updated.IsNewsletterOnly {
 					t.Fatalf("lost app account: %v", err)
+				}
+				if migrated {
+					verifyContactSessions(t, change.SignUp, updated.ID)
 				}
 				var remaining int64
 				if err := change.Store.DB.Model(&store.User{}).Where("user_id=?", contact.ID).Count(&remaining).Error; err != nil || remaining != 0 {
