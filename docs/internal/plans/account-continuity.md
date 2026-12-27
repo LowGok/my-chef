@@ -84,6 +84,7 @@ None.
 | --- | --- | --- | --- | --- | --- | --- |
 
 | 2026-12-27 | R-1 | spec | `37795ebbf08eb7338c23d3126e07dcc94b265a34` | unknown | procedural | Two blocking and two should-fix findings. Model identity unattested. |
+| 2026-12-27 | R-2 | spec | `f43b07ca443bd91941957dd1cb982c906f378ce1` | unknown | procedural | One should-fix finding on bound withdrawal. Model identity unattested. |
 
 ### R-1
 
@@ -111,6 +112,15 @@ SEVERITY: should-fix
 WHERE: Design (startup and readiness), AC-04, Test Plan AC-04
 EVIDENCE: internal/config/newsletter.go:123-138 lets fixture mode bypass identity compatibility. cmd/mychef/main.go:460-465 supplies the actual production callbacks. The test plan checks the production calculation alone and sends requests only in fixture mode, so it could pass with a constant negative compatibility result still wired into the production application at cmd/mychef/newsletter_runtime.go:17-18.
 PROPOSAL: Exercise the ordinary application's actual readiness callbacks with enabled settings, a bound synthetic pair and isolated delivery. Require a positive result through the subscription handler and a refusal after compatibility fails, keeping external delivery disabled.
+
+### R-2
+
+FINDING: F-01
+KIND: factual
+SEVERITY: should-fix
+WHERE: Owner summary, Design (backup restore), AC-05, Test Plan AC-05
+EVIDENCE: The revision requires a valid withdrawal after restore, but both named tests create their own stores without binding newsletter identity (internal/newsletter/restore_test.go:47-69,95-114). The second test consumes the withdrawal before backup recovery, requires every restored decision to be pending and accepts ErrProof on replay (internal/newsletter/restore_test.go:142,167-178). Neither test proves a current link can withdraw after the bound restore. The existing bound test at internal/newsletter/minimisation_restore_test.go:479-503 requires the link to change the restored state to unsubscribed. The earlier runtime plan at docs/internal/plans/newsletter-production-runtime.md:91 says all old links remain invalid.
+PROPOSAL: Add TestMinimisationRestorePreservesKnownOutstandingWithdrawal and TestMinimisationRestoreCurrentWithdrawalOverridesEveryOlderCopy to the bound recovery checks. State which withdrawal links survive the reset and reconcile the earlier runtime plan's blanket invalidation rule.
 
 ## Sources
 
