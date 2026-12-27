@@ -74,7 +74,15 @@ For this handover, the invalidation rule in docs/internal/plans/newsletter-produ
 
 ## Tasks
 
-None yet; written once the document is planned.
+- [ ] T1 `cmd/mychef/account_continuity_test.go` - Reproduce refused startup on the migrated pair. Check two starts, no automatic binding, key rejection and competing locks before workers run (AC-01)
+- [ ] T2 `cmd/mychef/main.go` - Verify the existing binding before opening the journal and starting workers. Pass T1 and the standalone receiver readiness tests (AC-01)
+- [ ] T3 `internal/store/account_delete_test.go`, `internal/store/newsletter_lifecycle_test.go` - Reproduce refusal of app-only deletion and false acceptance of conflicting ownership. Check class, ownership epoch, incarnation, residual subscription, missing authority, normal erasure and interruption on each side of commit (AC-03)
+- [ ] T4 `internal/store/account_delete.go` - Resolve ownership before the purge in the existing account transaction. Keep app-only and promoted deletion available when records agree. Pass T3, including duplicate reconciliation and revoked sessions (AC-03)
+- [ ] T5 `internal/auth/newsletter_signup_test.go`, `internal/auth/newsletter_email_change_test.go` - Exercise pending, confirmed and withdrawn readers on a migrated pair. Compare account IDs, destination choices and proof replay in both confirmation orders after restart, including a destination without prior consent (AC-02)
+- [ ] T6 `cmd/mychef/newsletter_runtime_test.go`, `internal/http/newsletter_test.go` - Reproduce refusal under enabled settings with a bound disposable pair, local delivery and the ordinary app callbacks. Verify each missing prerequisite, paused capture and continued withdrawal (AC-04)
+- [ ] T7 `cmd/mychef/main.go`, `cmd/mychef/newsletter_runtime.go` - Tie full-app readiness and request admission to the verified binding and current operational checks. Pass T6 with no fixture exemption in enabled mode and no change to receiver isolation (AC-01, AC-04)
+- [ ] T8 `internal/newsletter/minimisation_restore_test.go`, `internal/newsletter/restore_test.go`, `internal/store/backup_test.go` - Exercise the intact pair and restored backup separately. Require current withdrawals, fresh confirmation, committed deletion and no queued dispatch. Reject stale, substituted and torn inputs (AC-05)
+- [ ] T9 `cmd/mychef/account_continuity_test.go`, `docs/internal/plans/account-continuity.md` - Exercise the web and both native protocols across signup, session rotation, restart, password recovery, shopping changes, deletion and paused handover. Record signed candidate and fallback results against the current protected pair. Leave recovery open until both serve the required journeys (AC-01, AC-02, AC-03, AC-04, AC-05)
 
 ## Open Questions
 
