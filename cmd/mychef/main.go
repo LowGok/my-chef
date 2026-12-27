@@ -155,6 +155,12 @@ func main() {
 		logger.Error("database schema is not ready")
 		os.Exit(1)
 	}
+	// The collection flag controls new requests. A migrated store still needs
+	// its identity key to reconcile existing account and subscription records.
+	if err := configureStoredNewsletterIdentity(context.Background(), s, proofSettings.RateKey); err != nil {
+		logger.Error("stored newsletter identity could not be verified")
+		os.Exit(1)
+	}
 	if err = configureNativeIdentityFixture(context.Background(), s, cfg, os.Getenv("MYCHEF_E2E"), nativeAppIngress, os.Getenv("MYCHEF_NATIVE_IDENTITY_FIXTURE")); err != nil {
 		logger.Error("invalid native identity fixture configuration")
 		os.Exit(1)
@@ -528,4 +534,17 @@ func main() {
 	if ctx.Err() != nil {
 		<-shutdownDone
 	}
+}
+
+func configureStoredNewsletterIdentity(ctx context.Context, s *store.Store, rateKey []byte) error {
+	var key *store.NewsletterIdentityKey
+	if len(rateKey) != 0 {
+		var err error
+		key, err = store.DeriveNewsletterIdentityKey(rateKey)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := s.ConfigureNewsletterIdentityIfBound(ctx, key)
+	return err
 }
