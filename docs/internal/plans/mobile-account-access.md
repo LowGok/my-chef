@@ -35,6 +35,14 @@ Signup and password recovery currently use browser handlers. The mobile account 
 
 The server can return a restricted session without a profile (internal/http/native.go:124-151). The app then renders the verification screen (web/src/App.tsx:958). The screen requests a resend (web/src/EmailVerification.tsx:190). The public clients have explicit method and path lists (mobile/ios/App/App/NativeRuntime.swift:181-198 and mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/NativeAppIdentity.java:52-86). Support currently points to a reserved domain (web/src/Account.tsx:573).
 
+### The two server entry points
+
+On 28 December, public checks for /app/signup, /app/verify-email and /app/reset-password returned 404. The public website listed only /app/open in its Apple association. That matches the exact link in docs/internal/plans/native-app-identifiers.md:77-79. Existing installations cannot receive the proposed new confirmation path through that association.
+
+The ordinary API serves customer sessions. Its browser routes include registration and password recovery (internal/http/public_ordinary_routes.go:109-131). Its dedicated listener has no general website fallback (internal/http/public_reviewer_edge.go:83-86). The signed web program already serves four specific account forms with storage disabled for those pages and no referrer (internal/http/api.go:183-193). A release needs the exact pages and their assets alongside the customer API. Sending every request to the API left the email links broken in rehearsal. Sending all traffic to the general web listener could expose unrelated functions.
+
+In a closed test of 0.23.10, Chromium loaded signup and reset pages from the packaged web program and sent customer requests to the ordinary API. Both actions succeeded with a synthetic inbox. Reused links failed. The old password and session failed after reset and the new password opened the profile. A separate disposable account awaiting confirmation could sign out but could not request or complete confirmation on the ordinary browser or either mobile protocol. These tests used the signed server and migration programs with the older runtime. They do not establish device installation, actual customer counts, production mail or edge admission.
+
 ## Scope
 
 Cover ordinary public iOS and Android signup, verification, login, reset, restart, sign-out, deletion and the account controls reached from these screens. Keep the existing browser and Preview journeys, reviewer restrictions and customer service boundaries. Exclude a new identity provider, changes to billing, territory selection, push and store publication.
@@ -83,7 +91,7 @@ Match the public account screen to the intersection of server, iOS and Android c
 | Option | You get | It costs |
 | --- | --- | --- |
 | **A. Confirmation from the app** | The customer receives a link that reopens the app for confirmation. | Both platforms need verified link handling and a restricted confirmation request. |
-| **B. Confirmation on the website** | The browser handles the proof using its existing signed-in flow. | The customer signs in on the website, opens the email in that browser, then signs in again in the app. The whole web journey must work before release. |
+| **B. Confirmation on the website** | The customer finishes on the website without changing the links that both stores associate with the app. | The service must admit the confirmation operations for ordinary browser sessions. Customers sign in on the website and return to the app after confirmation. |
 
 **Why this is yours:** This changes where a returning customer must sign in. The draft above describes A. Both choices keep access restricted until the server confirms the mailbox.
 
