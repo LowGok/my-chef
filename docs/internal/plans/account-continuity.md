@@ -113,6 +113,7 @@ None.
 | 2026-12-27 | R-3 | spec | `4e6ad95c27160c0fde5a95b921d93e64c864cbda` | n/a | n/a | accepted by owner |
 | 2026-12-27 | R-4 | spec | `084a1e37861eb2a89de1c40d86a0b42bcc291138` | unknown | procedural | No findings. Reviewer model identity unattested. |
 | 2026-12-28 | R-4 | spec | `084a1e37861eb2a89de1c40d86a0b42bcc291138` | n/a | n/a | accepted by owner |
+| 2026-12-28 | R-5 | implementation | `cb62805fbb87c9710c17c3e61193ceaa05fe46b7` | unknown | procedural | All five criteria met on disposable stores. The signed release rehearsal remains open under #66. |
 
 ### R-1
 
@@ -157,6 +158,25 @@ NO FINDINGS
 ### R-4
 
 NO FINDINGS
+
+### R-5
+
+TARGET: cb62805fbb87c9710c17c3e61193ceaa05fe46b7
+CRITERION: AC-01 A correctly bound pair starts twice. A mismatched key, missing required authority or competing writer prevents admission. A fresh unbound store stays unbound.
+VERDICT: met
+EVIDENCE: At cb62805, go test -count=1 -run 'AccountContinuity|OrdinaryNewsletterCapture' ./cmd/mychef passed with loopback access. The executable started twice on the matched stores, refused missing and changed keys, either locked file and both crossed journals, and left fresh storage unbound.
+CRITERION: AC-02 Confirmed, pending and withdrawn readers keep their account identity, existing consent record, retained locale and analytics choice through verified signup, login and restart. An old email proof cannot control a replacement account. Verified email changes preserve the signed-in user and the destination consent decision. Old proofs from both owners lose authority.
+VERDICT: met
+EVIDENCE: At cb62805, the Newsletter tests in internal/auth passed. Bound signup and destination changes reopened both stores, checked login, identity and consent for all three states and both proof orders, and rejected obsolete proofs. Separate tests covered analytics on and off, deleted contacts and address reuse.
+CRITERION: AC-03 An authenticated customer can delete an ordinary or promoted account exactly once. Invalid sessions and ambiguous ownership leave the user and consent intact. Deleted sessions stay denied after restart. A same-incarnation class or ownership epoch mismatch leaves both journals and the account unchanged.
+VERDICT: met
+EVIDENCE: At cb62805, the BoundNamespace, BoundAccount, Newsletter and PublicOrdinaryAccount tests passed in internal/store, internal/auth and internal/http. They covered ordinary and promoted deletion, invalid sessions, mismatched class and epoch, refusal without a receipt and repeated reconciliation across interrupted commits. The isolated recovery receipt recorded a successful customer probe after restart and restore.
+CRITERION: AC-04 The full application accepts eligible subscriptions only with all production prerequisites satisfied. Pausing subscription requests preserves withdrawal. Replays and stale confirmation cannot reverse withdrawal.
+VERDICT: met
+EVIDENCE: At cb62805, TestOrdinaryNewsletterCapture passed with enabled settings and isolated delivery. The handler returned 202 and queued one request on the compatible pair. Each failed prerequisite returned 503 without adding a request. TestOrdinaryNewsletterPauseKeepsWithdrawalUsable passed in internal/http, including replay and stale confirmation.
+CRITERION: AC-05 An exclusive transfer of the intact current pair preserves committed decisions and valid withdrawal rights. Backup restore requires fresh confirmation before sending, honours withdrawals and erasures and rejects old confirmation links. Both paths keep admission closed until account and shopping writes are accounted for.
+VERDICT: met
+EVIDENCE: At cb62805, the AccountContinuity, Newsletter and MinimisationRestore tests passed for exclusive startup, foreign and partial copies, intact withdrawal, restored consent reset, erasure and stale confirmation. I checked the separate isolated restart and restore receipts for b5fab2c and verified that only tests and the plan changed afterward. The customer probes passed on both paths and the source pair stayed unchanged. Both signed apps failed restored readiness. Production admission remains closed under #66.
 
 ## Sources
 
