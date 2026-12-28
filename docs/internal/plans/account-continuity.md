@@ -1,6 +1,6 @@
 ---
-status: planned
-status_description: "The owner accepted the local test sequence and the separate signed recovery requirement for production."
+status: in-progress
+status_description: "Verify the customer journeys locally and record the signed checks still required for production."
 branch: feat/account-continuity
 issue: https://github.com/LowGok/my-chef/issues/67
 goal: "Customers can sign up, sign in and delete accounts while existing and new subscribers retain control over their email choices during production handover."
