@@ -31,7 +31,12 @@ func continuityKeys(t *testing.T, value byte) string {
 // still needs its original identity authority before it opens the journal.
 func continuityStart(t *testing.T, path, keys string, admit bool) {
 	t.Helper()
-	cmd, origin := lifecycleRuntimeCommand(t, path, path+".lifecycle")
+	continuityStartPair(t, path, path+".lifecycle", keys, admit)
+}
+
+func continuityStartPair(t *testing.T, path, journal, keys string, admit bool) {
+	t.Helper()
+	cmd, origin := lifecycleRuntimeCommand(t, path, journal)
 	if keys != "" {
 		cmd.Env = append(cmd.Env, "MYCHEF_EMAIL_PROOF_KEYS_FILE="+keys)
 	}
@@ -46,7 +51,9 @@ func continuityStart(t *testing.T, path, keys string, admit bool) {
 	defer func() {
 		if !waited {
 			_ = cmd.Process.Kill()
-			<-done
+			if err := <-done; err == nil {
+				t.Error("child exited cleanly before the expected shutdown")
+			}
 		}
 	}()
 	client := http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
@@ -77,7 +84,7 @@ func continuityStart(t *testing.T, path, keys string, admit bool) {
 			if response.StatusCode != http.StatusOK {
 				continue
 			}
-			for _, file := range []string{path, path + ".lifecycle"} {
+			for _, file := range []string{path, journal} {
 				if unlock, err := store.LockApplication(file); err == nil {
 					unlock()
 					t.Fatal("ready application allowed a second writer", filepath.Base(file))
@@ -133,4 +140,21 @@ func TestAccountContinuityStartup(t *testing.T) {
 			continuityStart(t, path, key, true)
 		})
 	})
+}
+
+// A closed handover can leave two valid copies with the same keys. Neither
+// writer may admit customers with the other copy's lifecycle journal.
+func TestAccountContinuityHandover(t *testing.T) {
+	current := newsletterServeFixture(t)
+	prepareNewsletterMinimisationRole(t, current, true)
+	keys := os.Getenv("MYCHEF_EMAIL_PROOF_KEYS_FILE")
+	other := newsletterServeFixture(t)
+	prepareNewsletterMinimisationRole(t, other, false)
+
+	continuityStart(t, current, keys, true)
+	continuityStart(t, other, keys, true)
+	continuityStartPair(t, current, other+".lifecycle", keys, false)
+	continuityStartPair(t, other, current+".lifecycle", keys, false)
+	continuityStart(t, current, keys, true)
+	continuityStart(t, other, keys, true)
 }
