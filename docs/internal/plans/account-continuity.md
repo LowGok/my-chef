@@ -1,6 +1,6 @@
 ---
-status: draft
-status_description: "Separate local account tests from the signed recovery rehearsal before production handover."
+status: planned
+status_description: "The owner accepted the local test sequence and the separate signed recovery requirement for production."
 branch: feat/account-continuity
 issue: https://github.com/LowGok/my-chef/issues/67
 goal: "Customers can sign up, sign in and delete accounts while existing and new subscribers retain control over their email choices during production handover."
@@ -105,6 +105,7 @@ None.
 | 2026-12-27 | R-3 | spec | `4e6ad95c27160c0fde5a95b921d93e64c864cbda` | unknown | procedural | No findings. Reviewer model identity unattested. |
 | 2026-12-27 | R-3 | spec | `4e6ad95c27160c0fde5a95b921d93e64c864cbda` | n/a | n/a | accepted by owner |
 | 2026-12-27 | R-4 | spec | `084a1e37861eb2a89de1c40d86a0b42bcc291138` | unknown | procedural | No findings. Reviewer model identity unattested. |
+| 2026-12-28 | R-4 | spec | `084a1e37861eb2a89de1c40d86a0b42bcc291138` | n/a | n/a | accepted by owner |
 
 ### R-1
 
