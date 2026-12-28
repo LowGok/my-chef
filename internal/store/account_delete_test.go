@@ -223,3 +223,143 @@ func TestLifecycleMigrationRefusesAmbiguousLegacyMail(t *testing.T) {
 		t.Fatal("migration discarded unowned mail", err)
 	}
 }
+
+func TestBoundNamespaceDeletesAppOnlyAccount(t *testing.T) {
+	s, j, actor := accountDeletionFixture(t)
+	ctx := t.Context()
+	key := newsletterIdentityFixtureKey(t, 0)
+	if err := j.BackfillNewsletterIdentities(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.CheckReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists, err := j.NewsletterIdentity(ctx, actor.UserID); err != nil || exists {
+		t.Fatal("ordinary account unexpectedly has a subscriber decision", err)
+	}
+	var inc string
+	if err := s.SQL.QueryRowContext(ctx, "SELECT incarnation FROM account_incarnations WHERE user_id=?", actor.UserID).Scan(&inc); err != nil {
+		t.Fatal(err)
+	}
+	op := strings.Repeat("3", 32)
+	bad := actor
+	bad.SessionHash = "invalid-credential"
+	if _, err := j.DeleteAccount(ctx, bad, op, "DELETE", time.Now(), AccountDeletionOptions{}); !errors.Is(err, ErrAccountAccess) {
+		t.Fatal("invalid actor did not fail closed", err)
+	}
+	result, err := j.DeleteAccount(ctx, actor, op, "DELETE", time.Now(), AccountDeletionOptions{})
+	if err != nil || result.Operation != op {
+		t.Fatal("application-only account deletion failed on subscriber-bound storage", err)
+	}
+	if err := j.CheckReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.ValidateNewsletterIdentities(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists, err := j.NewsletterIdentity(ctx, actor.UserID); err != nil || exists {
+		t.Fatal("app-only deletion invented a newsletter identity", err)
+	}
+	var users, other, receipts int
+	if err := s.SQL.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM users WHERE user_id=?),(SELECT count(*) FROM users WHERE user_id=2),(SELECT count(*) FROM lifecycle_operations WHERE operation=? AND incarnation=?)", actor.UserID, op, inc).Scan(&users, &other, &receipts); err != nil || users != 0 || other != 1 || receipts != 1 {
+		t.Fatal("deletion changed an unrelated user or lost the lifecycle proof", err)
+	}
+}
+
+func TestBoundNamespaceRefusesOrphanedAppOwnership(t *testing.T) {
+	s, j, actor := accountDeletionFixture(t)
+	ctx := t.Context()
+	if err := j.BackfillNewsletterIdentities(ctx, newsletterIdentityFixtureKey(t, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SQL.ExecContext(ctx, "UPDATE users SET newsletter_ownership_epoch=? WHERE user_id=?", strings.Repeat("d", 32), actor.UserID); err != nil {
+		t.Fatal(err)
+	}
+	op := strings.Repeat("f", 32)
+	_, err := j.DeleteAccount(ctx, actor, op, "DELETE", time.Now(), AccountDeletionOptions{})
+	if !errors.Is(err, ErrLifecycleUncertain) {
+		t.Fatal("untracked previous newsletter ownership was ignored", err)
+	}
+	var contacts, proofs int
+	if err := s.SQL.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM users WHERE user_id=?),(SELECT COUNT(*) FROM lifecycle_operations WHERE operation=?)", actor.UserID, op).Scan(&contacts, &proofs); err != nil || contacts != 1 || proofs != 0 {
+		t.Fatal("ambiguous ownership changed the account or created a false receipt", err)
+	}
+}
+
+func TestBoundAccountCommitRecovery(t *testing.T) {
+	for _, stage := range []string{"user", "proof", "sqlite", "marker"} {
+		t.Run(stage, func(t *testing.T) {
+			s, j, actor := accountDeletionFixture(t)
+			ctx := t.Context()
+			if err := j.BackfillNewsletterIdentities(ctx, newsletterIdentityFixtureKey(t, 0)); err != nil {
+				t.Fatal(err)
+			}
+			op := strings.Repeat("a", 32)
+			expectGone := stage == "sqlite" || stage == "marker"
+			reached := false
+			_, err := j.DeleteAccount(ctx, actor, op, "DELETE", time.Now(), AccountDeletionOptions{Fault: func(point string) error {
+				if point == stage {
+					reached = true
+					return errors.New("interrupted deletion")
+				}
+				return nil
+			}})
+			if !reached || err == nil || errors.Is(err, ErrLifecycleUncertain) != expectGone {
+				t.Fatal("commit decision", reached, err)
+			}
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			j, err = s.OpenLifecycleJournal(ctx, s.Path+".lifecycle")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = j.Close() }()
+			for i := 0; i < 2; i++ {
+				if err := j.ReconcileIntents(ctx); err != nil {
+					t.Fatal("recovery", err)
+				}
+				if err := j.CheckReady(ctx); err != nil {
+					t.Fatal("readiness", err)
+				}
+				if err := j.ValidateNewsletterIdentities(ctx); err != nil {
+					t.Fatal("identity validation", err)
+				}
+			}
+			count := func(want int) {
+				t.Helper()
+				var actorCount, neighbor, receipts int
+				if err := s.SQL.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM users WHERE user_id=?),(SELECT count(*) FROM users WHERE user_id=2),(SELECT count(*) FROM lifecycle_operations WHERE operation=?)", actor.UserID, op).Scan(&actorCount, &neighbor, &receipts); err != nil || actorCount != 1-want || neighbor != 1 || receipts != want {
+					t.Fatal("inconsistent decision", actorCount, neighbor, receipts, err)
+				}
+				if _, ok, err := j.NewsletterIdentity(ctx, actor.UserID); err != nil || ok {
+					t.Fatal("invented a newsletter entry", err)
+				}
+			}
+			if expectGone {
+				count(1)
+			} else {
+				count(0)
+			}
+			if !expectGone {
+				_, reuse := j.DeleteAccount(ctx, actor, op, "DELETE", time.Now(), AccountDeletionOptions{})
+				if !errors.Is(reuse, ErrLifecycleConflict) {
+					t.Fatal("cancelled key unexpectedly reusable", reuse)
+				}
+				count(0)
+				op = strings.Repeat("b", 32)
+			}
+			_, err = j.DeleteAccount(ctx, actor, op, "DELETE", time.Now(), AccountDeletionOptions{})
+			if expectGone && err == nil {
+				t.Fatal("old session authorized a second deletion")
+			}
+			if !expectGone && err != nil {
+				t.Fatal("failed retry after rollback", err)
+			}
+			count(1)
+			if err := j.CheckReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

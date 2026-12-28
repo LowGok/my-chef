@@ -155,6 +155,12 @@ func main() {
 		logger.Error("database schema is not ready")
 		os.Exit(1)
 	}
+	// The collection flag controls new requests. A migrated store still needs
+	// its identity key to reconcile existing account and subscription records.
+	if err := configureStoredNewsletterIdentity(context.Background(), s, proofSettings.RateKey); err != nil {
+		logger.Error("stored newsletter identity could not be verified")
+		os.Exit(1)
+	}
 	if err = configureNativeIdentityFixture(context.Background(), s, cfg, os.Getenv("MYCHEF_E2E"), nativeAppIngress, os.Getenv("MYCHEF_NATIVE_IDENTITY_FIXTURE")); err != nil {
 		logger.Error("invalid native identity fixture configuration")
 		os.Exit(1)
@@ -186,6 +192,10 @@ func main() {
 	}}
 	if err := journal.ReconcileAccountDeletions(ctx, deletion); err != nil {
 		logger.Error("account deletion reconciliation required before serving")
+		os.Exit(1)
+	}
+	if err := journal.ValidateNewsletterIdentities(ctx); err != nil {
+		logger.Error("subscriber records require reconciliation before serving")
 		os.Exit(1)
 	}
 	if err := s.SweepDeletionMail(ctx, time.Now().UTC()); err != nil {
@@ -454,16 +464,18 @@ func main() {
 	if playWorkerErr != nil {
 		logger.Error("public Play reconciliation is unavailable")
 	}
+	captureHealth := newAppNewsletterHealth(newsletterSettings, newsletterService,
+		func(ctx context.Context) bool {
+			return !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil
+		}, mailService.Ready, newsletterFailed.Load)
 	api := httpapi.New(s, service, httpapi.Config{
 		NativeAppIngress:        nativeAppIngress,
 		PublicSubscriberBilling: publicSubscriberBilling,
-		Newsletter:              newsletterService, NewsletterSettings: newsletterSettings, NewsletterReady: func(ctx context.Context) bool {
-			return newsletterReady(newsletterSettings, !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil, mailService.Ready(ctx), proofKeys != nil && len(proofSettings.RateKey) == 32, newsletterFailed.Load())
-		},
-		NewsletterChecks: func(ctx context.Context) map[string]bool {
-			return newsletterChecks(newsletterSettings, !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil && s.SQL.PingContext(ctx) == nil, mailService.Ready(ctx), proofKeys != nil && len(proofSettings.RateKey) == 32, newsletterFailed.Load())
-		},
-		Origin: cfg.Origin, Secure: cfg.Secure, Version: version,
+		Newsletter:              newsletterService,
+		NewsletterSettings:      newsletterSettings,
+		NewsletterReady:         captureHealth.ready,
+		NewsletterChecks:        captureHealth.checks,
+		Origin:                  cfg.Origin, Secure: cfg.Secure, Version: version,
 		Lifecycle: journal, TraceDir: os.Getenv("MYCHEF_TRACE_DIR"), AccountMail: !emailCfg.Disabled,
 		AccountReady: func(ctx context.Context) bool { return !lifecycleFailed.Load() && journal.CheckReady(ctx) == nil },
 		EmailWebhook: mailService.Webhook(), EmailReady: func(ctx context.Context) bool {
@@ -528,4 +540,17 @@ func main() {
 	if ctx.Err() != nil {
 		<-shutdownDone
 	}
+}
+
+func configureStoredNewsletterIdentity(ctx context.Context, s *store.Store, rateKey []byte) error {
+	var key *store.NewsletterIdentityKey
+	if len(rateKey) != 0 {
+		var err error
+		key, err = store.DeriveNewsletterIdentityKey(rateKey)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := s.ConfigureNewsletterIdentityIfBound(ctx, key)
+	return err
 }

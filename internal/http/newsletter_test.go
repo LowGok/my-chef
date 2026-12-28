@@ -3,10 +3,12 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/LowGok/my-chef/internal/config"
 	"github.com/LowGok/my-chef/internal/email/mailqueue"
@@ -115,5 +117,46 @@ func TestNewsletterReadinessIsOperatorOnlyAndBoolean(t *testing.T) {
 		if token != "" && (!strings.Contains(w.Body.String(), `"identityCompatibility":false`) || strings.Contains(w.Body.String(), token)) {
 			t.Fatal("unsafe or missing prerequisite result")
 		}
+	}
+}
+
+func TestOrdinaryNewsletterPauseKeepsWithdrawalUsable(t *testing.T) {
+	a, _ := newsletterAPI(t)
+	h := a.Handler(nil)
+	call := func(action, body string) int {
+		return newsletterCall(h, "/api/v1/newsletter/"+action, body, a.Config.NewsletterSettings.ServiceToken, a.Config.NewsletterSettings.Origin).Code
+	}
+	if got := call("subscribe", `{"email":"reader@example.test","locale":"en","consentVersion":"newsletter-v1"}`); got != http.StatusAccepted {
+		t.Fatal("capture", got)
+	}
+	if worked, err := a.Config.Newsletter.Step(t.Context()); err != nil || !worked {
+		t.Fatal("process capture", err)
+	}
+	var row mailqueue.Record
+	if err := a.Store.DB.First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	fields, _, err := mailqueue.OpenProtected(a.Config.Newsletter.Keys, row, time.Now(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	act := func(action string) int {
+		_, proof, ok := strings.Cut(fields[action], "#")
+		if !ok || proof == "" {
+			t.Fatal("missing proof", action)
+		}
+		raw, err := json.Marshal(map[string]string{"proof": proof})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return call(action, string(raw))
+	}
+	a.Config.NewsletterReady = func(context.Context) bool { return false }
+	if call("subscribe", "{}") != 503 || act("unsubscribe") != 200 || act("unsubscribe") != 200 || act("confirm") != 400 {
+		t.Fatal("pause changed proof authority")
+	}
+	var status string
+	if err := a.Store.SQL.QueryRow("SELECT status FROM newsletter_subscriptions").Scan(&status); err != nil || status != "unsubscribed" {
+		t.Fatal("withdrawal lost", err)
 	}
 }

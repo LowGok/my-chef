@@ -3,6 +3,7 @@ package newsletter_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -637,5 +638,81 @@ func TestRestoreExpiresAccountWorkAndKeepsCurrentControls(t *testing.T) {
 				t.Errorf("expired canary %q remains in active%s", canary, suffix)
 			}
 		}
+	}
+}
+
+// A normal handover keeps the current files intact. A later administrative
+// restore of the pre-handover copy must honour the withdrawal made after it.
+func TestNewsletterPairWithdrawalAcrossRestartAndRestore(t *testing.T) {
+	ctx := t.Context()
+	n, j, key, _ := minimisationRestoreFixture(t)
+	proof, withdraw := restoreCapture(t, n, "handover@example.test")
+	if err := n.Confirm(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+	prior := minimisationSnapshot(t, n.Store)
+	database, journal := n.Store.Path, j.Path
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(database, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if bound, err := db.ConfigureNewsletterIdentityIfBound(ctx, key); err != nil || !bound {
+		t.Fatal("lost original authority", err)
+	}
+	current, err := db.OpenLifecycleJournal(ctx, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = current.Close() }()
+	if err := current.ValidateNewsletterIdentities(ctx); err != nil {
+		t.Fatal(err)
+	}
+	campaign := func(s *store.Store, pair *store.LifecycleJournal) *newsletter.Service {
+		return &newsletter.Service{Store: s, Keys: n.Keys, RateKey: n.RateKey, Origin: n.Origin, ConsentVersion: n.ConsentVersion, Now: n.Now, Lifecycle: pair}
+	}
+	check := func(s *store.Store, want string) {
+		t.Helper()
+		var got string
+		if err := s.SQL.QueryRowContext(ctx, "SELECT status FROM newsletter_subscriptions").Scan(&got); err != nil || got != want {
+			t.Fatal("unexpected consent", got, want, err)
+		}
+	}
+	check(db, "confirmed")
+	if err := campaign(db, current).Unsubscribe(ctx, withdraw); err != nil {
+		t.Fatal(err)
+	}
+	check(db, "unsubscribed")
+	if err := current.ValidateNewsletterIdentities(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := current.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restored, paired := restoreMinimised(t, prior, current, key)
+	recovered := campaign(restored, paired)
+	check(restored, "unsubscribed")
+	if err := recovered.Confirm(ctx, proof); err == nil {
+		t.Fatal("stale confirmation accepted")
+	}
+	if err := recovered.Unsubscribe(ctx, withdraw); err != nil && !errors.Is(err, newsletter.ErrProof) {
+		t.Fatal(err)
+	}
+	check(restored, "unsubscribed")
+	if err := paired.ValidateNewsletterIdentities(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var unsent int
+	if err := restored.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM email_outbox WHERE key LIKE 'newsletter/%'").Scan(&unsent); err != nil || unsent != 0 {
+		t.Fatal("restore requeued delivery", unsent, err)
 	}
 }

@@ -139,6 +139,10 @@ func TestRestoreNewsletterRequiresFreshConfirmationAndKeepsAppAccount(t *testing
 	if err := s.Backup(t.Context(), backup); err != nil {
 		t.Fatal(err)
 	}
+	original, err := os.ReadFile(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := n.Unsubscribe(t.Context(), contactWithdrawal); err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +202,14 @@ func TestRestoreNewsletterRequiresFreshConfirmationAndKeepsAppAccount(t *testing
 		if err := restored.SQL.QueryRow("SELECT count(*) FROM newsletter_subscriptions WHERE status='confirmed'").Scan(&active); err != nil || active != 1 {
 			t.Fatal("fresh consent not established", err)
 		}
-		_ = paired.Close()
-		_ = restored.Close()
+		if err := paired.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := restored.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if after, err := os.ReadFile(backup); err != nil || !bytes.Equal(original, after) {
+			t.Fatal("restore or new confirmation changed the protected snapshot", err)
+		}
 	}
 }

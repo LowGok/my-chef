@@ -146,12 +146,46 @@ func (j *LifecycleJournal) deleteAccount(ctx context.Context, userID int64, oper
 	}
 	return j.deleteAccountLocked(ctx, userID, operation, now, opts, authorize)
 }
+
+// A namespace can be bound even though an app-only customer has never
+// subscribed. Decide whether retirement is required while the owner and
+// consent rows are still present. Only the journal uses another connection.
+func (j *LifecycleJournal) trackDeletionIdentity(ctx context.Context, tx *gorm.DB, user User, incarnation string) error {
+	if !j.app.newsletterJournalRequired.Load() {
+		return nil
+	}
+	record, found, err := readNewsletterIdentity(j.store.DB.WithContext(ctx), user.ID)
+	if err != nil {
+		return err
+	}
+	if found {
+		if err := j.validateNewsletterIdentityPostState(ctx, tx, record); err != nil {
+			return err
+		}
+		TrackNewsletterIdentity(tx, user.ID)
+		return nil
+	}
+	if user.IsNewsletterOnly || user.NewsletterOwnershipEpoch != nil || user.NewsletterMinimised {
+		return ErrLifecycleUncertain
+	}
+	var history bool
+	err = tx.Raw(`SELECT EXISTS(SELECT 1 FROM newsletter_subscriptions WHERE user_id = ?)
+        OR EXISTS(SELECT 1 FROM newsletter_proofs WHERE user_id = ?)
+        OR EXISTS(SELECT 1 FROM newsletter_identity_matches WHERE user_id = ?)
+        OR EXISTS(SELECT 1 FROM newsletter_identity_commits
+                  WHERE user_id = ? AND incarnation = ? AND disposition = 'committed')`,
+		user.ID, user.ID, user.ID, user.ID, incarnation).Row().Scan(&history)
+	if err != nil || history {
+		return ErrLifecycleUncertain
+	}
+	return nil
+}
+
 func (j *LifecycleJournal) deleteAccountLocked(ctx context.Context, userID int64, operation string, now time.Time, opts AccountDeletionOptions, authorize func(*gorm.DB) error) (AccountDeletion, error) {
 	if j.app.newsletterJournalRequired.Load() {
 		ctx = j.app.newsletterTransactionContext(ctx)
 	}
 	tx := j.app.DB.WithContext(ctx).Begin()
-	TrackNewsletterIdentity(tx, userID)
 	if tx.Error != nil {
 		return AccountDeletion{}, ErrAccountDeletion
 	}
@@ -166,6 +200,9 @@ func (j *LifecycleJournal) deleteAccountLocked(ctx context.Context, userID int64
 	var incarnation string
 	if err := tx.Raw("SELECT incarnation FROM account_incarnations WHERE user_id=?", user.ID).Row().Scan(&incarnation); err != nil {
 		return AccountDeletion{}, ErrAccountDeletion
+	}
+	if err := j.trackDeletionIdentity(ctx, tx, user, incarnation); err != nil {
+		return AccountDeletion{}, err
 	}
 	if err := j.captureStoredAssets(ctx, tx, user.ID, incarnation); err != nil {
 		return AccountDeletion{}, ErrAccountDeletion
