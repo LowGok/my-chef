@@ -1,6 +1,6 @@
 ---
-status: in-progress
-status_description: "Verify the customer journeys locally and record the signed checks still required for production."
+status: complete
+status_description: "Local handover checks and independent review passed. Production still requires two signed releases to serve the restored customer journeys under #66."
 branch: feat/account-continuity
 issue: https://github.com/LowGok/my-chef/issues/67
 goal: "Customers can sign up, sign in and delete accounts while existing and new subscribers retain control over their email choices during production handover."
