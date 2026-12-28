@@ -7,11 +7,12 @@ covers:
   - web/src/
   - web/tests/
   - mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/NativeAppIdentity.java
-  - mobile/ios/App/App/NativeRuntime.swift
   - internal/http/
   - internal/auth/
   - scripts/
-  - docs/internal/plans/mobile-account-access.md
+  - mobile/android/app/src/appIdentity/AndroidManifest.xml
+  - mobile/ios/App/App.xcodeproj/
+  - mobile/ios/App/App/
 ---
 
 # Plan: Customer account access on the public mobile apps
@@ -30,6 +31,8 @@ The server programs from release 0.23.10 passed isolated sign-in and recovery ch
 
 Every time an affected customer returns they reach the same screen. Retrying cannot create a missing operation. A Support link can explain recovery, but it cannot take the place of the customer's confirmation. The number of customers with this older account state is unknown. A single shared account screen paired with two route tests keeps the change small.
 
+Signup and password recovery currently use browser handlers. The mobile account handlers start sessions and accept sign-in, refresh and sign-out (internal/http/public_ordinary_routes.go:123-161). Android listens for the app-opening path (mobile/android/app/src/appIdentity/AndroidManifest.xml:33). The mailers use three other paths (internal/auth/registration.go:346, internal/auth/recovery.go:16 and internal/auth/email_verification.go:118).
+
 The server can return a restricted session without a profile (internal/http/native.go:124-151). The app then renders the verification screen (web/src/App.tsx:958). The screen requests a resend (web/src/EmailVerification.tsx:190). The public clients have explicit method and path lists (mobile/ios/App/App/NativeRuntime.swift:181-198 and mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/NativeAppIdentity.java:52-86). Support currently points to a reserved domain (web/src/Account.tsx:573).
 
 ## Scope
@@ -40,45 +43,47 @@ Cover ordinary public iOS and Android signup, verification, login, reset, restar
 
 Select the customer experience from the installed public identity and the current server decision (web/src/native-platform.ts:185-211). A missing or closed policy pauses access. A reviewer permit opens only its restricted form. On policy withdrawal, clear the old view and require fresh admission before opening a profile. Preserve any protected offline work under its original account.
 
-New signup already verifies ownership before creating the account (internal/auth/registration.go:434). Keep the existing signup and reset proof flows, including their expiry and replay checks. Password recovery requires an already verified address (internal/auth/recovery.go:209,321). A returning customer whose session requires verification needs a separate way to prove ownership.
+New signup already verifies ownership before creating the account (internal/auth/registration.go:434). Offer Create account and Forgot password from the ordinary login form. For both operations open the existing customer form in the system browser at the approved public app origin. Keep the customer on that origin through the signup or reset form and email delivery. A tap from the mailbox opens the matching hosted form at /app/signup or /app/reset-password on that origin. Keep browser cookies and app credentials separate. The website must be serving the customer forms before either button appears in a build submitted for review. A holding page fails this condition. Once the service accepts the proof, offer the existing /app/open link and a manual return to the installed app. Obtain a fresh native session by signing in with the resulting password. Do not copy browser sessions or proofs into the app. If the completion response is lost, check by signing in before requesting another proof. Keep the existing expiry and replay checks. Password recovery requires an already verified address (internal/auth/recovery.go:209,321). A returning customer whose session requires verification needs a separate way to prove ownership.
 
-Reuse the existing authenticated confirmation service (internal/http/email_verification.go:55-84). Bind any required native resend to the current restricted account. Accept no caller-selected destination. Use the existing retry limits, proof expiry and consumption checks. Only admit the exact method and operation that the customer flow requires on both platforms. Keep proof values, credentials and session material out of external Support links and telemetry. Recover after process death by reading current server state. On failure, leave the account restricted and offer retry or sign-out. After confirmation require fresh server evidence before showing personal data.
+Reuse the existing authenticated confirmation service (internal/http/email_verification.go:55-84). Bind any required native resend to the current restricted account. Accept no caller-selected destination. Use the existing retry limits, proof expiry and consumption checks. For option A, add only authenticated POST operations for email/verification/resend and email/verification/confirm in the ordinary customer namespace to the service and both native clients. Verify the current public identity and the live restricted account for each attempt. Keep the existing confirmation transaction and revoke its old sessions (internal/auth/email_verification.go:175-194). Match the HTTPS origin and exact /app/verify-email path in the public Android intent filter, iOS associated links and website associations. Leave other deep links alone. Route the proof only to the matching pending account after admission. On a cold start restore the original restricted session first. If it is gone, require that customer to sign in again. Reject ambiguous, malformed, redirected and cross-account links. Require explicit confirmation before consuming the proof. Opening or inspecting an email never confirms it by itself.
+
+An interrupted confirmation can leave the old session invalid even if the customer never saw the success page. Discard local credentials, ask the customer to authenticate again and read current verification status. Keep the old login denied. If the client cannot open a link, offer a fresh attempt and help without granting admission. Do not infer identity from an email typed into a client. Keep proof values, credentials and session material out of external Support links and telemetry. Recover after process death by reading current server state. On failure, leave the account restricted and offer retry or sign-out. After confirmation require fresh server evidence before showing personal data.
 
 Match the public account screen to the intersection of server, iOS and Android capabilities. Profile must preserve help, privacy, access to account-copy assistance, deletion and sign-out. Avoid requests for unsupported saved recipes, saved weeks, analytics settings and address changes. Keep the existing consent choice effective. Use the fixed HTTPS Support destination through the external link handler, with a copyable public address if opening fails. Browser and Preview keep their existing capabilities. Withdraw a failed candidate through the existing admission control. Before reopening, prove retained purchases and customer writes belong to the correct account under #66.
 
 ## Acceptance Criteria
 
 - [ ] AC-01: On both public apps a new customer can finish signup, sign in, close the app and reopen their own saved shopping list. With admission missing, paused or restricted to reviewers the same customer cannot enter through a different sign-in path.
-- [ ] AC-02: An existing customer who needs verification can complete a fresh email challenge, retry after an interruption or sign out. A stale, replayed or different account's link cannot unlock a profile. Password recovery continues to require a verified address.
+- [ ] AC-02: An existing customer who needs verification can complete a fresh email challenge, retry after an interruption or sign out. A stale, replayed or different account's link cannot unlock a profile. A verified customer can reset the password and sign in with the replacement. An unverified customer cannot request an effective reset. A customer who loses the final reply can return by signing in again without reusing the proof.
 - [ ] AC-03: A customer can reach Support, privacy, account-copy help, deletion and sign-out. Every offered account action works on both clients. Entering Profile or the verification screen makes no unsupported requests. Preview and browser account controls retain their existing behaviour.
-- [ ] AC-04: After a restart or recovery, the customer sees the committed changes from both phones. An expired session cannot reopen the account. A deleted customer cannot sign back in through a restored copy. Release admission stays closed if the second signed version cannot serve the same journey.
+- [ ] AC-04: After a restart or recovery, the customer sees the committed changes from both phones. Withdrawing admission immediately closes Profile, including after a restart. Another customer cannot read or transmit the prior customer's unsent Shopping edit. Only the original customer can recover it after fresh admission. An expired session cannot reopen the account. A deleted customer cannot sign back in through a restored copy. Release admission stays closed if the second signed version cannot serve the same journey.
 
 ## Test Plan
 
 | Criterion | Proof |
 | --- | --- |
-| AC-01 | Exercise the packaged client on iOS and Android with absent, paused, reviewer and ordinary status. Create a synthetic account, complete confirmation once, save a shopping edit and restart. Read the original account and edit. Deny cross-lane session reuse. |
-| AC-02 | Start a restricted session, request a confirmation twice, interrupt the app, then submit wrong, expired, replaced and fresh proofs. Only the current owner succeeds once. Repeat on each native transport and exercise sign-out while pending. Prove help alone never unlocks the profile. |
+| AC-01 | Exercise the packaged client on iOS and Android with absent, paused, reviewer and ordinary status. From the actual packaged app, request signup and open the email delivered to a disposable inbox. Exercise both cold and warm starts, the return link, manual return, website handling and a cancelled attempt. Requiring a pasted test token fails the check. Save a shopping edit and restart. Read the original account and edit. Deny cross-lane session reuse. |
+| AC-02 | Start restricted and request two messages. Open the delivered confirmation on each app from cold and warm states. Try the wrong owner, obsolete link, expiry and replay. Cancel before confirmation and interrupt immediately after commit. Require fresh login and verify the owner once. Sign out while waiting. From each app request password reset for verified, unverified and unknown mailboxes with the same public response. Only the verified customer gets reset mail. Follow the delivered reset, deny expired and reused links, reject the old password and accept the new one. Help alone never unlocks the profile. |
 | AC-03 | Capture the methods and paths issued by the rendered customer screens. Replay them in the Android and iOS route evaluators and the service. Refuse unsupported actions locally. Check the Support destination and external-open failure. Exercise deletion, privacy and sign-out, then repeat browser and Preview regression tests. |
-| AC-04 | Use #66 to restore separate protected copies with each of two signed releases. Check both writes, deletion history, old access and refresh denial, correct Profile after sign-in and an unchanged source pair. Require the exact signed store candidates to repeat the journey on approved automated installations. |
+| AC-04 | Withdraw admission with Profile visible and an unsent Shopping edit, restart, sign in as another customer and check both the screen and outgoing writes. Restore access to the original owner and verify their edit. Use #66 to restore separate protected copies with each of two signed releases. Check both writes, deletion history, old access and refresh denial, correct Profile after sign-in and an unchanged source pair. Require the exact signed store candidates to repeat the journey on approved automated installations. |
 
 ## Tasks
 
-- [ ] T1 `web/tests/`, `scripts/` - Reproduce refused public requests and the broken Support destination on both modeled clients. Capture the ordinary and restricted states through restart (AC-01, AC-02, AC-03)
-- [ ] T2 `internal/http/`, `internal/auth/` - Check the existing confirmation and recovery paths against restricted account fixtures, including expired and replayed links. Add coverage for the missing mobile journey before changing admission (AC-02)
-- [ ] T3 `web/src/`, `mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/NativeAppIdentity.java`, `mobile/ios/App/App/NativeRuntime.swift`, `internal/http/`, `internal/auth/` - Align account actions and proof delivery with the tested contract. Keep the two transports in agreement and run the restricted account suite (AC-01, AC-02, AC-03)
-- [ ] T4 `scripts/`, `docs/internal/plans/mobile-account-access.md` - Run the signed mobile and recovery checks with #66. Record build and platform coverage and leave any unmet condition open (AC-04)
+- [ ] T1 `web/tests/`, `scripts/` - Reproduce refused public requests and the broken Support destination on both modeled clients. Capture the ordinary and restricted states through restart, withdrawal and a change of customer (AC-01, AC-02, AC-03)
+- [ ] T2 `internal/http/`, `internal/auth/` - Check the existing confirmation and recovery paths against restricted account fixtures, including actual mail delivery to a fixture, lost replies, password replacement, expired and replayed links. Reproduce the missing return from email on the two packaged clients (AC-02)
+- [ ] T3 `web/src/`, `mobile/ios/App/App.xcodeproj/`, `mobile/android/app/src/appIdentity/AndroidManifest.xml`, `mobile/ios/App/App/AppDelegate.swift`, `mobile/android/app/src/main/java/com/gkldevelopment/mychef/preview/NativeAppIdentity.java`, `mobile/ios/App/App/NativeRuntime.swift`, `internal/http/`, `internal/auth/` - Connect browser enrolment and reset to both apps, restrict confirmation to the authenticated customer and align Profile with the supported actions. Keep the two transports in agreement and run the restricted account suite (AC-01, AC-02, AC-03)
+- [ ] T4 `scripts/`, `docs/internal/plans/mobile-account-access.md` - Exercise both signed mobile builds through signup, reset and active withdrawal. Run the signed recovery checks with #66. Record build and platform coverage and leave any unmet condition open (AC-04)
 
 ## Open Questions
 
-### Q1: How should a customer who has to verify an older address finish that step?
+### Q1: When someone signs in with an older unconfirmed address, should the email take them back to the app or to the website?
 
 **Recommendation:** A. Keep the existing authenticated resend and require proof of ownership before admitting the customer.
 
 | Option | You get | It costs |
 | --- | --- | --- |
-| **A. Confirmation from the app** | The customer requests a new link without leaving the signed-in session. | Both mobile clients and the server need to agree on the operation. |
-| **B. Confirmation on the website** | A smaller mobile change if the existing browser can complete the whole journey. | The customer signs in a second time and must return to the app. The website must prove this works before release. |
+| **A. Confirmation from the app** | The customer receives a link that reopens the app for confirmation. | Both platforms need verified link handling and a restricted confirmation request. |
+| **B. Confirmation on the website** | The browser handles the proof using its existing signed-in flow. | The customer signs in on the website, opens the email in that browser, then signs in again in the app. The whole web journey must work before release. |
 
 **Why this is yours:** This changes where a returning customer must sign in. The draft above describes A. Both choices keep access restricted until the server confirms the mailbox.
 
@@ -86,6 +91,38 @@ Match the public account screen to the intersection of server, iOS and Android c
 
 | Date | Review | Kind | Commit | Model | Isolation | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
+
+| 2026-12-28 | R-1 | spec | `cb2a7c99850172df5d09c1963706ad2bbca74bcd` | unknown | procedural | Applied F-01 to F-04 in the revised draft. The reviewer model was unattested. |
+
+### R-1
+
+FINDING: F-01
+KIND: factual
+SEVERITY: should-fix
+WHERE: Context / Background, Design, Acceptance Criteria AC-01 and AC-02, Test Plan AC-01 and AC-02, Tasks T1 to T3, Open Questions Q1
+EVIDENCE: internal/http/public_ordinary_routes.go:123-161 registers signup and password recovery on the browser mux only. The native mux lacks those operations and both verification operations. internal/http/email_verification.go:55-84 covers resend and the start of confirmation. internal/auth/email_verification.go:22-39,175-194 requires a live session and returns a replacement session after deleting the old ones. mobile/android/app/src/appIdentity/AndroidManifest.xml:33 registers only /app/open, while internal/auth/email_verification.go:111-115 sends /app/verify-email. The draft asks to keep the existing signup and reset flows and names only native resend. A route evaluator and a test that injects a proof directly can pass while a customer tapping the email still cannot finish.
+PROPOSAL: Specify how each public app starts signup and reset, receives each real email link, completes the proof and obtains a fresh native session. Cover the chosen handoff paths and test from the delivered email through cold and warm starts on both packaged clients, including interruption after the server commits confirmation.
+
+FINDING: F-02
+KIND: factual
+SEVERITY: should-fix
+WHERE: Scope, Design, Acceptance Criteria AC-02, Test Plan AC-02, Tasks T2 and T3
+EVIDENCE: internal/auth/recovery.go:209,321 checks for a verified address. AC-02 requires that restriction to survive the change, but its proof exercises verification links and sign-out only. No row requests or completes a password reset. The tests could pass with a broken reset screen or with a reset issued to an unverified address.
+PROPOSAL: Exercise reset from both packaged apps with verified and restricted fixtures. Check delivery only to the verified mailbox, successful password replacement, denial of expired and replayed proofs, and sign-in with the new password.
+
+FINDING: F-03
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design, Acceptance Criteria AC-01 and AC-04, Test Plan AC-01 and AC-04
+EVIDENCE: Design requires clearing the old view on policy withdrawal and preserving protected offline work under its original account. web/src/native-platform.ts:196-211 cancels an outstanding login transfer when admission changes, and lines 248-266 check the owner during storage preparation. AC-01 starts with each admission state separately. AC-04 restores committed writes. Neither exercises withdrawal while a profile is visible or a local Shopping edit is pending.
+PROPOSAL: Withdraw admission during an active session with an unsent edit, restart, and attempt to enter with a different account. Require the previous view to close, the edit to remain private, and the original owner to recover it after fresh admission.
+
+FINDING: F-04
+KIND: factual
+SEVERITY: nit
+WHERE: Frontmatter covers, Tasks T4
+EVIDENCE: docs/internal/plans/mobile-account-access.md:14 lists the feature document itself under covers. The pinned conventions/feature-documents.md says “the document itself is never covered.”
+PROPOSAL: Remove the plan from covers. T4 can still record evidence in the plan.
 
 ## Sources
 
