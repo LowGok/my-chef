@@ -92,6 +92,7 @@ None.
 | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-28 | R-1 | spec | `cb2a7c99850172df5d09c1963706ad2bbca74bcd` | unknown | procedural | Applied F-01 to F-04 in the revised draft. The reviewer model was unattested. |
 | 2026-12-29 | R-2 | spec | `6a66a998be895f4580199452fda6ca1b93c2fae2` | unknown | procedural | Applied F-01 and F-02 to the cancellation and Profile tests. Reviewer model identity unattested. |
+| 2026-12-29 | R-3 | spec | `1be6ee2345fe8c37e16346f19b325932951afeec` | unknown | procedural | No findings. Reviewer model identity unattested. |
 
 ### R-1
 
@@ -138,6 +139,10 @@ SEVERITY: should-fix
 WHERE: Design, Acceptance Criteria AC-04, Test Plan AC-04, Tasks T1 and T4
 EVIDENCE: The revised AC-04 says “Withdrawing admission immediately closes Profile, including after a restart.” Its test proceeds from withdrawal directly to restart and another customer's sign-in. A client that leaves the first customer's Profile visible until the process exits, then clears it on startup, can pass every stated observation.
 PROPOSAL: Check that Profile disappears while the app is still running when admission is withdrawn. Restart while admission remains closed and verify that private content stays hidden before restoring admission for the account-switch test.
+
+### R-3
+
+NO FINDINGS
 
 ## Sources
 
