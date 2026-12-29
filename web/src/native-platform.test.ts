@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { resolve } from "node:path";
-import type { PublicNativeAdmission } from "./native-app-identity";
+import { installNativeIdentity, publicNativeAdmission, type PublicNativeAdmission } from "./native-app-identity";
 import { setShoppingStorage } from "./shopping-cache";
 import {
   createNativeTransport,
@@ -635,6 +635,47 @@ test.each(["ios", "android"] as const)("%s ordinary public sessions use their ow
   await transport.request("/api/v1/session");
   expect(calls[before].path).toBe("/api/native/v1/ordinary/refresh");
   expect(calls[before].headers.authorization).toBeUndefined();
+});
+
+test("a missing customer session after withdrawal reads fresh authority without repeating the request", async () => {
+  const priorWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { configurable: true, value: new EventTarget() });
+  const { native } = bridge();
+  const calls: string[] = [];
+  const publicBridge = {
+    ...native,
+    async configuration() {
+      return { platform: "ios", apiOrigin: "https://mychef.dev", identityLane: "public-app" } as const;
+    },
+    async readPublicRefresh() { return { value: null }; },
+    async openExternal() {},
+    async request({ path }: Parameters<NativeBridge["request"]>[0]) {
+      calls.push(path);
+      if (path === "/api/native/v1/identity-status") {
+        const open = calls.length === 1;
+        return { status: 200, headers: {}, body: btoa(JSON.stringify({
+          active: open, mode: open ? "open" : "closed", revision: open ? 1 : 0,
+        })) };
+      }
+      return { status: 404, headers: {}, body: "" };
+    },
+  };
+  try {
+    await installNativeIdentity(publicBridge, "public-app", true, "ios");
+    const client = await createNativeTransport(publicBridge, "ios", publicNativeAdmission);
+    await expect(client.request("/api/v1/session")).rejects.toThrow();
+    expect(publicNativeAdmission().mode).toBe("closed");
+    expect((await client.request("/api/v1/session")).status).toBe(503);
+    expect(calls).toEqual([
+      "/api/native/v1/identity-status",
+      "/api/native/v1/ordinary/session",
+      "/api/native/v1/identity-status",
+    ]);
+  } finally {
+    await installNativeIdentity(publicBridge, "preview");
+    if (priorWindow) Object.defineProperty(globalThis, "window", priorWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+  }
 });
 
 test("an ordinary reply cannot re-enter after a public policy change", async () => {
