@@ -1,11 +1,12 @@
 export {verifyCompiledIdentity} from "./native-identity";
 import { createHash } from "node:crypto";
 import { nativeIdentity, verifyCompiledIdentity, type NativeIdentityLane } from "./native-identity";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import {
   copyFile,
   lstat,
   mkdir,
+  mkdtemp,
   readFile,
   readdir,
   writeFile,
@@ -19,6 +20,7 @@ import {
 } from "./mobile-build";
 import { recordNativeCandidate } from "./mobile-delivery";
 import { matchesHostedAndroidJavaVersion, nativeBuildPlan, verifyCopiedNativeAssets } from "./mobile-hosted";
+import { readDependencyMerge } from "./native-dependency-check";
 
 type Platform = "android" | "ios-simulator" | "ios-device";
 // Build 1 is already installed through owner-only TestFlight.
@@ -112,8 +114,7 @@ export function compilePlan(
   return [
     "./gradlew",
     "--no-daemon",
-    `-PmychefVersionName=${compilationVersion.version}`,
-    `-PmychefVersionCode=${compilationVersion.build}`,
+    ...androidVersionArgs(),
     `-PmychefIdentityLane=${identity.lane}`,
     ...(bootstrap
       ? ["--write-locks", "--write-verification-metadata", "sha256"]
@@ -122,6 +123,53 @@ export function compilePlan(
     "buildEnvironment",
   ];
 }
+function androidVersionArgs() {
+  return [
+    `-PmychefVersionName=${compilationVersion.version}`,
+    `-PmychefVersionCode=${compilationVersion.build}`,
+  ];
+}
+
+const androidDependencyTasks = [":app:checkDebugAarMetadata", ":app:compileDebugSources"];
+const androidUnsignedMarker = "MYCHEF_NATIVE_DEPENDENCY_UNSIGNED_DEBUG";
+
+export function dependencyCompilePlan(platform: Platform, resolutionRecorded: boolean) {
+  if (platform === "ios-simulator") return compilePlan(platform, false);
+  if (platform !== "android" || !resolutionRecorded)
+    throw new Error("Android dependency compilation requires the committed Gradle locks and verification metadata.");
+  return [
+    "./gradlew",
+    "--no-daemon",
+    "--console=plain",
+    "--dependency-verification=strict",
+    "--init-script",
+    resolve(import.meta.dir, "native-dependency-unsigned.init.gradle"),
+    "-PmychefIdentityLane=preview",
+    ...androidVersionArgs(),
+    ...androidDependencyTasks,
+  ];
+}
+
+export function verifyDependencyCompilerOutput(platform: "android" | "ios-simulator", output: string) {
+  if (platform === "ios-simulator") {
+    if (/^\s*CodeSign\s/m.test(output)) throw new Error("Dependency compilation attempted iOS signing.");
+    return;
+  }
+  const taskLines = Array.from(output.matchAll(/^> Task (:[^\s]+)(?: ([^\s]+))?\s*$/gm));
+  const ran = androidDependencyTasks.every((task) =>
+    taskLines.some((entry) => entry[1] === task && entry[2] !== "SKIPPED" && entry[2] !== "NO-SOURCE"),
+  );
+  const releaseTask = taskLines.some((entry) => /:(?:validateSigning[^:]*|sign[^:]*|packageDebug|assembleDebug)$/.test(entry[1]));
+  const markerCount = output.split(/\r?\n/).filter((line) => line === androidUnsignedMarker).length;
+  if (markerCount !== 1 || !ran || releaseTask)
+    throw new Error("Gradle output did not confirm unsigned Android compilation.");
+}
+
+export function supportedAndroidCompiler(output: string, dependency: boolean): boolean {
+  return matchesHostedAndroidJavaVersion(output) ||
+    (dependency && /^openjdk version "21\.0\.13"(?:\s|$)/.test(output.trim()));
+}
+
 function iosDeviceBuildPlan(version: { version: string; build: number }, lane: NativeIdentityLane) {
   const deviceOptions: Record<string, string> = {
     iphonesimulator: "iphoneos",
@@ -207,16 +255,26 @@ async function compile() {
     process.env.GITHUB_REPOSITORY !== "LowGok/my-chef"
   )
     stop();
-  const input = compileInputs(
-    JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")),
-    process.env.NATIVE_PLATFORM,
-    process.env.NATIVE_VERIFICATION_PR,
-    process.env.NATIVE_REMINDER_PR,
-    process.env.NATIVE_IDENTITY_PR,
-    process.env.NATIVE_IDENTITY_LANE,
-  );
-  const root = resolve(import.meta.dir, ".."),
-    mobile = join(root, "mobile"),
+  const root = resolve(import.meta.dir, "..");
+  const dependency = process.argv[2] === "--dependency";
+  const merge = dependency ? readDependencyMerge(root, process.env) : null;
+  const platform = process.env.NATIVE_PLATFORM;
+  let input: ReturnType<typeof compileInputs>;
+  if (dependency) {
+    if (!merge || (platform !== "android" && platform !== "ios-simulator") || !merge.platforms.includes(platform))
+      throw new Error("Platform is outside this native dependency check.");
+    input = { platform, commit: merge.commit, identityLane: "preview", installed: false };
+  } else {
+    input = compileInputs(
+      JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")),
+      platform,
+      process.env.NATIVE_VERIFICATION_PR,
+      process.env.NATIVE_REMINDER_PR,
+      process.env.NATIVE_IDENTITY_PR,
+      process.env.NATIVE_IDENTITY_LANE,
+    );
+  }
+  const mobile = join(root, "mobile"),
     generated = join(mobile, ".generated"),
     artifacts = join(generated, "artifacts");
   const env: Record<string, string> = {
@@ -240,11 +298,16 @@ async function compile() {
   if (input.platform !== "android")
     env.DEVELOPER_DIR = `/Applications/Xcode_${xcode[input.platform].version}.app/Contents/Developer`;
   else {
-    if (!process.env.JAVA_HOME_21_X64) stop();
-    env.JAVA_HOME = process.env.JAVA_HOME_21_X64;
+    const javaHome = process.env.JAVA_HOME_21_X64;
+    if (!javaHome) throw new Error("The native compiler requires the pinned Java 21 installation.");
+    env.JAVA_HOME = javaHome;
     env.PATH = join(env.JAVA_HOME, "bin") + ":" + env.PATH;
   }
   await mkdir(artifacts, { recursive: true });
+  const androidHome = dependency && input.platform === "android"
+    ? await mkdtemp(join(generated, "android-dependency-"))
+    : undefined;
+  if (androidHome) env.ANDROID_USER_HOME = androidHome;
   const log = join(generated, "native-compile-private.log");
   await writeFile(log, "", { mode: 0o600 });
   function run(args: string[], cwd = root) {
@@ -256,7 +319,7 @@ async function compile() {
     });
     const output = result.stdout.toString() + result.stderr.toString();
     appendFileSync(log, `\n${args[0]}\n${output}`, { mode: 0o600 });
-    if (result.exitCode) throw new Error("Native compiler command failed.");
+    if (result.exitCode !== 0) throw new Error("Native compiler command failed.");
     return output.trim();
   }
   let bootstrap = false;
@@ -296,7 +359,7 @@ async function compile() {
     if (
       input.platform !== "android"
         ? tool !== `Xcode ${xcode[input.platform].version}\nBuild version ${xcode[input.platform].build}`
-        : !matchesHostedAndroidJavaVersion(tool)
+        : !supportedAndroidCompiler(tool, dependency)
     )
       stop();
     const pkg = JSON.parse(
@@ -341,6 +404,28 @@ async function compile() {
       ),
       bundle.assets,
     );
+    if (merge && (input.platform === "android" || input.platform === "ios-simulator")) {
+      const plan = dependencyCompilePlan(input.platform, candidate.nativeResolutionRecorded === true);
+      const output = run(plan, input.platform === "android" ? join(mobile, "android") : mobile);
+      verifyDependencyCompilerOutput(input.platform, output);
+      if (androidHome && existsSync(join(androidHome, "debug.keystore")))
+        throw new Error("Android dependency compilation created a debug signing key.");
+      const final = await recordNativeCandidate(root, generated, compilationVersion);
+      if (JSON.stringify(final) !== JSON.stringify(candidate)) stop();
+      console.log(JSON.stringify({
+        pr: merge.number,
+        base: merge.base,
+        head: merge.head,
+        commit: merge.commit,
+        platform: input.platform,
+        compiler: tool,
+        runnerImage: process.env.ImageVersion,
+        dependencyVerification: "locked",
+        signing: "disabled",
+        compilation: "passed",
+      }));
+      return;
+    }
     bootstrap =
       input.platform === "android" && !candidate.nativeResolutionRecorded;
     let simulatorEntitlements: string | undefined;
