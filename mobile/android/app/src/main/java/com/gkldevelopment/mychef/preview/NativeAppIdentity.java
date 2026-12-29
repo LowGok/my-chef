@@ -68,6 +68,9 @@ public final class NativeAppIdentity {
             case "menus": case "billing/play/offers":
                 allowed = "GET".equals(method);
                 break;
+            case "email/verification/resend": case "email/verification/confirm":
+                allowed = "POST".equals(method);
+                break;
             case "login": case "refresh": case "logout": case "account/deletion": case "planning-reminders/open":
                 allowed = "POST".equals(method);
                 break;

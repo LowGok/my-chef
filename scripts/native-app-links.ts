@@ -124,7 +124,7 @@ export function renderAssociationBundle(input: unknown): AssociationBundle {
         ? [
             {
               appIDs: [value.appleApplicationIdentifier],
-              components: [{ "/": "/app/open" }],
+              components: [{ "/": "/app/open" }, { "/": "/app/verify-email" }],
             },
           ]
         : [],
@@ -143,6 +143,7 @@ export function renderAssociationBundle(input: unknown): AssociationBundle {
             "delegate_permission/common.handle_all_urls": {
               dynamic_app_link_components: [
                 { "/": "/app/open" },
+                { "/": "/app/verify-email" },
                 { "/": "*", exclude: true },
               ],
             },

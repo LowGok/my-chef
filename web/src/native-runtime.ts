@@ -90,8 +90,11 @@ export function createNativeRuntime(
           typeof value.link === "string"
             ? validateNativeProof(value.link, origin)
             : null;
-        if(validAppOpeningLink(value.link,identityLane))publish({type:"app-open"});
-        else publish(entry ? { type: "proof", entry } : { type: "invalid-link" });
+        if (validAppOpeningLink(value.link, identityLane)) publish({ type: "app-open" });
+        else if (entry && (identityLane !== "public-app" ||
+          (origin === "https://mychef.dev" && entry.kind === "verify-email"))) {
+          publish({ type: "proof", entry });
+        } else publish({ type: "invalid-link" });
       }
       if (value.reminder !== undefined) captureReminderOpen(value.reminder);
       if (value.back) publish({ type: "back" });

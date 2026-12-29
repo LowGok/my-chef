@@ -1,3 +1,4 @@
+import { nativeIdentityLane } from "./native-app-identity";
 import {
   analyticsRevision,
   clearAnalyticsRevision,
@@ -800,7 +801,7 @@ export const importApi = {
 export async function refreshAnalyticsPreference(): Promise<
   AnalyticsPreference | undefined
 > {
-  if (!identity || restricted) {
+  if (!identity || restricted || nativeIdentityLane() === "public-app") {
     clearAnalyticsRevision();
     return undefined;
   }

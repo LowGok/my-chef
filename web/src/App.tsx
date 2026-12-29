@@ -1,4 +1,4 @@
-import {nativeIdentityEvent,refreshNativeIdentity,nativeIdentityLane} from "./native-app-identity";
+import { nativeIdentityEvent, refreshNativeIdentity, nativeIdentityLane, publicNativeAdmission, nativeIdentitySettledEvent, nativeIdentityChecking } from "./native-app-identity";
 import { enableReminderDevice, hasReminderBridge, listenForReminderOpen, reminderDeviceActive } from "./reminder-device";
 import {
   takeNativeProof,
@@ -77,8 +77,14 @@ import {
 import { Shopping, BackgroundShoppingSync } from "./Shopping";
 import { validDate } from "./validation";
 
-const readProofEntry = () =>
-  peekNativeProof() ?? readRecoveryProof() ?? readEmailProof();
+const acceptsNativeProof = () =>
+  nativeIdentityLane() !== "public-app" || publicNativeAdmission().mode === "open";
+
+function readProofEntry() {
+  if (!acceptsNativeProof()) return null;
+  if (nativeIdentityLane() === "public-app") return peekNativeProof();
+  return peekNativeProof() ?? readRecoveryProof() ?? readEmailProof();
+}
 
 function pushAppHistory(url: string) {
   const state = isNativeTransport()
@@ -92,10 +98,11 @@ export function App() {
   const [verificationRequired, setVerificationRequired] = useState(false);
   const [proofEntry, setProofEntry] = useState(readProofEntry);
   const [proofRevision, setProofRevision] = useState(0);
+  const [proofSession, setProofSession] = useState(0);
   useLayoutEffect(() => {
-    if (peekNativeProof()) {
+    if (peekNativeProof() && !nativeIdentityChecking()) {
       forgetNativeProof();
-      history.replaceState(history.state, "", "/app/" + proofEntry!.kind);
+      if (proofEntry) history.replaceState(history.state, "", "/app/" + proofEntry.kind);
     }
     if (proofEntry && location.hash)
       history.replaceState(history.state, "", location.pathname);
@@ -363,9 +370,11 @@ export function App() {
     else if (location.pathname !== "/app/" || location.search) navigate({});
   }
   useEffect(() => {
-    const receive = () => {
+    const receive = (event: Event) => {
+      // Returning from Mail triggers re-admission before the OS delivers the link.
+      if (nativeIdentityLane() === "public-app" && nativeIdentityChecking()) return;
       const entry = takeNativeProof();
-      if (!entry) return;
+      if (!entry || !acceptsNativeProof()) return;
       if (
         personalDirty.current &&
         !window.confirm("Discard your unsaved recipe changes?")
@@ -374,6 +383,14 @@ export function App() {
       personalDirty.current = false;
       viewEpoch.current++;
       morePending.current = false;
+      if (event.type === nativeIdentitySettledEvent && nativeIdentityLane() === "public-app") {
+        // Policy suspension invalidates the transport even for the same revision.
+        // Restore the restricted session before offering confirmation.
+        setBooting(true);
+        setVerificationRequired(false);
+        setUser(null);
+        setProofSession(value => value + 1);
+      }
       setProofRevision((value) => value + 1);
       setProofEntry(entry);
       // Only the non-secret route reaches history; the proof stays in memory.
@@ -403,9 +420,11 @@ export function App() {
       else leaveCurrentView();
     };
     window.addEventListener(nativeProofEvent, receive);
+    window.addEventListener(nativeIdentitySettledEvent, receive);
     window.addEventListener(nativeBackEvent, back);
     return () => {
       window.removeEventListener(nativeProofEvent, receive);
+      window.removeEventListener(nativeIdentitySettledEvent, receive);
       window.removeEventListener(nativeBackEvent, back);
     };
   }, []);
@@ -611,7 +630,7 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
       window.removeEventListener("online", online);
       window.removeEventListener(nativeResumeEvent, online);
     };
-  }, []);
+  }, [proofSession]);
   function reviewPlannerConflict(input: MenuInput) {
     sessionStorage.removeItem(key);
     setPending(null);
@@ -937,6 +956,22 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
           }
         />
       </>
+    );
+  if (proofEntry?.kind === "verify-email" && nativeIdentityLane() === "public-app" && !verificationRequired)
+    return (
+      <main className="welcome">
+        <section className="welcome-form">
+          <div className="auth-card">
+            <h2>Check your account</h2>
+            <p>{user
+              ? "This account is already verified. Switch accounts to confirm a different address."
+              : "Sign in to the account that requested verification, then reopen the email link."}</p>
+            <button type="button" className="button primary full" onClick={() => navigate({})}>
+              {user ? "Back to MyChef" : "Back to sign in"}
+            </button>
+          </div>
+        </section>
+      </main>
     );
   if (proofEntry)
     return (
@@ -1403,10 +1438,10 @@ document.removeEventListener("visibilitychange",resumeAnalytics);
                 {showCatalogueUnavailable && (
                   <p className="notice" role="status">Compatible catalogue suggestions are unavailable right now. Your saved meals and Shopping list are still available.</p>
                 )}
-                <QueuedFavorites
+                {nativeIdentityLane() !== "public-app" && <QueuedFavorites
                   key={`${user.id}/${week}/${search.get("menu") ?? ""}`}
                   week={week}
-                />
+                />}
                 {loading && !recipes.length ? (
                   <p role="status" className="muted">
                     Loading your recipes…

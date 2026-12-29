@@ -11,11 +11,14 @@ export async function fakeNative(
   context: BrowserContext,
   server: APIRequestContext,
   options: { platform?: "ios" | "android"; identityLane?: "preview"|"app"|"public-app"; identityActive?: boolean;
+    reviewerOnly?: boolean;
+    initialLink?: string;
     ordinary?: (method: string, path: string, authenticated: boolean) => {status: number; body: unknown} } = {},
 ) {
   const platform = options.platform ?? "android";
  const identityLane=options.identityLane??"preview";
  let identityActive=options.identityActive??false;
+  let openFailed = false;
   let refresh: string | null = null,
     value: NativeShoppingSnapshot | null = null;
   let generation = crypto.randomUUID(),
@@ -34,7 +37,7 @@ export async function fakeNative(
   let exportResponse: Buffer | null = null;
   const exports: { filename: string; bytes: Buffer }[] = [],
     links: string[] = [];
-  let runtime: RuntimeSnapshot = { active: true, online: true, back: false };
+  let runtime: RuntimeSnapshot = { active: true, online: true, back: false, link: options.initialLink };
   const bundle = resolve(import.meta.dirname, "../../dist/app");
   await context.route("**/app/**", async (route) => {
     const path =
@@ -116,6 +119,7 @@ export async function fakeNative(
       return { saved: saveAllowed };
     }
     if (method === "openExternal") {
+      if (openFailed) throw new Error("No default browser");
       links.push(input.url);
       return;
     }
@@ -130,7 +134,9 @@ export async function fakeNative(
     if (identityLane === "public-app") {
       const prefix = "/api/native/v1/ordinary/";
       const reply = input.path === "/api/native/v1/identity-status"
-        ? {status: 200, body: {active: identityActive, mode: identityActive ? "open" : "closed", revision: identityActive ? 2 : 0}}
+        ? options.reviewerOnly
+          ? { status: 200, body: { active: false, mode: "reviewer", revision: 1 } }
+          : {status: 200, body: {active: identityActive, mode: identityActive ? "open" : "closed", revision: identityActive ? 2 : 0}}
         : input.path.startsWith(prefix) && options.ordinary?.(
             input.method, input.path.slice(prefix.length).split("?")[0], !!input.headers.authorization);
       if (!reply) throw new Error("Unexpected public transport");
@@ -251,6 +257,7 @@ export async function fakeNative(
     },
     exports: () => exports,
     exportResponse: () => exportResponse,
+    failExternal: (next: boolean) => { openFailed = next; },
     links: () => links,
   };
 }

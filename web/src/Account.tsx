@@ -1,7 +1,8 @@
+import { PublicAccountLink } from "./PublicAccountLinks";
+import { isNativeTransport } from "./platform";
 import { AppPrivacyLink } from "./AppPrivacyLink";
 import {
   nativeIdentityLane,
-  openNativeAppBrowserFallback,
   openNativeSubscriptionManagement,
   publicNativeAdmission,
 } from "./native-app-identity";
@@ -59,7 +60,10 @@ export function Welcome({
   const [analyticsChoice, setAnalyticsChoice] = useState<SignupAnalyticsChoice>(
     { analyticsEnabled: false, analyticsNoticeVersion: "" },
   );
-  const [register, setRegister] = useState(false),
+  const [register, setRegister] = useState(
+    () => !publicNative && !isNativeTransport() && typeof location !== "undefined" &&
+      new URLSearchParams(location.search).get("view") === "signup",
+  ),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [requested, setRequested] = useState(false);
@@ -213,11 +217,10 @@ export function Welcome({
             </form>
           )}
           {ordinaryPublic && (
-            <button type="button" onClick={() => void openNativeAppBrowserFallback().catch(() => {
-              setError("Open mychef.dev/app/ in your browser to create an account or reset your password.");
-            })}>
-              Create an account or reset your password
-            </button>
+            <>
+              <PublicAccountLink destination="signup">Create account</PublicAccountLink>
+              <PublicAccountLink destination="recovery">Forgot password</PublicAccountLink>
+            </>
           )}
           {!register && !publicNative && (
             <RecoveryLink
@@ -340,6 +343,7 @@ export function ProfileForm({
     [busy, setBusy] = useState(false);
   const profileForm = useId();
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const publicApp = nativeIdentityLane() === "public-app";
   const savedEffort = user.preferences.effort;
   const legacyEffort =
     savedEffort && !effortLevels.some((level) => level.label === savedEffort);
@@ -396,12 +400,14 @@ export function ProfileForm({
   }
   return (
     <>
-      <section className="profile-feedback" aria-label="Feedback">
-        <button className="button full feedback-button" onClick={onFeedback}>
-          Provide your feedback
-          <Icon name="arrow" />
-        </button>
-      </section>
+      {!publicApp && (
+        <section className="profile-feedback" aria-label="Feedback">
+          <button className="button full feedback-button" onClick={onFeedback}>
+            Provide your feedback
+            <Icon name="arrow" />
+          </button>
+        </section>
+      )}
       <div className="page-heading profile-heading">
         <span className="eyebrow">Made for you</span>
         <h2 ref={profileHeading} tabIndex={-1}>
@@ -470,20 +476,24 @@ export function ProfileForm({
               {busy ? "Saving…" : "Save"}
             </button>
           </form>
-          <EmailChangeForm active={active && detailsOpen} />
-          <PasswordChange
-            active={active && detailsOpen}
-            email={user.email}
-            onChanged={() =>
-              setSaved({
-                text: "Password changed. Other devices need to sign in again.",
-              })
-            }
-          />
-          <AnalyticsPreferences
-            active={active && detailsOpen}
-            scope={`${user.id}/${user.accountInstance ?? ""}`}
-          />
+          {!publicApp && (
+            <>
+            <EmailChangeForm active={active && detailsOpen} />
+            <PasswordChange
+              active={active && detailsOpen}
+              email={user.email}
+              onChanged={() =>
+                setSaved({
+                  text: "Password changed. Other devices need to sign in again.",
+                })
+              }
+            />
+            <AnalyticsPreferences
+              active={active && detailsOpen}
+              scope={`${user.id}/${user.accountInstance ?? ""}`}
+            />
+            </>
+          )}
           <AppPrivacyLink />
           <AccountLifecycle
             active={active && detailsOpen}
@@ -560,8 +570,8 @@ export function ProfileForm({
         {(nativeIdentityLane() !== "public-app" || publicNativeAdmission().mode === "open") && (
           <PlanningReminders key={user.accountInstance} />
         )}
-        {favorites}
-        {personalRecipes}
+        {!publicApp && favorites}
+        {!publicApp && personalRecipes}
       </section>
       <section className="panel profile-panel profile-support">
         <details className="account-details">
@@ -570,10 +580,14 @@ export function ProfileForm({
             Help &amp; support
           </summary>
           <p>Need a hand or found a bug?</p>
-          <a className="support-link" href="mailto:admin@example.invalid">
-            Contact support
-            <Icon name="arrow" />
-          </a>
+          {publicApp ? (
+            <PublicAccountLink destination="support">Contact support</PublicAccountLink>
+          ) : (
+            <a className="support-link" href="mailto:admin@example.invalid">
+              Contact support
+              <Icon name="arrow" />
+            </a>
+          )}
         </details>
         <details className="account-details">
           <summary>
@@ -754,19 +768,25 @@ export function AccountLifecycle({
   return (
     <section className="account-lifecycle" aria-label="Your account data">
       <h3>Your account data</h3>
-      <p>Download a copy of your data or permanently delete your account.</p>
+      <p>{nativeIdentityLane() === "public-app"
+        ? "Contact Support for a copy of your data or delete your account here."
+        : "Download a copy of your data or permanently delete your account."}</p>
       {notice && (
         <p className="success" role="status">
           {notice}
         </p>
       )}
       <div className="account-data-actions">
-        <button
-          className="button secondary"
-          onClick={(e) => open("export", e.currentTarget)}
-        >
-          Download my data
-        </button>
+        {nativeIdentityLane() === "public-app" ? (
+          <PublicAccountLink destination="support">Request a copy of my data</PublicAccountLink>
+        ) : (
+          <button
+            className="button secondary"
+            onClick={(e) => open("export", e.currentTarget)}
+          >
+            Download my data
+          </button>
+        )}
         <button
           className="button account-delete"
           onClick={(e) => open("delete", e.currentTarget)}
@@ -795,17 +815,21 @@ export function AccountLifecycle({
                 recipes, shopping lists, favorites, feedback and private
                 ratings. This cannot be undone.
               </p>
-              <button
-                className="button secondary"
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  revision.current++;
-                  setMode("export");
-                }}
-              >
-                Download my data first
-              </button>
+              {nativeIdentityLane() === "public-app" ? (
+                <PublicAccountLink destination="support">Request a copy of my data</PublicAccountLink>
+              ) : (
+                <button
+                  className="button secondary"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    revision.current++;
+                    setMode("export");
+                  }}
+                >
+                  Download my data first
+                </button>
+              )}
               <details className="account-data-explanation">
                 <summary>About copies and cleanup</summary>
                 <p>

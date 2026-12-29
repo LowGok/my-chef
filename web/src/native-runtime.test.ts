@@ -130,3 +130,26 @@ test("native text size follows legitimate changes without forwarding invalid pre
     { type: "text-size", percent: 100 },
   ]);
 });
+
+test("the public build receives only the exact confirmation link and keeps other proofs in the browser", async () => {
+  const events: string[] = [];
+  const site = "https://mychef.dev";
+  const send = async (link: string) => {
+    const runtime = createNativeRuntime(
+      {readRuntime: async () => ({ active:true, online:true, back:false, link })},
+      site,
+      (event) => {
+        if (event.type !== "connection") events.push(event.type === "proof" ? event.entry.kind : event.type);
+      },
+      "public-app",
+    );
+    await runtime.wake();
+    runtime.stop();
+  };
+  await send(site + "/app/verify-email#" + proof);
+  for (const suffix of ["signup", "reset-password", "change-email", "verify-email?next=1",
+    "%76erify-email", "open/../verify-email", "verify-email/"]) {
+    await send(site + "/app/" + suffix + "#" + proof);
+  }
+  expect(events).toEqual(["verify-email", ...Array(7).fill("invalid-link")]);
+});

@@ -12,6 +12,20 @@ function isNativeIdentityLane(lane: unknown): lane is NativeIdentityLane {
 export const appOpeningLink = "https://mychef.dev/app/open";
 export const appBrowserFallback = "https://mychef.dev/app/";
 export const appPrivacyPolicy = "https://mychef.dev/privacy/app/";
+export const publicAccountPages = {
+  signup: "https://mychef.dev/app/?view=signup",
+  recovery: "https://mychef.dev/app/?view=forgot-password",
+  support: "https://mychef.dev/support/",
+} as const;
+export type PublicAccountPage = keyof typeof publicAccountPages;
+let openAccountPage: ((page: PublicAccountPage) => Promise<void>) | undefined;
+
+export async function openPublicAccountPage(page: PublicAccountPage): Promise<void> {
+  if (!openAccountPage || publicNativeAdmission().mode !== "open" ||
+      !Object.hasOwn(publicAccountPages, page)) throw new Error("Account link unavailable.");
+  await openAccountPage(page);
+}
+
 const subscriptionManagementURLs = {
   ios: "https://apps.apple.com/account/subscriptions",
   android: "https://play.google.com/store/account/subscriptions",
@@ -186,6 +200,7 @@ let authorization = createIdentityAuthorization(
 export const nativeIdentityAllowed = () => authorization.allowed();
 export const nativeIdentityLane = () => identityLane;
 export const publicNativeAdmission = () => authorization.publicAdmission();
+export const nativeIdentityChecking = () => authorization.checking();
 export const nativeIdentityVerified = () => !authorization.checking() && authorization.definitive();
 export const refreshNativeIdentity = () => authorization.refresh();
 export const suspendNativeIdentity = () => authorization.suspend();
@@ -200,6 +215,9 @@ export async function installNativeIdentity(
     throw new Error("Unsupported native identity.");
   identityLane = lane;
   openBrowserFallback = lane === "preview" ? undefined : () => bridge.openExternal({ url: appBrowserFallback });
+  openAccountPage = lane === "public-app"
+    ? (page) => bridge.openExternal({ url: publicAccountPages[page] })
+    : undefined;
   openPrivacyPolicy = lane === "public-app" ? () => bridge.openExternal({ url: appPrivacyPolicy }) : undefined;
   openSubscriptionManagement = lane === "public-app" && platform
     ? () => bridge.openExternal({ url: subscriptionManagementURLs[platform] })
