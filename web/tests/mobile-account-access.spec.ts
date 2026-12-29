@@ -29,6 +29,8 @@ for (const platform of ["android", "ios"] as const) {
           if (denyCustomerRead && method === "GET" && authenticated &&
               (path === "planning-reminders" || path.startsWith("shopping/"))) {
             refusedReads++;
+            // The closed reviewer listener has no ordinary Shopping route.
+            if (path.startsWith("shopping/")) return { status: 404, body: "404 page not found" };
             return { status: 403, body: { error: { code: "forbidden" } } };
           }
           if (
@@ -114,6 +116,8 @@ for (const platform of ["android", "ios"] as const) {
             signedIn = false;
             return {status:200, body: path === "logout" ? {user:null,csrfToken:""} : {deleted:true}};
           }
+          if (path === "refresh" && !signedIn)
+            return { status: 401, body: { error: { code: "expired" } } };
           if (path === "login") signedIn = true;
           if (
             path === "login" ||
@@ -273,11 +277,11 @@ for (const platform of ["android", "ios"] as const) {
       denyCustomerRead = false;
       await expect(profile).toHaveCount(0);
       await expect(challenge).toHaveCount(0);
-      await page.reload();
-      await expect(page.locator("input[type=password]")).toHaveCount(0);
-      owner = "42";
       device.identityPolicy(true);
-      await page.reload();
+      await page.getByRole("button", { name: "Check again" }).click();
+      await expect(page.locator("input[type=password]")).toBeVisible();
+      await expect(profile).toHaveCount(0);
+      owner = "42";
       await login();
       await profile.click();
       await page

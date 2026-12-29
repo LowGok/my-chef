@@ -4,6 +4,8 @@ import { Brand } from "./components";
 import {
   nativeIdentityAllowed,
   nativeIdentityEvent,
+  nativeIdentityVerified,
+  nativeIdentitySettledEvent,
   refreshNativeIdentity,
   nativeLinkFailed,
   nativeLinkFailureEvent,
@@ -90,6 +92,10 @@ export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
     const update = () => {
       const next = nativeIdentityAllowed();
       setAllowed(next);
+      // A confirmed closure ends this session even if the same revision returns.
+      // Keep the mounted editor during a temporary background check.
+      if (!next && nativeIdentityLane() === "public-app" && nativeIdentityVerified())
+        setStarted(false);
       if (next) {
         setStarted(true);
         const publicMode = publicNativeAdmission();
@@ -98,8 +104,12 @@ export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
       }
     };
     window.addEventListener(nativeIdentityEvent, update);
+    window.addEventListener(nativeIdentitySettledEvent, update);
     update();
-    return () => window.removeEventListener(nativeIdentityEvent, update);
+    return () => {
+      window.removeEventListener(nativeIdentityEvent, update);
+      window.removeEventListener(nativeIdentitySettledEvent, update);
+    };
   }, []);
   useEffect(() => {
     const update = () => setLinkFailed(nativeLinkFailed());

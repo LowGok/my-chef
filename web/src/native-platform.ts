@@ -305,9 +305,7 @@ function publicTransport(
           currentPolicy();
           // A withdrawn customer can hit the reviewer listener before the next
           // status poll. Only a fresh identity decision can change the lane.
-          const missingSession = response.status === 404 &&
-            (path === "/api/native/v1/session" || path === "/api/native/v1/refresh");
-          if ((response.status === 403 || missingSession) && publicNativeAdmission() === current) {
+          if ((response.status === 403 || response.status === 404) && publicNativeAdmission() === current) {
             await refreshNativeIdentity();
             currentPolicy();
           }
