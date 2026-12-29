@@ -18,12 +18,19 @@ for (const platform of ["android", "ios"] as const) {
       const link = "https://mychef.dev/app/verify-email#" + "x".repeat(43);
       let owner = "41";
       let signedIn = false;
+      let denyCustomerRead = false;
+      let refusedReads = 0;
       const device = await fakeNative(context, request, {
         platform,
         identityLane: "public-app",
         identityActive: true,
         initialLink: restricted ? link : undefined,
         ordinary(method, path, authenticated) {
+          if (denyCustomerRead && method === "GET" && authenticated &&
+              (path === "planning-reminders" || path.startsWith("shopping/"))) {
+            refusedReads++;
+            return { status: 403, body: { error: { code: "forbidden" } } };
+          }
           if (
             method === "POST" &&
             path === "email/verification/resend" &&
@@ -248,10 +255,22 @@ for (const platform of ["android", "ios"] as const) {
         await expect(profile).toBeVisible();
         expect(confirmations).toBe(1);
       }
-      signedIn = false;
+      // No wake, restart or 15-second polling tick may supply the missing decision.
+      const checks = device.policyReads();
+      denyCustomerRead = true;
+      if (restricted) {
+        await profile.click();
+        await expect.poll(() => refusedReads).toBeGreaterThan(0);
+        await expect.poll(() => device.policyReads(), { timeout: 2400 }).toBeGreaterThan(checks);
+        await expect(profile).toBeVisible();
+      }
+      const previousReads = refusedReads;
       device.identityPolicy(false);
-      await device.runtime({ active: false });
-      await device.runtime({ active: true });
+      await page.getByRole("button", { name: "Shopping list", exact: true }).first().click();
+      await expect.poll(() => refusedReads).toBeGreaterThan(previousReads);
+      await expect(page.getByRole("heading", { name: "This MyChef app is paused." })).toBeVisible({ timeout: 2400 });
+      signedIn = false;
+      denyCustomerRead = false;
       await expect(profile).toHaveCount(0);
       await expect(challenge).toHaveCount(0);
       await page.reload();

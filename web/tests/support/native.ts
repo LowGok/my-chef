@@ -19,6 +19,7 @@ export async function fakeNative(
  const identityLane=options.identityLane??"preview";
  let identityActive=options.identityActive??false;
   let openFailed = false;
+  let policyReads = 0;
   let refresh: string | null = null,
     value: NativeShoppingSnapshot | null = null;
   let generation = crypto.randomUUID(),
@@ -133,6 +134,7 @@ export async function fakeNative(
     // native compiler and HTTP tests, not by this browser model.
     if (identityLane === "public-app") {
       const prefix = "/api/native/v1/ordinary/";
+      if (input.path === "/api/native/v1/identity-status") policyReads++;
       const reply = input.path === "/api/native/v1/identity-status"
         ? options.reviewerOnly
           ? { status: 200, body: { active: false, mode: "reviewer", revision: 1 } }
@@ -232,6 +234,7 @@ export async function fakeNative(
       for (const page of context.pages())
         await page.evaluate(() => (window as any).__mychefRuntimeWake?.({}));
     },
+    policyReads: () => policyReads,
     identityPolicy:(active:boolean)=>{identityActive=active;},
     network: (enabled: boolean) => {
       network = enabled;
