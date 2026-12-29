@@ -10,7 +10,8 @@ import { personalPhoto } from "./personal-photo";
 export async function fakeNative(
   context: BrowserContext,
   server: APIRequestContext,
-  options: { platform?: "ios" | "android"; identityLane?: "preview"|"app"; identityActive?: boolean } = {},
+  options: { platform?: "ios" | "android"; identityLane?: "preview"|"app"|"public-app"; identityActive?: boolean;
+    ordinary?: (method: string, path: string, authenticated: boolean) => {status: number; body: unknown} } = {},
 ) {
   const platform = options.platform ?? "android";
  const identityLane=options.identityLane??"preview";
@@ -74,8 +75,16 @@ export async function fakeNative(
       return {
         platform,
         identityLane,
-        apiOrigin: "https://fixture-node.tailtest.ts.net:8977",
+        apiOrigin: identityLane === "public-app" ? "https://mychef.dev" : "https://fixture-node.tailtest.ts.net:8977",
       };
+    if (identityLane === "public-app") {
+      if (method === "invalidatePublicAppleCheckout" || method === "stopReminderRegistration") return;
+      if (method === "reminderPermission") return { state: "denied" };
+      if (method === "pilotShoppingUpdate" && input.step === "inspect") return { value: null };
+      if (method === "writePublicRefresh" && input.expected && input.expected !== refresh)
+        throw new Error("Stale modeled session");
+      method = method.replace(/^(read|write|clear)Public(Refresh|Shopping)$/, "$1$2");
+    }
     if (method === "readRefresh") return { value: refresh };
     if (method === "writeRefresh") {
       refresh = input.value;
@@ -118,6 +127,16 @@ export async function fakeNative(
       throw new Error("Unsafe native request");
     // UI policy fixture only: actual package/ingress isolation is verified by
     // native compiler and HTTP tests, not by this browser model.
+    if (identityLane === "public-app") {
+      const prefix = "/api/native/v1/ordinary/";
+      const reply = input.path === "/api/native/v1/identity-status"
+        ? {status: 200, body: {active: identityActive, mode: identityActive ? "open" : "closed", revision: identityActive ? 2 : 0}}
+        : input.path.startsWith(prefix) && options.ordinary?.(
+            input.method, input.path.slice(prefix.length).split("?")[0], !!input.headers.authorization);
+      if (!reply) throw new Error("Unexpected public transport");
+      return {status: reply.status, headers: {"content-type": "application/json"},
+        body: Buffer.from(JSON.stringify(reply.body)).toString("base64")};
+    }
     if(input.path==="/api/native/v1/identity-status")return {status:200,headers:{"content-type":"application/json"},body:Buffer.from(JSON.stringify({active:identityActive})).toString("base64")};
     if (input.headers.authorization) access = input.headers.authorization;
     const photoSave =
@@ -160,6 +179,9 @@ export async function fakeNative(
       "configuration",
       "readRuntime",
       "removeListener",
+      "readPublicRefresh", "writePublicRefresh", "readPublicShopping", "writePublicShopping",
+      "clearPublicShopping", "invalidatePublicAppleCheckout", "pilotShoppingUpdate",
+      "reminderPermission", "stopReminderRegistration",
       "readRefresh",
       "writeRefresh",
       "readShopping",
