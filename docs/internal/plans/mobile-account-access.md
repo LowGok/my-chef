@@ -71,9 +71,9 @@ Match the public account screen to the intersection of server, iOS and Android c
 | Criterion | Proof |
 | --- | --- |
 | AC-01 | Exercise the packaged client on iOS and Android with absent, paused, reviewer and ordinary status. From the actual packaged app, request signup and open the email delivered to a disposable inbox. Exercise both cold and warm starts, the return link, manual return, website handling and a cancelled attempt. Requiring a pasted test token fails the check. Save a shopping edit and restart. Read the original account and edit. Deny cross-lane session reuse. |
-| AC-02 | Start restricted and request two messages. Open the delivered confirmation on each app from cold and warm states. Try the wrong owner, obsolete link, expiry and replay. Cancel before confirmation and interrupt immediately after commit. Require fresh login and verify the owner once. Sign out while waiting. From each app request password reset for verified, unverified and unknown mailboxes with the same public response. Only the verified customer gets reset mail. Follow the delivered reset, deny expired and reused links, reject the old password and accept the new one. Help alone never unlocks the profile. |
+| AC-02 | Start restricted and request two messages. Open the delivered confirmation on each app from cold and warm states. Try the wrong owner, obsolete link, expiry and replay. Open a fresh link on each platform and cancel. Check that the app sent no confirmation request and the account remains restricted. Reopen that same link and tap Confirm. Only that tap may consume the proof. In a separate run interrupt the app immediately after the server commits confirmation. Require fresh login and verify the owner once. Sign out while waiting. From each app request password reset for verified, unverified and unknown mailboxes with the same public response. Only the verified customer gets reset mail. Follow the delivered reset, deny expired and reused links, reject the old password and accept the new one. Help alone never unlocks the profile. |
 | AC-03 | Capture the methods and paths issued by the rendered customer screens. Replay them in the Android and iOS route evaluators and the service. Refuse unsupported actions locally. Check the Support destination and external-open failure. Exercise deletion, privacy and sign-out, then repeat browser and Preview regression tests. |
-| AC-04 | Withdraw admission with Profile visible and an unsent Shopping edit, restart, sign in as another customer and check both the screen and outgoing writes. Restore access to the original owner and verify their edit. Use #66 to restore separate protected copies with each of two signed releases. Check both writes, deletion history, old access and refresh denial, correct Profile after sign-in and an unchanged source pair. Require the exact signed store candidates to repeat the journey on approved automated installations. |
+| AC-04 | Withdraw admission with Profile visible and an unsent Shopping edit. Verify that Profile closes immediately while the app is running. Restart with admission still closed and check that private content stays hidden. Restore admission, sign in as a different customer and check both the screen and outgoing writes. Restore access to the original owner and verify their edit. Use #66 to restore separate protected copies with each of two signed releases. Check both writes, deletion history, old access and refresh denial, correct Profile after sign-in and an unchanged source pair. Require the exact signed store candidates to repeat the journey on approved automated installations. |
 
 ## Tasks
 
@@ -90,8 +90,8 @@ None.
 
 | Date | Review | Kind | Commit | Model | Isolation | Outcome |
 | --- | --- | --- | --- | --- | --- | --- |
-
 | 2026-12-28 | R-1 | spec | `cb2a7c99850172df5d09c1963706ad2bbca74bcd` | unknown | procedural | Applied F-01 to F-04 in the revised draft. The reviewer model was unattested. |
+| 2026-12-29 | R-2 | spec | `6a66a998be895f4580199452fda6ca1b93c2fae2` | unknown | procedural | Applied F-01 and F-02 to the cancellation and Profile tests. Reviewer model identity unattested. |
 
 ### R-1
 
@@ -122,6 +122,22 @@ SEVERITY: nit
 WHERE: Frontmatter covers, Tasks T4
 EVIDENCE: docs/internal/plans/mobile-account-access.md:14 lists the feature document itself under covers. The pinned conventions/feature-documents.md says “the document itself is never covered.”
 PROPOSAL: Remove the plan from covers. T4 can still record evidence in the plan.
+
+### R-2
+
+FINDING: F-01
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design, Acceptance Criteria AC-02, Test Plan AC-02, Tasks T2 and T3
+EVIDENCE: The revision requires explicit confirmation and says “Opening or inspecting an email never confirms it by itself.” The AC-02 row says “Cancel before confirmation and interrupt immediately after commit” but never checks the account or proof after cancellation. A client that posts the proof on link arrival, shows a confirmation prompt afterwards and discards the reply on cancellation could pass the fresh-login check. internal/auth/email_verification.go:175-194 marks the address verified, consumes the proof and deletes the old sessions in that transaction.
+PROPOSAL: On each packaged client, open a fresh link, cancel and verify that no confirmation request was sent and the account remains restricted. Reopen the same link and prove that only an explicit confirmation consumes it.
+
+FINDING: F-02
+KIND: factual
+SEVERITY: should-fix
+WHERE: Design, Acceptance Criteria AC-04, Test Plan AC-04, Tasks T1 and T4
+EVIDENCE: The revised AC-04 says “Withdrawing admission immediately closes Profile, including after a restart.” Its test proceeds from withdrawal directly to restart and another customer's sign-in. A client that leaves the first customer's Profile visible until the process exits, then clears it on startup, can pass every stated observation.
+PROPOSAL: Check that Profile disappears while the app is still running when admission is withdrawn. Restart while admission remains closed and verify that private content stays hidden before restoring admission for the account-switch test.
 
 ## Sources
 
