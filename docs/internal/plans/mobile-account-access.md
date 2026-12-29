@@ -1,6 +1,7 @@
 ---
-status: planned
-status_description: "The owner accepted account access on both mobile apps. Implementation and signed release checks are pending."
+status: in-progress
+status_description: "Reproducing denied customer requests and account recovery on the public mobile clients."
+branch: feat/mobile-account-access
 issue: https://github.com/LowGok/my-chef/issues/69
 goal: "Customers can confirm their address, return to their own account and get help on both public mobile apps."
 covers:
