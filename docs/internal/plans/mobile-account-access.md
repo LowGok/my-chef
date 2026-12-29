@@ -1,6 +1,6 @@
 ---
-status: draft
-status_description: "Draft for customer access on the public store builds. Device and recovery checks are pending."
+status: planned
+status_description: "The owner accepted account access on both mobile apps. Implementation and signed release checks are pending."
 issue: https://github.com/LowGok/my-chef/issues/69
 goal: "Customers can confirm their address, return to their own account and get help on both public mobile apps."
 covers:
@@ -93,6 +93,7 @@ None.
 | 2026-12-28 | R-1 | spec | `cb2a7c99850172df5d09c1963706ad2bbca74bcd` | unknown | procedural | Applied F-01 to F-04 in the revised draft. The reviewer model was unattested. |
 | 2026-12-29 | R-2 | spec | `6a66a998be895f4580199452fda6ca1b93c2fae2` | unknown | procedural | Applied F-01 and F-02 to the cancellation and Profile tests. Reviewer model identity unattested. |
 | 2026-12-29 | R-3 | spec | `1be6ee2345fe8c37e16346f19b325932951afeec` | unknown | procedural | No findings. Reviewer model identity unattested. |
+| 2026-12-29 | R-3 | spec | `1be6ee2345fe8c37e16346f19b325932951afeec` | n/a | n/a | accepted by owner |
 
 ### R-1
 
