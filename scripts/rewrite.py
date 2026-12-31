@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,25 +23,46 @@ BINARIES = {
 }
 
 
+def download_tool(name: str, archive: Path) -> None:
+    spec = LOCK[name]
+    subprocess.run(["curl", "-4", "--fail", "--location", "--retry", "2", "--max-time", "180", spec["url"], "-o", str(archive)], check=True)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != spec["sha256"]:
+        raise SystemExit(f"{name}: download checksum mismatch")
+
+
+def install_bun(binary: Path) -> None:
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=binary.parent) as directory:
+        staging = Path(directory)
+        archive = staging / "bun.zip"
+        download_tool("bun", archive)
+        replacement = staging / binary.name
+        with zipfile.ZipFile(archive) as source:
+            for member in source.infolist():
+                target = (CACHE / member.filename).resolve()
+                if not target.is_relative_to(CACHE.resolve()):
+                    raise SystemExit("unsafe tool archive")
+            with source.open(binary.relative_to(CACHE).as_posix()) as member, replacement.open("wb") as target:
+                shutil.copyfileobj(member, target)
+        replacement.chmod(0o755)
+        replacement.replace(binary)
+
+
 def bootstrap() -> None:
     CACHE.mkdir(parents=True, exist_ok=True)
     for name, binary in BINARIES.items():
-        if binary.exists():
-            continue
         spec = LOCK[name]
-        archive = CACHE / (name + (".zip" if name == "bun" else ".tar.gz"))
-        subprocess.run(["curl", "-4", "--fail", "--location", "--retry", "2", "--max-time", "180", spec["url"], "-o", str(archive)], check=True)
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != spec["sha256"]:
-            raise SystemExit(f"{name}: download checksum mismatch")
+        if binary.exists():
+            if name != "bun":
+                continue
+            cached = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
+            if cached.returncode == 0 and cached.stdout.strip() == spec["version"]:
+                continue
         if name == "bun":
-            with zipfile.ZipFile(archive) as source:
-                for member in source.infolist():
-                    target = (CACHE / member.filename).resolve()
-                    if not target.is_relative_to(CACHE.resolve()):
-                        raise SystemExit("unsafe tool archive")
-                source.extractall(CACHE)
-            binary.chmod(0o755)
+            install_bun(binary)
         else:
+            archive = CACHE / (name + ".tar.gz")
+            download_tool(name, archive)
             with tarfile.open(archive) as source:
                 source.extractall(CACHE, filter="data")
 

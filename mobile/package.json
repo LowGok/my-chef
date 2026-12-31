@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.5",
   "scripts": {
     "cap": "CI=1 bun --bun ./node_modules/@capacitor/cli/bin/capacitor",
     "verify:bundle": "bun ../scripts/mobile-build.ts verify .generated"
