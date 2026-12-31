@@ -99,6 +99,9 @@ Match the public account screen to the intersection of server, iOS and Android c
 - [x] T8 `internal/http/`, `web/src/native-app-identity.ts`, `web/src/NativeIdentityBoundary.tsx`, `web/tests/` - Close an idle foreground Profile on withdrawal and hide it if the admission response stalls (AC-04)
   - Before the change the HTTP probe returned before withdrawal and the Android model saw no pending foreground request. The operator now wakes requests after the policy commit. The app closes an idle Profile when the decision arrives. If the connection stalls, the five-second deadline hides the view pending a fresh decision.
   - The ordinary and reviewer ingress tests passed. The isolated web build, 117 unit tests and all ten mobile account journeys passed. Android and iOS models covered idle withdrawal, a stalled response and a refused customer read. T4 still requires signed installations and service recovery.
+- [x] T9 `web/tests/`, `web/src/NativeIdentityBoundary.tsx` - Require a fresh customer session after a stalled watch even if the same policy revision returns (AC-04)
+  - On 2847b2e, Android timed out waiting for sign-in after the watch stalled and the revision returned. The boundary now discards the old view once the check ends without permission. A check still in flight preserves the editor.
+  - The web build, 117 unit tests and 15 Playwright cases passed. Both OS models required a new sign-in after the stall and session expiry. The offline restart and storage failure cases passed. These models leave signed installation and service recovery to T4.
 - [ ] T4 `scripts/`, `docs/internal/plans/mobile-account-access.md` - Exercise both signed mobile builds through signup, reset and active withdrawal. Run the signed recovery checks with #66. Record build and platform coverage and leave any unmet condition open (AC-04)
 
 ## Open Questions

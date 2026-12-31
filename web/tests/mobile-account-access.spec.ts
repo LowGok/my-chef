@@ -278,10 +278,19 @@ for (const platform of ["android", "ios"] as const) {
         await profile.click();
         await expect(page.locator("summary").filter({ hasText: "Account details" }).first()).toBeVisible();
         await expect.poll(device.watching, { timeout: 2000 }).toBe(true);
-        if (withdrawal === "stall") device.stallPolicy();
+        if (withdrawal === "stall") device.stallPolicy(true);
         device.identityPolicy(false);
         if (withdrawal === "stall") {
           await expect(profile).not.toBeVisible({ timeout: 5600 });
+          // The operator reopened the same revision, but this login expired
+          // while the decision was unavailable. Never reveal the old view.
+          signedIn = false;
+          denyCustomerRead = false;
+          device.stallPolicy(false);
+          device.identityPolicy(true);
+          await page.getByRole("button", { name: "Check again" }).click();
+          await expect(page.locator("input[type=password]")).toBeVisible({ timeout: 2800 });
+          await expect(profile).toHaveCount(0);
           return;
         }
       }

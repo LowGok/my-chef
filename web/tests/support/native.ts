@@ -251,7 +251,7 @@ export async function fakeNative(
     },
     policyReads: () => policyReads,
     watching: () => watches.size > 0,
-    stallPolicy: () => { stallPolicy = true; },
+    stallPolicy: (stall: boolean) => { stallPolicy = stall; },
     identityPolicy(active: boolean, notify = true) {
       identityActive = active;
       if (notify) for (const finish of watches) finish();

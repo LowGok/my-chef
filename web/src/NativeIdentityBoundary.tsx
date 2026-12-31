@@ -5,7 +5,7 @@ import {
   nativeIdentityAllowed,
   observeNativeAdmission,
   nativeIdentityEvent,
-  nativeIdentityVerified,
+  nativeIdentityChecking,
   nativeIdentitySettledEvent,
   refreshNativeIdentity,
   nativeLinkFailed,
@@ -97,9 +97,9 @@ export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
     const update = () => {
       const next = nativeIdentityAllowed();
       setAllowed(next);
-      // A confirmed closure ends this session even if the same revision returns.
-      // Keep the mounted editor during a temporary background check.
-      if (!next && nativeIdentityLane() === "public-app" && nativeIdentityVerified())
+      // Preserve the editor only while a background check is still in flight.
+      // After a timeout, even the same revision needs a new customer session.
+      if (!next && nativeIdentityLane() === "public-app" && !nativeIdentityChecking())
         setStarted(false);
       if (next) {
         setStarted(true);
