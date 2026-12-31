@@ -214,6 +214,7 @@ internal/email/mailqueue/**
 !web/src/PasswordRecovery.tsx
 !web/src/PersonalRecipes.tsx
 !web/src/Planner.tsx
+!web/src/PublicAccountLinks.tsx
 !web/src/RecipeImport.tsx
 !web/src/Recipes.tsx
 !web/src/Shopping.tsx
