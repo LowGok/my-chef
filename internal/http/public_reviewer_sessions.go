@@ -41,12 +41,33 @@ type publicReviewerSession struct {
 // Reviewer cookies and bearers live outside the normal browser and native
 // session stores. No normal API handler accepts them as account authority.
 type publicReviewerSessions struct {
-	challenges publicReviewerChallenges
-	mu         sync.RWMutex
-	policy     publicReviewerPolicy
-	account    publicReviewerAccount
-	latest     int64
-	entries    map[[sha256.Size]byte]publicReviewerSession
+	challenges      publicReviewerChallenges
+	mu              sync.RWMutex
+	ordinaryChanged chan struct{}
+	policy          publicReviewerPolicy
+	account         publicReviewerAccount
+	latest          int64
+	entries         map[[sha256.Size]byte]publicReviewerSession
+}
+
+// Subscribe before reading the policy so a change between lookup and wait
+// cannot be missed. Never hold the session lock or a store fence while waiting.
+func (s *publicReviewerSessions) ordinaryWatch() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ordinaryChanged == nil {
+		s.ordinaryChanged = make(chan struct{})
+	}
+	return s.ordinaryChanged
+}
+
+func (s *publicReviewerSessions) notifyOrdinaryChange() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ordinaryChanged != nil {
+		close(s.ordinaryChanged)
+		s.ordinaryChanged = nil
+	}
 }
 
 func (s *publicReviewerSessions) open(policy publicReviewerPolicy, account publicReviewerAccount) bool {

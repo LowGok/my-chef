@@ -20,6 +20,8 @@ export async function fakeNative(
  let identityActive=options.identityActive??false;
   let openFailed = false;
   let policyReads = 0;
+  const watches = new Set<() => void>();
+  let stallPolicy = false;
   let refresh: string | null = null,
     value: NativeShoppingSnapshot | null = null;
   let generation = crypto.randomUUID(),
@@ -134,7 +136,20 @@ export async function fakeNative(
     // native compiler and HTTP tests, not by this browser model.
     if (identityLane === "public-app") {
       const prefix = "/api/native/v1/ordinary/";
-      if (input.path === "/api/native/v1/identity-status") policyReads++;
+      if (input.path === "/api/native/v1/identity-status") {
+        if (input.headers.accept === "application/json; watch=2" && identityActive) {
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              clearTimeout(timer);
+              watches.delete(finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 3000);
+            watches.add(finish);
+          });
+        } else policyReads++;
+        if (stallPolicy) await new Promise((resolve) => setTimeout(resolve, 8000));
+      }
       const reply = input.path === "/api/native/v1/identity-status"
         ? options.reviewerOnly
           ? { status: 200, body: { active: false, mode: "reviewer", revision: 1 } }
@@ -235,7 +250,12 @@ export async function fakeNative(
         await page.evaluate(() => (window as any).__mychefRuntimeWake?.({}));
     },
     policyReads: () => policyReads,
-    identityPolicy:(active:boolean)=>{identityActive=active;},
+    watching: () => watches.size > 0,
+    stallPolicy: () => { stallPolicy = true; },
+    identityPolicy(active: boolean, notify = true) {
+      identityActive = active;
+      if (notify) for (const finish of watches) finish();
+    },
     network: (enabled: boolean) => {
       network = enabled;
     },

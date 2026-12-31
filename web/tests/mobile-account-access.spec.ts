@@ -3,8 +3,9 @@ import { fakeNative } from "./support/native";
 
 // Model the OS bridge only. Keep the two packaged route evaluators as a separate check.
 for (const platform of ["android", "ios"] as const) {
-  for (const restricted of [false, true]) {
-    test(`${platform} public account / restricted=${restricted}`, async ({
+  for (const withdrawal of ["refusal", "idle", "stall"] as const) {
+    const restricted = withdrawal === "refusal";
+    test(`${platform} public account / withdrawal=${withdrawal}`, async ({
       context,
       page,
       request,
@@ -269,9 +270,21 @@ for (const platform of ["android", "ios"] as const) {
         await expect(profile).toBeVisible();
       }
       const previousReads = refusedReads;
-      device.identityPolicy(false);
-      await page.getByRole("button", { name: "Shopping list", exact: true }).first().click();
-      await expect.poll(() => refusedReads).toBeGreaterThan(previousReads);
+      if (restricted) {
+        device.identityPolicy(false, false);
+        await page.getByRole("button", { name: "Shopping list", exact: true }).first().click();
+        await expect.poll(() => refusedReads).toBeGreaterThan(previousReads);
+      } else {
+        await profile.click();
+        await expect(page.locator("summary").filter({ hasText: "Account details" }).first()).toBeVisible();
+        await expect.poll(device.watching, { timeout: 2000 }).toBe(true);
+        if (withdrawal === "stall") device.stallPolicy();
+        device.identityPolicy(false);
+        if (withdrawal === "stall") {
+          await expect(profile).not.toBeVisible({ timeout: 5600 });
+          return;
+        }
+      }
       await expect(page.getByRole("heading", { name: "This MyChef app is paused." })).toBeVisible({ timeout: 2400 });
       signedIn = false;
       denyCustomerRead = false;

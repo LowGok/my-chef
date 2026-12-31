@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Brand } from "./components";
 import {
   nativeIdentityAllowed,
+  observeNativeAdmission,
   nativeIdentityEvent,
   nativeIdentityVerified,
   nativeIdentitySettledEvent,
@@ -81,6 +82,10 @@ export function NativeSubscriptionStatus() {
 export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
   const [allowed, setAllowed] = useState(nativeIdentityAllowed);
   const [started, setStarted] = useState(allowed);
+  const admission = publicNativeAdmission();
+  useEffect(() => {
+    if (allowed && admission.mode === "open") return observeNativeAdmission();
+  }, [allowed, admission]);
   const [publicIdentityKey, setPublicIdentityKey] = useState(() => {
     const publicMode = publicNativeAdmission();
     return publicMode.mode + ":" + (publicMode.revision ?? "");

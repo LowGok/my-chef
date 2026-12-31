@@ -128,6 +128,14 @@ export function createIdentityAuthorization(
     publicAdmission: () => admission,
     checking: () => checking,
     definitive: () => definitive,
+    withdraw(known: boolean) {
+      if (admission.mode !== "open") return;
+      generation++;
+      checking = false;
+      definitive = known;
+      update(false);
+      settled();
+    },
     suspend() {
       if (lane !== "preview") {
         generation++;
@@ -197,6 +205,7 @@ let authorization = createIdentityAuthorization(
   async () => null,
   () => {},
 );
+export let observeNativeAdmission: () => (() => void) | undefined = () => undefined;
 export const nativeIdentityAllowed = () => authorization.allowed();
 export const nativeIdentityLane = () => identityLane;
 export const publicNativeAdmission = () => authorization.publicAdmission();
@@ -247,36 +256,72 @@ export async function installNativeIdentity(
       throw new Error("Subscription restore is unavailable.");
     return result.restored;
   } : undefined;
+  const readPolicy = async (revision?: number, signal?: AbortSignal) => {
+    const requestId = secureUUID();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const cancel = () => void bridge.cancelRequest({ requestId }).catch(() => undefined);
+    signal?.addEventListener("abort", cancel, { once: true });
+    const expired = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => {
+        cancel();
+        reject(new Error("Candidate policy unavailable."));
+      }, 5000);
+    });
+    try {
+      const result = await Promise.race([
+        bridge.request({
+          requestId,
+          path: "/api/native/v1/identity-status",
+          method: "GET",
+          headers: { accept: revision ? `application/json; watch=${revision}` : "application/json" },
+        }),
+        expired,
+      ]);
+      if (result.status !== 200 || result.body.length > 4096)
+        throw new Error("Candidate policy unavailable.");
+      return JSON.parse(
+        new TextDecoder().decode(decodeNativeBytes(result.body, 2048)),
+      );
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      clearTimeout(timeout);
+    }
+  };
+
+  // The mounted boundary owns exactly one watch for its current admission.
+  // A watch can withdraw access but can never grant it to a new login.
+  observeNativeAdmission = () => {
+    const current = authorization.publicAdmission();
+    if (current.mode !== "open") return;
+    const controller = new AbortController();
+    const live = () => !controller.signal.aborted && authorization.publicAdmission() === current;
+    const observe = async () => {
+      while (live()) {
+        const start = Date.now();
+        let value;
+        try {
+          value = await readPolicy(current.revision, controller.signal);
+        } catch {
+          if (live()) authorization.withdraw(false);
+          return;
+        }
+        if (!live()) return;
+        if (value?.active !== true || value.mode !== "open" || value.revision !== current.revision) {
+          authorization.withdraw(value?.active === false && value.mode === "closed" ||
+            value?.active === true && value.mode === "open" && Number.isSafeInteger(value.revision));
+          return;
+        }
+        // An older origin may answer immediately. Avoid a tight request loop.
+        const delay = 1000 - (Date.now() - start);
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    };
+    void observe();
+    return () => controller.abort();
+  };
   authorization = createIdentityAuthorization(
     lane,
-    async () => {
-      const requestId = secureUUID();
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-      const expired = new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => {
-          void bridge.cancelRequest({ requestId }).catch(() => undefined);
-          reject(new Error("Candidate policy unavailable."));
-        }, 5000);
-      });
-      try {
-        const result = await Promise.race([
-          bridge.request({
-            requestId,
-            path: "/api/native/v1/identity-status",
-            method: "GET",
-            headers: { accept: "application/json" },
-          }),
-          expired,
-        ]);
-        if (result.status !== 200 || result.body.length > 4096)
-          throw new Error("Candidate policy unavailable.");
-        return JSON.parse(
-          new TextDecoder().decode(decodeNativeBytes(result.body, 2048)),
-        );
-      } finally {
-        clearTimeout(timeout);
-      }
-    },
+    readPolicy,
     () => window.dispatchEvent(new Event(nativeIdentityEvent)),
     reviewerClient,
     () => window.dispatchEvent(new Event(nativeIdentitySettledEvent)),

@@ -130,5 +130,6 @@ func (c *PublicReviewerControl) ChangeOrdinary(ctx context.Context, permit Publi
 	if err != nil {
 		return PublicOrdinaryStatus{}, ErrPublicOrdinaryPermit
 	}
+	c.sessions.notifyOrdinaryChange()
 	return PublicOrdinaryStatus{Instance: c.instance, Revision: policy.Revision, Active: policy.Active}, nil
 }

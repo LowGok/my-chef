@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,7 +86,7 @@ func (a *publicReviewerAccess) clientAddress(r *http.Request) netip.Addr {
 func (a *API) publicReviewerEntry(sessions *publicReviewerSessions, access *publicReviewerAccess) http.Handler {
 	login := a.publicReviewerLogin(sessions, access.clientAddress)
 	ordinary := a.publicOrdinaryRoutes(sessions, access)
-	var coreLimits requestLimits
+	var coreLimits, watchLimits requestLimits
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.URL.IsAbs() || r.URL.Opaque != "" || r.URL.ForceQuery {
@@ -125,6 +126,15 @@ func (a *API) publicReviewerEntry(sessions *publicReviewerSessions, access *publ
 			http.NotFound(w, r)
 			return
 		}
+		// Subscribe before reading the revision to avoid missing a withdrawal.
+		var changed <-chan struct{}
+		if strings.HasPrefix(r.Header.Get("Accept"), "application/json; watch=") {
+			if !watchLimits.allowed(access.clientAddress(r).String(), 60) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			changed = sessions.ordinaryWatch()
+		}
 		policy, _ := sessions.snapshot()
 		mode := "closed"
 		active := false
@@ -136,6 +146,19 @@ func (a *API) publicReviewerEntry(sessions *publicReviewerSessions, access *publ
 			if err != nil {
 				http.Error(w, "App temporarily unavailable", http.StatusServiceUnavailable)
 				return
+			}
+			if changed != nil && ordinary.Active && r.Header.Get("Accept") == "application/json; watch="+strconv.FormatInt(ordinary.Revision, 10) {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-changed:
+				case <-time.After(3 * time.Second):
+				}
+				ordinary, err = a.Store.PublicNativeIdentityPolicy(r.Context())
+				if err != nil {
+					http.Error(w, "App temporarily unavailable", http.StatusServiceUnavailable)
+					return
+				}
 			}
 			if ordinary.Active {
 				active, mode, revision = true, "open", ordinary.Revision
