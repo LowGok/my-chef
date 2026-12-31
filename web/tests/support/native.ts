@@ -10,11 +10,18 @@ import { personalPhoto } from "./personal-photo";
 export async function fakeNative(
   context: BrowserContext,
   server: APIRequestContext,
-  options: { platform?: "ios" | "android"; identityLane?: "preview"|"app"; identityActive?: boolean } = {},
+  options: { platform?: "ios" | "android"; identityLane?: "preview"|"app"|"public-app"; identityActive?: boolean;
+    reviewerOnly?: boolean;
+    initialLink?: string;
+    ordinary?: (method: string, path: string, authenticated: boolean) => {status: number; body: unknown} } = {},
 ) {
   const platform = options.platform ?? "android";
  const identityLane=options.identityLane??"preview";
  let identityActive=options.identityActive??false;
+  let openFailed = false;
+  let policyReads = 0;
+  const watches = new Set<() => void>();
+  let stallPolicy = false;
   let refresh: string | null = null,
     value: NativeShoppingSnapshot | null = null;
   let generation = crypto.randomUUID(),
@@ -33,7 +40,7 @@ export async function fakeNative(
   let exportResponse: Buffer | null = null;
   const exports: { filename: string; bytes: Buffer }[] = [],
     links: string[] = [];
-  let runtime: RuntimeSnapshot = { active: true, online: true, back: false };
+  let runtime: RuntimeSnapshot = { active: true, online: true, back: false, link: options.initialLink };
   const bundle = resolve(import.meta.dirname, "../../dist/app");
   await context.route("**/app/**", async (route) => {
     const path =
@@ -74,8 +81,16 @@ export async function fakeNative(
       return {
         platform,
         identityLane,
-        apiOrigin: "https://fixture-node.tailtest.ts.net:8977",
+        apiOrigin: identityLane === "public-app" ? "https://mychef.dev" : "https://fixture-node.tailtest.ts.net:8977",
       };
+    if (identityLane === "public-app") {
+      if (method === "invalidatePublicAppleCheckout" || method === "stopReminderRegistration") return;
+      if (method === "reminderPermission") return { state: "denied" };
+      if (method === "pilotShoppingUpdate" && input.step === "inspect") return { value: null };
+      if (method === "writePublicRefresh" && input.expected && input.expected !== refresh)
+        throw new Error("Stale modeled session");
+      method = method.replace(/^(read|write|clear)Public(Refresh|Shopping)$/, "$1$2");
+    }
     if (method === "readRefresh") return { value: refresh };
     if (method === "writeRefresh") {
       refresh = input.value;
@@ -107,6 +122,7 @@ export async function fakeNative(
       return { saved: saveAllowed };
     }
     if (method === "openExternal") {
+      if (openFailed) throw new Error("No default browser");
       links.push(input.url);
       return;
     }
@@ -118,6 +134,32 @@ export async function fakeNative(
       throw new Error("Unsafe native request");
     // UI policy fixture only: actual package/ingress isolation is verified by
     // native compiler and HTTP tests, not by this browser model.
+    if (identityLane === "public-app") {
+      const prefix = "/api/native/v1/ordinary/";
+      if (input.path === "/api/native/v1/identity-status") {
+        if (input.headers.accept === "application/json; watch=2" && identityActive) {
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              clearTimeout(timer);
+              watches.delete(finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 3000);
+            watches.add(finish);
+          });
+        } else policyReads++;
+        if (stallPolicy) await new Promise((resolve) => setTimeout(resolve, 8000));
+      }
+      const reply = input.path === "/api/native/v1/identity-status"
+        ? options.reviewerOnly
+          ? { status: 200, body: { active: false, mode: "reviewer", revision: 1 } }
+          : {status: 200, body: {active: identityActive, mode: identityActive ? "open" : "closed", revision: identityActive ? 2 : 0}}
+        : input.path.startsWith(prefix) && options.ordinary?.(
+            input.method, input.path.slice(prefix.length).split("?")[0], !!input.headers.authorization);
+      if (!reply) throw new Error("Unexpected public transport");
+      return {status: reply.status, headers: {"content-type": "application/json"},
+        body: Buffer.from(JSON.stringify(reply.body)).toString("base64")};
+    }
     if(input.path==="/api/native/v1/identity-status")return {status:200,headers:{"content-type":"application/json"},body:Buffer.from(JSON.stringify({active:identityActive})).toString("base64")};
     if (input.headers.authorization) access = input.headers.authorization;
     const photoSave =
@@ -160,6 +202,9 @@ export async function fakeNative(
       "configuration",
       "readRuntime",
       "removeListener",
+      "readPublicRefresh", "writePublicRefresh", "readPublicShopping", "writePublicShopping",
+      "clearPublicShopping", "invalidatePublicAppleCheckout", "pilotShoppingUpdate",
+      "reminderPermission", "stopReminderRegistration",
       "readRefresh",
       "writeRefresh",
       "readShopping",
@@ -204,7 +249,13 @@ export async function fakeNative(
       for (const page of context.pages())
         await page.evaluate(() => (window as any).__mychefRuntimeWake?.({}));
     },
-    identityPolicy:(active:boolean)=>{identityActive=active;},
+    policyReads: () => policyReads,
+    watching: () => watches.size > 0,
+    stallPolicy: (stall: boolean) => { stallPolicy = stall; },
+    identityPolicy(active: boolean, notify = true) {
+      identityActive = active;
+      if (notify) for (const finish of watches) finish();
+    },
     network: (enabled: boolean) => {
       network = enabled;
     },
@@ -229,6 +280,7 @@ export async function fakeNative(
     },
     exports: () => exports,
     exportResponse: () => exportResponse,
+    failExternal: (next: boolean) => { openFailed = next; },
     links: () => links,
   };
 }

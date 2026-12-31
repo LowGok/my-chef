@@ -31,6 +31,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="mychef.dev" android:path="/app/open" />
+                <data android:scheme="https" android:host="mychef.dev" android:path="/app/verify-email" />
             </intent-filter>
 
         </activity>

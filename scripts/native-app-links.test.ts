@@ -48,7 +48,7 @@ test("association artifacts bind only the new identity, exact path and complete 
       details: [
         {
           appIDs: ["ABCDE12345.dev.mychef.app"],
-          components: [{ "/": "/app/open" }],
+          components: [{ "/": "/app/open" }, { "/": "/app/verify-email" }],
         },
       ],
     },
@@ -61,7 +61,7 @@ test("association artifacts bind only the new identity, exact path and complete 
   expect(
     android[0].relation_extensions["delegate_permission/common.handle_all_urls"]
       .dynamic_app_link_components,
-  ).toEqual([{ "/": "/app/open" }, { "/": "*", exclude: true }]);
+  ).toEqual([{ "/": "/app/open" }, { "/": "/app/verify-email" }, { "/": "*", exclude: true }]);
   for (const bad of [
     { ...input, appId: "com.gkldevelopment.mychef.preview" },
     { ...input, appleApplicationIdentifier: "ABCDE12345.foreign.app" },

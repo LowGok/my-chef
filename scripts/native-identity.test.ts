@@ -261,6 +261,7 @@ test("the public iOS bridge keeps APNs bytes in native memory", async () => {
   expect(routed).toContain('guard call.options["body"] == nil');
   expect(routed).toContain('startAppleReminderWork(call, id: requestId');
   const publicOrdinary = runtime.slice(runtime.indexOf("static func publicOrdinaryPath"), runtime.indexOf("static func apiPath"));
+  expect(publicOrdinary).toContain('case "email/verification/resend", "email/verification/confirm": allowed = method == "POST"');
   expect(publicOrdinary).toContain('case "planning-reminders/installation": allowed = method == "DELETE"');
 });
 
@@ -299,6 +300,13 @@ public class PublicBridgeContract {
     rejects(() -> NativeAppIdentity.publicSubscriberStatusPath(lane, "POST", NativeAppIdentity.SUBSCRIBER_PREFIX + "checkout"));
     NativeAppIdentity.requirePublicProbe("app", "POST", "/api/native/v1/profile", Map.of("authorization", "fixture"), "eA==");
     String ordinary = "/api/native/v1/ordinary/";
+    for (String op : new String[]{"email/verification/resend","email/verification/confirm"}) {
+      if (!NativeAppIdentity.publicOrdinaryPath(lane,"POST",ordinary + op).equals("/api/native/app/v1/" + op))
+        throw new AssertionError("Missing authenticated verification");
+      rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane,"GET",ordinary+op));
+      rejects(() -> NativeAppIdentity.publicOrdinaryPath(lane,"POST",ordinary+op+"?x=1"));
+      rejects(() -> NativeAppIdentity.publicOrdinaryPath("preview","POST",ordinary+op));
+    }
     if (!NativeAppIdentity.publicOrdinaryPath(lane, "POST", ordinary + "account/deletion").equals("/api/native/app/v1/account/deletion")) throw new AssertionError("Wrong deletion route");
     if (!NativeAppIdentity.publicOrdinaryPath(lane, "GET", ordinary + "menus?from=2026-12-07").equals("/api/native/app/v1/menus?from=2026-12-07")) throw new AssertionError("Wrong Meals route");
     for (String detail : new String[]{"menus/1", "recipes/9223372036854775807"}) {
@@ -412,7 +420,7 @@ links=[f for f in app.findall('./application/activity/intent-filter') if f.find(
 assert len(links)==1
 link=links[0]
 assert link.attrib=={a+'autoVerify':'true'}
-assert [d.attrib for d in link.findall('data')]==[{a+'scheme':'https',a+'host':'mychef.dev',a+'path':'/app/open'}]
+assert [d.attrib for d in link.findall('data')]==[{a+'scheme':'https',a+'host':'mychef.dev',a+'path':path} for path in ['/app/open','/app/verify-email']]
 assert [n.get(a+'name') for n in link.findall('action')]==['android.intent.action.VIEW']
 assert sorted(n.get(a+'name') for n in link.findall('category'))==['android.intent.category.BROWSABLE','android.intent.category.DEFAULT']
 app.find('./application/activity').remove(link)

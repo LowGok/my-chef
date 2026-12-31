@@ -39,6 +39,8 @@ func publicOrdinaryRoute(r *http.Request) bool {
 		switch suffix {
 		case "session":
 			return r.Method == http.MethodGet || r.Method == http.MethodPost
+		case "email/verification/resend", "email/verification/confirm":
+			return r.Method == http.MethodPost && !r.URL.ForceQuery && r.URL.RawQuery == ""
 		case "login", "refresh", "logout", "account/deletion":
 			return r.Method == http.MethodPost
 		case "profile", "planning-reminders":
@@ -137,6 +139,10 @@ func (a *API) publicOrdinaryRoutes(reviewers *publicReviewerSessions, access *pu
 	native.HandleFunc("POST /api/v1/login", a.guard(false, a.login))
 	native.HandleFunc("POST /api/v1/refresh", a.nativeRefresh)
 	native.HandleFunc("POST /api/v1/logout", a.guard(true, a.logout))
+	if a.Config.Verification != nil {
+		native.HandleFunc("POST /api/v1/email/verification/resend", a.restrictedMobileAccount(a.resendEmailVerification))
+		native.HandleFunc("POST /api/v1/email/verification/confirm", a.restrictedMobileAccount(a.confirmEmailVerification))
+	}
 	for _, operation := range []string{publicAppleContextSuffix, publicAppleChallengeSuffix, publicAppleEnrollSuffix, publicApplePrepareSuffix, publicAppleLaunchSuffix, publicAppleRefusalChallengeSuffix, publicAppleRefusalSuffix} {
 		native.HandleFunc("POST "+nativeDispatchPrefix+operation, a.publicAppleOperation(operation))
 	}
@@ -234,4 +240,20 @@ func (a *API) publicOrdinaryRoutes(reviewers *publicReviewerSessions, access *pu
 		}
 		return true
 	}
+}
+
+func (a *API) restrictedMobileAccount(next http.HandlerFunc) http.HandlerFunc {
+	return a.guard(true, func(w http.ResponseWriter, r *http.Request) {
+		current := info(r)
+		user, err := a.liveSessionUser(r.Context(), *current.Session.UserID, current.Token)
+		if err != nil {
+			a.err(w, r, err)
+			return
+		}
+		if user.EmailVerifiedAt != nil {
+			a.fail(w, r, http.StatusForbidden, "verification_not_required", "This account already has a verified address.")
+			return
+		}
+		next(w, r)
+	})
 }

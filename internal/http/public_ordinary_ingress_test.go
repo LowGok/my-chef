@@ -17,8 +17,9 @@ func TestPublicOrdinaryIngressKeepsEnrollmentAndRecoveryBehindOpenPolicy(t *test
 	a, _ := testAPI(t)
 	edge, assertion := publicReviewerEdgeFixture(t)
 	jwt := assertion(nil)
-	var reviewers publicReviewerSessions
-	entry := a.publicReviewerEntry(&reviewers, edge)
+	control := newPublicReviewerControl(a.Store, publicReviewerAccount{})
+	reviewers := &control.sessions
+	entry := a.publicReviewerEntry(reviewers, edge)
 	request := func(method, path, body string, trusted bool) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -122,8 +123,77 @@ func TestPublicOrdinaryIngressKeepsEnrollmentAndRecoveryBehindOpenPolicy(t *test
 			t.Errorf("authorized ordinary browser bootstrap returned %d", response.Code)
 		}
 	})
-	if _, err := a.Store.SetPublicNativeIdentityPolicy(t.Context(), 1, false, 0, time.Now()); err != nil {
+	t.Run("shared address keeps its customer watches and a separate ceiling", func(t *testing.T) {
+		// Exhaust one minute's quota deterministically. Stale revisions return
+		// immediately but consume the same request budget as a three-second watch.
+		// Four simultaneous customers each need twenty renewals per minute.
+		const customers = 4
+		results := make(chan int, customers*20)
+		load := func() int {
+			req := httptest.NewRequest(http.MethodGet, publicReviewerPolicyPath, nil)
+			req.Host = "mychef.dev"
+			req.TLS = &tls.ConnectionState{}
+			req.Header.Set(publicReviewerClientIPHeader, "192.0.2.55")
+			req.Header.Set("Cf-Access-Jwt-Assertion", jwt)
+			req.Header.Set("Accept", "application/json; watch=2")
+			response := httptest.NewRecorder()
+			entry.ServeHTTP(response, req)
+			return response.Code
+		}
+		for range customers {
+			go func() {
+				for range 20 {
+					results <- load()
+				}
+			}()
+		}
+		for range customers * 20 {
+			if code := <-results; code != http.StatusOK {
+				t.Errorf("shared customer watch failed with %d", code)
+			}
+		}
+		for i := customers * 20; i < 180; i++ {
+			if code := load(); code != http.StatusOK {
+				t.Fatalf("watch %d returned %d", i+1, code)
+			}
+		}
+		if code := load(); code != http.StatusTooManyRequests {
+			t.Fatalf("watch ceiling missing: %d", code)
+		}
+		if active, _ := policyStatus(); !active {
+			t.Fatal("watch quota consumed the immediate policy probe")
+		}
+	})
+
+	// A foreground client with no account traffic must see the withdrawal
+	// before the ordinary long-poll timeout, even if a fresh probe stalls.
+	req := httptest.NewRequest(http.MethodGet, publicReviewerPolicyPath, nil)
+	req.Host = "mychef.dev"
+	req.TLS = &tls.ConnectionState{}
+	req.Header.Set(publicReviewerClientIPHeader, "192.0.2.12")
+	req.Header.Set("Cf-Access-Jwt-Assertion", jwt)
+	req.Header.Set("Accept", "application/json; watch=1")
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		response := httptest.NewRecorder()
+		entry.ServeHTTP(response, req)
+		done <- response
+	}()
+	select {
+	case <-done:
+		t.Fatal("foreground request returned before withdrawal")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := control.ChangeOrdinary(t.Context(), PublicOrdinaryPermit{Instance: control.instance, ExpectedRevision: 1}); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case response := <-done:
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"mode":"closed"`) {
+			t.Fatalf("expected a closed decision, got %d", response.Code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("foreground request missed withdrawal")
 	}
 	if active, mode := policyStatus(); active || mode != "closed" {
 		t.Fatal("withdrawal must return status to closed")

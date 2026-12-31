@@ -1,5 +1,14 @@
 import { APIError, clearSessionAuthority } from "./api";
-import { installNativeIdentity, nativeIdentityEvent, nativeIdentityVerified, nativeIdentitySettledEvent, publicNativeAdmission, type NativeIdentityLane, type PublicNativeAdmission } from "./native-app-identity";
+import {
+  installNativeIdentity,
+  nativeIdentityEvent,
+  nativeIdentityVerified,
+  nativeIdentitySettledEvent,
+  publicNativeAdmission,
+  refreshNativeIdentity,
+  type NativeIdentityLane,
+  type PublicNativeAdmission,
+} from "./native-app-identity";
 import { discardReminderOpen, forgetReminderDevice, setReminderBridge, syncReminderDevice, type NativeReminderBridge } from "./reminder-device";
 import {
   Capacitor,
@@ -294,6 +303,12 @@ function publicTransport(
             currentPolicy,
           );
           currentPolicy();
+          // A withdrawn customer can hit the reviewer listener before the next
+          // status poll. Only a fresh identity decision can change the lane.
+          if ((response.status === 403 || response.status === 404) && publicNativeAdmission() === current) {
+            await refreshNativeIdentity();
+            currentPolicy();
+          }
           return response;
         },
       });

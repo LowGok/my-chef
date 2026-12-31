@@ -3,7 +3,10 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Brand } from "./components";
 import {
   nativeIdentityAllowed,
+  observeNativeAdmission,
   nativeIdentityEvent,
+  nativeIdentityChecking,
+  nativeIdentitySettledEvent,
   refreshNativeIdentity,
   nativeLinkFailed,
   nativeLinkFailureEvent,
@@ -79,6 +82,10 @@ export function NativeSubscriptionStatus() {
 export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
   const [allowed, setAllowed] = useState(nativeIdentityAllowed);
   const [started, setStarted] = useState(allowed);
+  const admission = publicNativeAdmission();
+  useEffect(() => {
+    if (allowed && admission.mode === "open") return observeNativeAdmission();
+  }, [allowed, admission]);
   const [publicIdentityKey, setPublicIdentityKey] = useState(() => {
     const publicMode = publicNativeAdmission();
     return publicMode.mode + ":" + (publicMode.revision ?? "");
@@ -90,6 +97,10 @@ export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
     const update = () => {
       const next = nativeIdentityAllowed();
       setAllowed(next);
+      // Preserve the editor only while a background check is still in flight.
+      // After a timeout, even the same revision needs a new customer session.
+      if (!next && nativeIdentityLane() === "public-app" && !nativeIdentityChecking())
+        setStarted(false);
       if (next) {
         setStarted(true);
         const publicMode = publicNativeAdmission();
@@ -98,8 +109,12 @@ export function NativeIdentityBoundary({ children }: { children: ReactNode }) {
       }
     };
     window.addEventListener(nativeIdentityEvent, update);
+    window.addEventListener(nativeIdentitySettledEvent, update);
     update();
-    return () => window.removeEventListener(nativeIdentityEvent, update);
+    return () => {
+      window.removeEventListener(nativeIdentityEvent, update);
+      window.removeEventListener(nativeIdentitySettledEvent, update);
+    };
   }, []);
   useEffect(() => {
     const update = () => setLinkFailed(nativeLinkFailed());

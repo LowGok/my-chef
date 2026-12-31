@@ -1,3 +1,4 @@
+import { ReturnToApp } from "./PublicAccountLinks";
 import {
   useId,
   useLayoutEffect,
@@ -79,7 +80,7 @@ export function PasswordRecovery({
   onExit: () => void;
   onForgetProof: () => void;
 }) {
-  const [result, setResult] = useState<"requested" | "reset" | "sign-out">();
+  const [result, setResult] = useState<"requested" | "reset" | "unknown" | "sign-out">();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{
     text: string;
@@ -168,7 +169,11 @@ export function PasswordRecovery({
     } catch (error) {
       if (!current() || isStale(error)) return;
       const code = error instanceof APIError ? error.code : "";
-      if (code === "invalid_link") {
+      if (entry && error instanceof APIError && error.status === 0) {
+        form.reset();
+        setResult("unknown");
+        onForgetProof();
+      } else if (code === "invalid_link") {
         form.reset();
         onForgetProof();
       } else if (code === "sign_out_required") {
@@ -217,6 +222,11 @@ export function PasswordRecovery({
                 Sign out
               </button>
             </>
+          ) : result === "unknown" ? (
+            <p role="status">
+              We lost the reply. Try signing in with the password you just chose
+              before requesting a new link.
+            </p>
           ) : result === "reset" ? (
             <p role="status">
               <strong>Password reset.</strong> Sign in with your new password.
@@ -287,6 +297,7 @@ export function PasswordRecovery({
               </button>
             </form>
           )}
+          {(result === "reset" || result === "unknown") && <ReturnToApp />}
           <RecoveryLink href="/app/" onNavigate={onExit}>
             Back to sign in
           </RecoveryLink>

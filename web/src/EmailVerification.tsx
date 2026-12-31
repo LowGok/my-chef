@@ -1,3 +1,5 @@
+import { PublicAccountLink, ReturnToApp } from "./PublicAccountLinks";
+import { nativeIdentityLane } from "./native-app-identity";
 import {
   SignupAnalytics,
   type SignupAnalyticsChoice,
@@ -11,6 +13,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  APIError,
   api,
   confirmEmailVerification,
   isStale,
@@ -179,6 +182,7 @@ export function VerificationRequired({ onSignOut }: { onSignOut: () => void }) {
   const [busy, setBusy] = useState(false);
   const operation = useRef<AbortController | null>(null);
   useEffect(() => () => operation.current?.abort(), []);
+  const publicApp = nativeIdentityLane() === "public-app";
   async function resend() {
     if (operation.current) return;
     const controller = new AbortController();
@@ -206,8 +210,9 @@ export function VerificationRequired({ onSignOut }: { onSignOut: () => void }) {
     <VerificationPage>
       <h2>Verify your email</h2>
       <p>
-        Open the verification link from your inbox in this browser to continue
-        to MyChef.
+        {publicApp
+          ? "Open the link from your inbox in MyChef, then tap Verify email."
+          : "Open the verification link from your inbox in this browser to continue to MyChef."}
       </p>
       {error && <Alert>{error}</Alert>}
       {notice && <p role="status">{notice}</p>}
@@ -218,10 +223,16 @@ export function VerificationRequired({ onSignOut }: { onSignOut: () => void }) {
       >
         {busy ? "Sending…" : "Send verification email"}
       </button>
-      <EmailChangeForm active correction />
-      <p>
-        <a href="mailto:admin@example.invalid">Contact support</a>
-      </p>
+      {publicApp ? (
+        <PublicAccountLink destination="support">Contact support</PublicAccountLink>
+      ) : (
+        <>
+          <EmailChangeForm active correction />
+          <p>
+            <a href="mailto:admin@example.invalid">Contact support</a>
+          </p>
+        </>
+      )}
       <button className="button secondary full" onClick={onSignOut}>
         Sign out
       </button>
@@ -375,8 +386,18 @@ export function EmailProofPage({
         if (outcome.signInRequired) onReauthenticate();
       }
     } catch (error) {
-      if (!controller.signal.aborted && !isStale(error))
-        setProblem(message(error));
+      if (!controller.signal.aborted && kind === "verify-email" &&
+          nativeIdentityLane() === "public-app" && !isStale(error) &&
+          error instanceof APIError && (error.status === 0 || error.status === 401)) {
+        onReauthenticate();
+        onExit();
+      } else if (!controller.signal.aborted && !isStale(error)) {
+        if (kind === "signup" && error instanceof APIError && error.status === 0) {
+          setResult("We lost the reply. Try signing in with the password you just chose before requesting a new link.");
+        } else {
+          setProblem(message(error));
+        }
+      }
     } finally {
       if (operation.current === controller) {
         operation.current = null;
@@ -397,7 +418,10 @@ export function EmailProofPage({
       {!proof ? (
         <p>Open the link from your email.</p>
       ) : result ? (
-        <p role="status">{result}</p>
+        <>
+          <p role="status">{result}</p>
+          {kind === "signup" && <ReturnToApp />}
+        </>
       ) : (
         <>
           {problem && <Alert>{problem}</Alert>}
