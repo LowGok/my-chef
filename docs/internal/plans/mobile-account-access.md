@@ -102,6 +102,8 @@ Match the public account screen to the intersection of server, iOS and Android c
 - [x] T9 `web/tests/`, `web/src/NativeIdentityBoundary.tsx` - Require a fresh customer session after a stalled watch even if the same policy revision returns (AC-04)
   - On 2847b2e, Android timed out waiting for sign-in after the watch stalled and the revision returned. The boundary now discards the old view once the check ends without permission. A check still in flight preserves the editor.
   - The web build, 117 unit tests and 15 Playwright cases passed. Both OS models required a new sign-in after the stall and session expiry. The offline restart and storage failure cases passed. These models leave signed installation and service recovery to T4.
+- [x] T10 `internal/http/` - Keep the current customer watch available to four phones sharing an address for a full minute and keep a separate ceiling on watch attempts (AC-04)
+  - The earlier policy sent HTTP 429 on request 61. The ingress fixture ran four parallel customers through twenty watches each on the same address. It uses a stale revision to exercise a minute of request counts without a minute of sleeps. All 80 succeeded. Watch 181 returned 429 and the immediate check still worked. Ordinary and reviewer HTTP suites passed.
 - [ ] T4 `scripts/`, `docs/internal/plans/mobile-account-access.md` - Exercise both signed mobile builds through signup, reset and active withdrawal. Run the signed recovery checks with #66. Record build and platform coverage and leave any unmet condition open (AC-04)
 
 ## Open Questions

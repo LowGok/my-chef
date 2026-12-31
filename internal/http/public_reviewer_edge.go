@@ -129,7 +129,9 @@ func (a *API) publicReviewerEntry(sessions *publicReviewerSessions, access *publ
 		// Subscribe before reading the revision to avoid missing a withdrawal.
 		var changed <-chan struct{}
 		if strings.HasPrefix(r.Header.Get("Accept"), "application/json; watch=") {
-			if !watchLimits.allowed(access.clientAddress(r).String(), 60) {
+			// One foreground phone renews twenty times per minute. Allow
+			// eight phones on a shared address plus reconnection headroom.
+			if !watchLimits.allowed(access.clientAddress(r).String(), 180) {
 				w.WriteHeader(http.StatusTooManyRequests)
 				return
 			}

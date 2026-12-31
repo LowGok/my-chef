@@ -123,6 +123,48 @@ func TestPublicOrdinaryIngressKeepsEnrollmentAndRecoveryBehindOpenPolicy(t *test
 			t.Errorf("authorized ordinary browser bootstrap returned %d", response.Code)
 		}
 	})
+	t.Run("shared address keeps its customer watches and a separate ceiling", func(t *testing.T) {
+		// Exhaust one minute's quota deterministically. Stale revisions return
+		// immediately but consume the same request budget as a three-second watch.
+		// Four simultaneous customers each need twenty renewals per minute.
+		const customers = 4
+		results := make(chan int, customers*20)
+		load := func() int {
+			req := httptest.NewRequest(http.MethodGet, publicReviewerPolicyPath, nil)
+			req.Host = "mychef.dev"
+			req.TLS = &tls.ConnectionState{}
+			req.Header.Set(publicReviewerClientIPHeader, "192.0.2.55")
+			req.Header.Set("Cf-Access-Jwt-Assertion", jwt)
+			req.Header.Set("Accept", "application/json; watch=2")
+			response := httptest.NewRecorder()
+			entry.ServeHTTP(response, req)
+			return response.Code
+		}
+		for range customers {
+			go func() {
+				for range 20 {
+					results <- load()
+				}
+			}()
+		}
+		for range customers * 20 {
+			if code := <-results; code != http.StatusOK {
+				t.Errorf("shared customer watch failed with %d", code)
+			}
+		}
+		for i := customers * 20; i < 180; i++ {
+			if code := load(); code != http.StatusOK {
+				t.Fatalf("watch %d returned %d", i+1, code)
+			}
+		}
+		if code := load(); code != http.StatusTooManyRequests {
+			t.Fatalf("watch ceiling missing: %d", code)
+		}
+		if active, _ := policyStatus(); !active {
+			t.Fatal("watch quota consumed the immediate policy probe")
+		}
+	})
+
 	// A foreground client with no account traffic must see the withdrawal
 	// before the ordinary long-poll timeout, even if a fresh probe stalls.
 	req := httptest.NewRequest(http.MethodGet, publicReviewerPolicyPath, nil)
